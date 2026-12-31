@@ -17,7 +17,9 @@ use crate::cl::params::{
     FT_SIZE, TRACE_ENTRIES, TRACE_MAX_FTS_TOTAL, TRACE_MAX_VARIANTS_PER_PC, TRACE_NUM_TAG_BANKS,
     TRACE_WAYS,
 };
-use crate::cl::types::{FtToken, ICacheLineRef, FT_TOKEN_EMPTY, ICACHE_LINE_REF_EMPTY};
+use crate::cl::types::{
+    FtToken, ICacheLineRef, FT_TOKEN_EMPTY, ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY,
+};
 use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
 
 /// Translation & permission context identity (TraceCache §2.1).
@@ -812,10 +814,14 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
                 let e = self.entries[i];
                 if e.valid {
                     let mut hit = false;
-                    let n = (e.path.ft_count as usize).min(TRACE_MAX_FTS_TOTAL);
+                    // Scan every path slot: the builder records
+                    // each distinct source reference there.
+                    let n = TRACE_MAX_FTS_TOTAL;
                     let mut k = 0usize;
                     while k < n {
-                        if e.path.line_refs[k].valid && e.path.line_refs[k] == lref {
+                        if lref == ICACHE_LINE_REF_ALL
+                            || (e.path.line_refs[k].valid && e.path.line_refs[k] == lref)
+                        {
                             hit = true;
                         }
                         k = k.wrapping_add(1);
@@ -839,10 +845,14 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
                 let e = self.entries[i];
                 if e.valid {
                     let mut hit = false;
-                    let n = (e.path.ft_count as usize).min(TRACE_MAX_FTS_TOTAL);
+                    // Scan every path slot: the builder records
+                    // each distinct source reference there.
+                    let n = TRACE_MAX_FTS_TOTAL;
                     let mut k = 0usize;
                     while k < n {
-                        if e.path.line_refs[k].valid && e.path.line_refs[k] == lref {
+                        if lref == ICACHE_LINE_REF_ALL
+                            || (e.path.line_refs[k].valid && e.path.line_refs[k] == lref)
+                        {
                             hit = true;
                         }
                         k = k.wrapping_add(1);
@@ -871,10 +881,14 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
                         TraceDirInvKind::ByContext(tid, ctx) => e.tid == tid && e.ctx == ctx,
                         TraceDirInvKind::ByLineRef(lref) => {
                             let mut hit = false;
-                            let n = (e.path.ft_count as usize).min(TRACE_MAX_FTS_TOTAL);
+                            // Scan every path slot: the builder records
+                            // each distinct source reference there.
+                            let n = TRACE_MAX_FTS_TOTAL;
                             let mut k = 0usize;
                             while k < n {
-                                if e.path.line_refs[k].valid && e.path.line_refs[k] == lref {
+                                if lref == ICACHE_LINE_REF_ALL
+                                    || (e.path.line_refs[k].valid && e.path.line_refs[k] == lref)
+                                {
                                     hit = true;
                                 }
                                 k = k.wrapping_add(1);

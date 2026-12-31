@@ -20,8 +20,8 @@ type FtqDUT<const NT: usize> = FTQ<8, NT>;
 
 #[cl_component]
 struct DecodeSink<const NT: usize> {
-    #[state(default = [FetchToDecodeReq { valid: [false; 4], insts: [DYN_INST_FD_EMPTY; 4], size: 0, tid_not_empty: [false; NT] }; 8])]
-    pub items: [FetchToDecodeReq<4, NT>; 8],
+    #[state(default = [FetchToDecodeReq { valid: [false; 4], insts: [DYN_INST_FD_EMPTY; 4], size: 0, tid_not_empty: [false; NT] }; 16])]
+    pub items: [FetchToDecodeReq<4, NT>; 16],
     #[state(default = 0)]
     pub len: usize,
     #[pending]
@@ -41,7 +41,7 @@ impl<const NT: usize> DecodeSink<NT> {
     #[commit]
     pub fn commit(&mut self) {
         for m in self.q.drain() {
-            if self.len < 8 {
+            if self.len < 16 {
                 self.items[self.len] = m;
                 self.len += 1;
             }
@@ -51,8 +51,8 @@ impl<const NT: usize> DecodeSink<NT> {
 
 #[cl_component]
 struct ICacheReqSink {
-    #[state(default = [FETCH_TO_ICACHE_REQ_EMPTY; 8])]
-    pub items: [FetchToICacheReq; 8],
+    #[state(default = [FETCH_TO_ICACHE_REQ_EMPTY; 16])]
+    pub items: [FetchToICacheReq; 16],
     #[state(default = 0)]
     pub len: usize,
     #[pending]
@@ -77,7 +77,7 @@ impl ICacheReqSink {
     #[commit]
     pub fn commit(&mut self) {
         for m in self.q.drain() {
-            if self.len < 8 {
+            if self.len < 16 {
                 self.items[self.len] = m;
                 self.len += 1;
             }
@@ -1046,21 +1046,6 @@ fn test_fetch_adr0051_32bit_branch_matches_last2byte_term_slot() {
     assert!(h.resteer_sink.borrow().last.is_none());
 }
 
-#[cl_component]
-struct LineRefSink {}
-impl LineRefSink {
-    fn construct() -> Self {
-        Self::cl_new()
-    }
-}
-#[cl_impl]
-impl LineRefSink {
-    #[callee]
-    pub fn recv(&mut self, _lref: nova::cl::types::ICacheLineRef) {}
-    #[commit]
-    pub fn commit(&mut self) {}
-}
-
 #[test]
 fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     use nova::cl::trace_buffer::{TraceBufferCL, PAYLOAD_INSTALL_REQ_EMPTY};
@@ -1083,7 +1068,6 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     let fl_sink = sim.add_named("fl", FlushSink::construct());
     let resteer_sink = sim.add_named("resteer", ResteerSink::cl_new());
     let csr_mock = sim.add_named("csr", CsrStub::construct());
-    let mask_sink = sim.add_named("mask_sink", LineRefSink::construct());
 
     {
         let mut f = dut.borrow_mut();
@@ -1110,7 +1094,6 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         bind(&mut f.trace_cache_cancel[0], &tcache, TraceCacheCL::<1>::cancel_thread_ref());
         bind(&mut f.tct_feedback[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::push_feedback_ref());
         bind(&mut f.tct_retry_inc[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::record_retry_opportunity_ref());
-        bind(&mut f.icache_set_trace_mask[0], &mask_sink, LineRefSink::recv_ref());
     }
 
     let mut ftq_in: Caller<FTQInsertReq, ()> = Caller::unbound();
@@ -1180,6 +1163,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     r_cold.txn_id = req_cold.txn_id;
     r_cold.check_status = ICacheCheckStatus::Data;
     r_cold.line_ref = lref;
+    r_cold.line_ref_usable = true;
     r_cold.data = win_data;
     sim.tick_with(|| ic_resp_in.call(r_cold));
     for _ in 0..4 {
@@ -1189,6 +1173,10 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     sim.tick();
     assert_eq!(dec_sink.borrow().len, 1);
     assert_eq!(dec_sink.borrow().items[0].insts[0].static_opcode, 0x0010_0093);
+    assert_eq!(
+        dec_sink.borrow().items[0].insts[0].line_ref, lref,
+        "data response line_ref must ride fetch into the decode bundle"
+    );
 
     // 2. Established trace mode: next FT at 0x1000 issues check_only == true; CheckHit promotes staged data.
     sim.tick_with(|| ftq_in.call(ft_req));
@@ -1204,6 +1192,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     r_hit.txn_id = req0.txn_id;
     r_hit.check_status = ICacheCheckStatus::CheckHit;
     r_hit.line_ref = lref;
+    r_hit.line_ref_usable = true;
     r_hit.data = Bits::<512>::ZERO;
     sim.tick_with(|| ic_resp_in.call(r_hit));
     for _ in 0..4 {
@@ -1213,6 +1202,11 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     sim.tick();
     assert_eq!(dec_sink.borrow().len, 2);
     assert_eq!(dec_sink.borrow().items[1].insts[0].static_opcode, 0x0010_0093);
+    assert_eq!(
+        dec_sink.borrow().items[1].insts[0].line_ref, lref,
+        "check-hit line_ref must ride fetch into the decode bundle"
+    );
+    assert!(dec_sink.borrow().items[1].insts[0].from_trace);
 
     // 3. Third FT at 0x1000, reply CheckMiss -> must revoke line_ref, exit trace mode, and reissue check_only == false.
     sim.tick_with(|| ftq_in.call(ft_req));
@@ -1241,4 +1235,138 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     let req2 = ic_sink.borrow().items[3];
     assert!(!req2.check_only, "reissued data request must have check_only=false");
     assert_eq!(req2.txn_id, req1.txn_id, "reissued data request must reuse the PDB slot txn_id");
+
+    // Finding 1 legs: a check hit requires a valid staged ref AND a
+    // valid response ref with matching identity. An invalid ref on
+    // either side is not a check hit: exit trace mode and reissue
+    // as an ordinary data request.
+    use nova::cl::types::ICACHE_LINE_REF_EMPTY;
+    let mk_ft = |pc: u64| FTQInsertReq {
+        tid: 0,
+        bb_idx: Some(1),
+        start_pc: pc,
+        end_pc: pc + 4,
+        pred_target: pc + 4,
+        pred_target_valid: false,
+        is_branch: false,
+        term_kind: TermKind::NoTerminal,
+        term_slot: Some(1),
+        window_base: pc,
+        slots_valid: 0b11,
+    };
+    let install_entry = |pc: u64, lref: ICacheLineRef| -> usize {
+        let mut dreq = TRACE_DIR_INSTALL_REQ_EMPTY;
+        dreq.start_pc = pc;
+        dreq.tid = 0;
+        dreq.ctx = TraceContextId {
+            priv_mode: VM_CONTEXT_M_BARE.cur_priv,
+            virt: VM_CONTEXT_M_BARE.v,
+            satp: VM_CONTEXT_M_BARE.satp,
+            vsatp: VM_CONTEXT_M_BARE.vsatp,
+            hgatp: VM_CONTEXT_M_BARE.hgatp,
+            perm_bits: 0,
+        };
+        dreq.bank0_count = 1;
+        dreq.path.ft_count = 1;
+        dreq.path.line_refs[0] = lref;
+        let (eidx, ver) = tdir.borrow_mut().install_alloc(dreq);
+        let mut breq = PAYLOAD_INSTALL_REQ_EMPTY;
+        breq.entry_idx = eidx;
+        breq.version = ver;
+        breq.bank0_count = 1;
+        breq.bank0[0] = TRACE_TEMPLATE_EMPTY;
+        breq.bank0[0].inst = 0x0010_0093;
+        breq.bank0[0].is_32bit = true;
+        tbuf.borrow_mut().install_payload(breq);
+        eidx
+    };
+    let respond = |sim: &mut Sim, txn_id: u16, status: ICacheCheckStatus, lref: ICacheLineRef| {
+        let mut r = ICACHE_TO_FETCH_RESP_EMPTY;
+        r.valid = true;
+        r.txn_id = txn_id;
+        r.check_status = status;
+        r.line_ref = lref;
+        r.line_ref_usable = lref.valid;
+        r.data = win_data;
+        sim.tick_with(|| ic_resp_in.call(r));
+        for _ in 0..4 {
+            sim.tick();
+        }
+    };
+    let drain = |sim: &mut Sim| {
+        sim.tick_with(|| drain_in.call(DecodeDrainSelReq { tid_sel: 0, tid_sel_valid: true }));
+        sim.tick();
+    };
+
+    // Clear the CheckMiss reissue first.
+    respond(&mut sim, req2.txn_id, ICacheCheckStatus::Data, lref);
+    drain(&mut sim);
+    assert!(!dut.borrow().state_in_trace_mode[0]);
+
+    // 4. Invalid staged ref + invalid response ref: not a check hit.
+    let _eidx_empty = install_entry(0x2000, ICACHE_LINE_REF_EMPTY);
+    sim.tick();
+    sim.tick_with(|| ftq_in.call(mk_ft(0x2000)));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 5);
+    let req_cold2 = ic_sink.borrow().items[4];
+    assert!(!req_cold2.check_only, "cold entry must issue check_only=false");
+    respond(&mut sim, req_cold2.txn_id, ICacheCheckStatus::Data, ICACHE_LINE_REF_EMPTY);
+    drain(&mut sim);
+    assert!(dut.borrow().state_in_trace_mode[0], "cold entry must enter trace mode");
+
+    sim.tick_with(|| ftq_in.call(mk_ft(0x2000)));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 6);
+    let req_chk2 = ic_sink.borrow().items[5];
+    assert!(req_chk2.check_only, "established trace hit must issue check_only=true");
+    respond(&mut sim, req_chk2.txn_id, ICacheCheckStatus::CheckHit, ICACHE_LINE_REF_EMPTY);
+    assert!(
+        !dut.borrow().state_in_trace_mode[0],
+        "check hit with invalid staged/response ref must exit trace mode"
+    );
+    assert_eq!(ic_sink.borrow().len, 7, "invalid-ref check hit must reissue as data");
+    let req_re2 = ic_sink.borrow().items[6];
+    assert!(!req_re2.check_only, "reissued request must have check_only=false");
+    respond(&mut sim, req_re2.txn_id, ICacheCheckStatus::Data, ICACHE_LINE_REF_EMPTY);
+    drain(&mut sim);
+
+    // 5. Valid staged ref + invalid response ref: not a check hit,
+    // and the stale directory entry is revoked.
+    let lref3 = ICacheLineRef { valid: true, set: 3, way: 0, gen: 5 };
+    let eidx3 = install_entry(0x3000, lref3);
+    sim.tick();
+    sim.tick_with(|| ftq_in.call(mk_ft(0x3000)));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 8);
+    let req_cold3 = ic_sink.borrow().items[7];
+    assert!(!req_cold3.check_only);
+    respond(&mut sim, req_cold3.txn_id, ICacheCheckStatus::Data, lref3);
+    drain(&mut sim);
+    assert!(dut.borrow().state_in_trace_mode[0]);
+
+    sim.tick_with(|| ftq_in.call(mk_ft(0x3000)));
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(ic_sink.borrow().len, 9);
+    let req_chk3 = ic_sink.borrow().items[8];
+    assert!(req_chk3.check_only);
+    respond(&mut sim, req_chk3.txn_id, ICacheCheckStatus::CheckHit, ICACHE_LINE_REF_EMPTY);
+    assert!(
+        !dut.borrow().state_in_trace_mode[0],
+        "check hit with invalid response ref must exit trace mode"
+    );
+    assert!(
+        !tdir.borrow().entries[eidx3].valid,
+        "invalid response ref must revoke the staged directory entry"
+    );
+    assert_eq!(ic_sink.borrow().len, 10, "invalid-ref check hit must reissue as data");
+    assert!(!ic_sink.borrow().items[9].check_only);
 }

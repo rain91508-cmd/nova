@@ -2,7 +2,10 @@
 //! and upstream RISC-V Sail co-simulation.
 //!
 //! Examples:
-//!   # Standalone bare-metal ELF execution (default)
+//!   # Standalone ELF execution. The default mode is trace (T8),
+//!   # which defaults to the cachehier TB (live ICache); an
+//!   # explicit bare-metal trace run warns loudly, because the
+//!   # stub cannot validate trace.
 //!   cargo run --release --bin nova_run -- --elf /path/to/rv64ui-p-add --max-cycles 20000
 //!
 //!   # Full memory-hierarchy TB (O3Cpu: ICacheV2 + MMU + L1D + PL2 + CacheCtrl)
@@ -90,7 +93,7 @@ fn usage() {
         "Usage: nova_run --elf <path> [options]\n\
          Options:\n\
          \x20 --elf <path>           RISC-V ELF64 binary to run (required)\n\
-         \x20 --tb <mode>            Testbench: bare_metal (default) or cachehier (or PYO3_TB)\n\
+         \x20 --tb <mode>            Testbench: bare_metal or cachehier (or PYO3_TB; default: cachehier in trace modes, else bare_metal)\n\
          \x20 --bpu-mode <mode>      BPU config: l2-tage-sc-trace (t8, default), l2-tage-sc-paired (s5), l2-tage-paired (s), l2-tage-sc-dual, l2-tage-dual (d), l2-tage-sc (e5), l2-tage (e4), 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal (or PYO3_BPU_MODE)\n\
          \x20 --max-cycles <N>       Cycle budget (default: 100000)\n\
          \x20 --exit-addr <addr>     Magic tohost/exit store PA (default: 0x80001000)\n\
@@ -252,6 +255,11 @@ fn main() -> ExitCode {
     }
 
     let mut elf_path: Option<PathBuf> = None;
+    // An explicit testbench choice (flag or PYO3_TB) stands.
+    // Without one, trace modes default to cachehier below: the
+    // bare-metal stub has no ICache authority, so a default
+    // trace run there would validate nothing about trace.
+    let mut tb_explicit = std::env::var_os("PYO3_TB").is_some();
     let mut use_cachehier = std::env::var("PYO3_TB")
         .map(|v| v.eq_ignore_ascii_case("cachehier"))
         .unwrap_or(false);
@@ -296,10 +304,12 @@ fn main() -> ExitCode {
             "--tb" => next_val(&mut i, "--tb").and_then(|v| match v.as_str() {
                 "bare_metal" | "bare-metal" | "core" => {
                     use_cachehier = false;
+                    tb_explicit = true;
                     Ok(())
                 }
                 "cachehier" | "cpu" => {
                     use_cachehier = true;
+                    tb_explicit = true;
                     Ok(())
                 }
                 other => Err(format!(
@@ -373,6 +383,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         i += 1;
+    }
+
+    if bpu_mode.trace_enable() && !use_cachehier {
+        if tb_explicit {
+            // Explicit choice stands; the bare-metal TB itself
+            // warns loudly at construction (TRACE_STUB_WARNING).
+        } else {
+            use_cachehier = true;
+            eprintln!(
+                "note: trace mode {} defaults to --tb cachehier (live ICache); \
+                 the bare-metal stub cannot validate trace",
+                bpu_mode.as_str()
+            );
+        }
     }
 
     let Some(elf) = elf_path else {

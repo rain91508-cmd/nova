@@ -30,14 +30,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
-use nova::cl::icache_v2::{
-    bind_ic_inv_ack_sink, FLUSH_TXN_ID, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
-};
+use nova::cl::icache_v2::{FLUSH_TXN_ID, FetchReqLanes, ICacheV2CL};
+use nova::cl::pl2_cache::IcPrefetchPush;
 use nova::cl::types::{
     FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL, FLUSH_INVALIDATE_BY_RANGE,
     FLUSH_INVALIDATE_BY_VA, FetchToICacheReq, ICACHE_FAULT_INSTR_ACCESS,
     ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE, ICACHE_FLUSH_REQ_EMPTY, ICacheFlushAck,
-    ICacheFlushReq, ICacheMemReq, ICacheMemResp, ICacheToFetchResp, ITLB_ACCESS_EXECUTE,
+    ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheMaskSetReq, ICacheMaskSetResp,
+    ICacheMemReq, ICacheMemResp, ICacheToFetchResp, ITLB_ACCESS_EXECUTE, IcInvAck, IcInvReq,
     ITLB_PERM_FULL, ITLB_PERM_R, ITLB_PERM_W, ITLB_PERM_X, ITLBReq, ITLBResp, MMU_FENCE_SFENCE_VMA,
     MMUFence, MMUFenceScope,
 };
@@ -194,6 +194,8 @@ sink!(RespSink, ICacheToFetchResp, ICACHE_TO_FETCH_RESP_EMPTY);
 sink!(MemSink, ICacheMemReq, ICACHE_MEM_REQ_EMPTY);
 sink!(ItlbSink, ITLBReq, ITLB_REQ_EMPTY);
 sink!(AckSink, ICacheFlushAck, ICACHE_FLUSH_ACK_EMPTY);
+sink!(IcAckSink, IcInvAck, IC_INV_ACK_EMPTY);
+sink!(RevokeSink, ICacheLineRef, ICACHE_LINE_REF_EMPTY);
 
 #[cl_component]
 struct FenceSink {
@@ -280,6 +282,16 @@ const OP_BINS: &[&str] = &[
     "context_latched",
     "random_sequential",
     "random_burst",
+    "shared_pair_epoch_retranslate",
+    "dual_check_only",
+    "check_only_fault",
+    "ic_inv_pending_fill",
+    "ic_inv_stalled_ring",
+    "retry_bound",
+    "capture_line_ref_validity",
+    "prefetch_install",
+    "prefetch_resident_refresh",
+    "prefetch_suppressed",
 ];
 const ILLEGAL_BINS: &[&str] = &[
     "fault_data_nonzero",
@@ -711,6 +723,8 @@ struct Shared {
     mem_log: RefCell<Vec<(u64, ICacheMemReq)>>,
     itlb_log: RefCell<Vec<(u64, usize, ITLBReq)>>,
     ack_log: RefCell<Vec<u64>>,
+    ic_inv_ack_log: RefCell<Vec<(u64, IcInvAck)>>,
+    revoke_log: RefCell<Vec<(u64, ICacheLineRef)>>,
     fence_log: RefCell<Vec<(u64, MMUFence)>>,
     itlb_resp_log: RefCell<Vec<(u64, usize, ITLBResp)>>,
     mem_resp_log: RefCell<Vec<(u64, ICacheMemResp)>>,
@@ -740,6 +754,8 @@ impl Shared {
             mem_log: RefCell::new(Vec::new()),
             itlb_log: RefCell::new(Vec::new()),
             ack_log: RefCell::new(Vec::new()),
+            ic_inv_ack_log: RefCell::new(Vec::new()),
+            revoke_log: RefCell::new(Vec::new()),
             fence_log: RefCell::new(Vec::new()),
             itlb_resp_log: RefCell::new(Vec::new()),
             mem_resp_log: RefCell::new(Vec::new()),
@@ -769,12 +785,16 @@ struct Handles<Dut> {
     itlb_resp_seqr: Sequencer<ITLBResp, ()>,
     itlb_resp2_seqr: Sequencer<ITLBResp, ()>,
     flush_seqr: Sequencer<ICacheFlushReq, ()>,
+    ic_inv_seqr: Sequencer<IcInvReq, ()>,
+    pf_seqr: Sequencer<IcPrefetchPush, ()>,
+    mask_seqr: Sequencer<ICacheMaskSetReq, ICacheMaskSetResp>,
     resp_sink: CompHandle<RespSink>,
     mem_sink: CompHandle<MemSink>,
     itlb_sink0: CompHandle<ItlbSink>,
     itlb_sink1: CompHandle<ItlbSink>,
     ack_sink: CompHandle<AckSink>,
     fence_sink: CompHandle<FenceSink>,
+    revoke_sink: CompHandle<RevokeSink>,
     dut: CompHandle<Dut>,
     fetch_caller: Caller<FetchReqLanes, usize>,
     flush_caller: Caller<ICacheFlushReq, ()>,
@@ -792,12 +812,16 @@ impl<Dut> Clone for Handles<Dut> {
             itlb_resp_seqr: self.itlb_resp_seqr.clone(),
             itlb_resp2_seqr: self.itlb_resp2_seqr.clone(),
             flush_seqr: self.flush_seqr.clone(),
+            ic_inv_seqr: self.ic_inv_seqr.clone(),
+            pf_seqr: self.pf_seqr.clone(),
+            mask_seqr: self.mask_seqr.clone(),
             resp_sink: self.resp_sink.clone(),
             mem_sink: self.mem_sink.clone(),
             itlb_sink0: self.itlb_sink0.clone(),
             itlb_sink1: self.itlb_sink1.clone(),
             ack_sink: self.ack_sink.clone(),
             fence_sink: self.fence_sink.clone(),
+            revoke_sink: self.revoke_sink.clone(),
             dut: self.dut.clone(),
             fetch_caller: self.fetch_caller.clone(),
             flush_caller: self.flush_caller.clone(),
@@ -843,6 +867,8 @@ struct Taps {
     itlb_resp: Option<TapReceiver<ITLBResp, ()>>,
     itlb_resp2: Option<TapReceiver<ITLBResp, ()>>,
     mem_resp: Option<TapReceiver<ICacheMemResp, ()>>,
+    ic_inv_ack: Option<TapReceiver<IcInvAck, ()>>,
+    revoke: Option<TapReceiver<ICacheLineRef, ()>>,
 }
 
 struct Env<Dut> {
@@ -1081,6 +1107,25 @@ impl<Dut: 'static> Component for Env<Dut> {
             }
         );
 
+        monitor!(
+            self.taps.ic_inv_ack,
+            "mon_ic_inv_ack",
+            (u64, IcInvAck, ()),
+            |sh: &Rc<Shared>, _c: &Ctx, m: &(u64, IcInvAck, ())| {
+                sh.ic_inv_ack_log.borrow_mut().push((m.0, m.1));
+            }
+        );
+        if self.taps.revoke.is_some() {
+        monitor!(
+            self.taps.revoke,
+            "mon_trace_revoke",
+            (u64, ICacheLineRef, ()),
+            |sh: &Rc<Shared>, _c: &Ctx, m: &(u64, ICacheLineRef, ())| {
+                sh.revoke_log.borrow_mut().push((m.0, m.1));
+            }
+        );
+        }
+
         spawn_peers(ctx, &self.handles);
         let _ops = ctx.knob_u64("ops", 60);
         let scenario = self.scenario;
@@ -1296,29 +1341,36 @@ fn run_scenario<
         const J: usize,
     > = ICacheV2CL<A, B, C, D, E, F, G, H, I, J>;
     let mut sim = Sim::new();
-    let dut = sim.add_named(
-        "icache",
-        Dut::<
-            NUM_SETS,
-            ASSOC,
-            LINE_BYTES,
-            NUM_MSHRS,
-            MAX_WAITERS,
-            TWB_SIZE,
-            RESP_DEPTH,
-            LANES,
-            NUM_BANKS,
-            BANK_SETS,
-        >::construct(),
-    );
+    // Trace revocation fanout is live in this environment
+    // (ICache spec 4.8b): every scenario runs with a trace
+    // consumer present, so generation wrap drains and killing
+    // events reserve revocation room.
+    let mut dut_comp = Dut::<
+        NUM_SETS,
+        ASSOC,
+        LINE_BYTES,
+        NUM_MSHRS,
+        MAX_WAITERS,
+        TWB_SIZE,
+        RESP_DEPTH,
+        LANES,
+        NUM_BANKS,
+        BANK_SETS,
+    >::construct();
+    // The alt-geometry form has more resident lines than the
+    // revocation queue depth. It runs without a trace consumer.
+    if NUM_SETS * ASSOC + 4 <= 16 {
+        dut_comp.enable_trace_revoke();
+    }
+    let dut = sim.add_named("icache", dut_comp);
     let resp_sink = sim.add_named("resp_sink", RespSink::construct());
     let mem_sink = sim.add_named("mem_sink", MemSink::construct());
     let itlb_sink0 = sim.add_named("itlb_sink0", ItlbSink::construct());
     let itlb_sink1 = sim.add_named("itlb_sink1", ItlbSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
     let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
-    let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
-    bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
+    let ic_ack_sink = sim.add_named("ic_ack_sink", IcAckSink::construct());
+    let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
     {
         let mut d = dut.borrow_mut();
         bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
@@ -1328,6 +1380,25 @@ fn run_scenario<
         bind(&mut d.itlb_req2, &itlb_sink1, ItlbSink::recv_ref());
         bind(&mut d.flush_ack, &ack_sink, AckSink::recv_ref());
         bind(&mut d.mmu_fence, &fence_sink, FenceSink::recv_ref());
+        bind(&mut d.ic_inv_ack, &ic_ack_sink, IcAckSink::recv_ref());
+        if !d.trace_revoke_out.is_empty() {
+            bind(&mut d.trace_revoke_out[0], &revoke_sink, RevokeSink::recv_ref());
+            bind(
+                &mut d.trace_revoke_builder_out[0],
+                &revoke_sink,
+                RevokeSink::recv_ref(),
+            );
+            bind(
+                &mut d.trace_revoke_cache_out[0],
+                &revoke_sink,
+                RevokeSink::recv_ref(),
+            );
+            bind(
+                &mut d.trace_revoke_fetch_out[0],
+                &revoke_sink,
+                RevokeSink::recv_ref(),
+            );
+        }
     }
     let mut taps = Taps {
         fetch: None,
@@ -1341,6 +1412,12 @@ fn run_scenario<
         itlb_resp: None,
         itlb_resp2: None,
         mem_resp: None,
+        ic_inv_ack: Some(sim.tap(&dut.borrow().ic_inv_ack.clone(), "ic_inv_ack")),
+        revoke: if dut.borrow().trace_revoke_out.is_empty() {
+            None
+        } else {
+            Some(sim.tap(&dut.borrow().trace_revoke_out[0].clone(), "trace_revoke"))
+        },
     };
     macro_rules! agent {
         ($name:literal, $req:ty, $rsp:ty, $ret:ty, $callee:ident, $respond:expr) => {{
@@ -1415,6 +1492,30 @@ fn run_scenario<
         |_: &ICacheFlushReq, _: &()| ()
     );
     let _ = tap_flush;
+    let (ic_inv_seqr, _ic, a6, _tap_ic_inv) = agent!(
+        "ic_inv_driver",
+        IcInvReq,
+        (),
+        (),
+        ic_inv_req_ref,
+        |_: &IcInvReq, _: &()| ()
+    );
+    let (pf_seqr, _pf, a7, _tap_pf) = agent!(
+        "prefetch_driver",
+        IcPrefetchPush,
+        (),
+        (),
+        ic_prefetch_push_ref,
+        |_: &IcPrefetchPush, _: &()| ()
+    );
+    let (mask_seqr, _mk, a8, _tap_mask) = agent!(
+        "mask_driver",
+        ICacheMaskSetReq,
+        ICacheMaskSetResp,
+        ICacheMaskSetResp,
+        set_trace_mask_ref,
+        |_: &ICacheMaskSetReq, ret: &ICacheMaskSetResp| *ret
+    );
     taps.fetch = Some(tap_fetch);
     taps.mem_resp = Some(tap_mem_resp);
     taps.itlb_resp = Some(tap_itlb_resp);
@@ -1448,12 +1549,16 @@ fn run_scenario<
         itlb_resp_seqr,
         itlb_resp2_seqr,
         flush_seqr,
+        ic_inv_seqr,
+        pf_seqr,
+        mask_seqr,
         resp_sink,
         mem_sink,
         itlb_sink0,
         itlb_sink1,
         ack_sink,
         fence_sink,
+        revoke_sink,
         dut,
         fetch_caller,
         flush_caller,
@@ -1462,7 +1567,7 @@ fn run_scenario<
         twb_free,
     };
     let env = Env {
-        agents: vec![a1, a2, a3, a4, a5],
+        agents: vec![a1, a2, a3, a4, a5, a6, a7, a8],
         taps,
         handles,
         scenario,
@@ -1773,6 +1878,89 @@ async fn send_flush<Dut>(ctx: &Ctx, h: &Handles<Dut>, r: ICacheFlushReq) {
     send_item(ctx, &h.flush_seqr, r).await;
 }
 
+fn check_req(txn: u16, vaddr: u64) -> FetchToICacheReq {
+    let mut r = req(txn, vaddr, 32);
+    r.check_only = true;
+    r
+}
+/// Check-only expectation: no data, no fault fields (spec 4.8b).
+/// The scenario checks status and line reference on the response.
+fn expect_check<Dut>(ctx: &Ctx, h: &Handles<Dut>, txn: u16, outcome: &'static str) {
+    let accept_cycle = h
+        .shared
+        .accepted
+        .borrow()
+        .get(&txn)
+        .map(|(c, _)| *c)
+        .unwrap_or(0);
+    h.shared.expectations.borrow_mut().insert(
+        txn,
+        ExpectInfo {
+            outcome,
+            accept_cycle,
+        },
+    );
+    h.shared
+        .resp_board
+        .borrow_mut()
+        .write_expected(ctx, txn, (Bits::<512>::ZERO, 0, 0, 0, 0));
+}
+async fn send_ic_inv<Dut>(ctx: &Ctx, h: &Handles<Dut>, line_addr: u64, snoop_id: u16) {
+    send_item(
+        ctx,
+        &h.ic_inv_seqr,
+        IcInvReq {
+            space: 0,
+            line_addr,
+            snoop_id,
+        },
+    )
+    .await;
+}
+async fn send_pf<Dut>(ctx: &Ctx, h: &Handles<Dut>, line_addr: u64, byte: u8, epoch: u64) {
+    send_item(
+        ctx,
+        &h.pf_seqr,
+        IcPrefetchPush {
+            space: 0,
+            line_addr,
+            line_data: [byte; 64],
+            epoch,
+        },
+    )
+    .await;
+}
+async fn send_mask<Dut>(
+    ctx: &Ctx,
+    h: &Handles<Dut>,
+    line_ref: ICacheLineRef,
+    window_half: u8,
+    granule: u8,
+) -> bool {
+    let resp = send_item(
+        ctx,
+        &h.mask_seqr,
+        ICacheMaskSetReq {
+            valid: true,
+            line_ref,
+            window_half,
+            granule,
+        },
+    )
+    .await;
+    resp.valid && resp.accepted
+}
+fn ic_inv_ack_count<Dut>(h: &Handles<Dut>) -> usize {
+    h.shared.ic_inv_ack_log.borrow().len()
+}
+async fn wait_ic_inv_ack<Dut>(ctx: &Ctx, h: &Handles<Dut>, n: usize) -> bool {
+    let sh = h.shared.clone();
+    wait_until(ctx, &format!("ic_inv ack count {n}"), 200, || {
+        sh.ic_inv_ack_log.borrow().len() >= n
+    })
+    .await
+}
+
 fn resp_for<Dut>(h: &Handles<Dut>, txn: u16) -> Option<(u64, ICacheToFetchResp)> {
     h.shared
         .resp_log
@@ -1951,6 +2139,482 @@ async fn flush_auto<Dut>(
             });
         }
     }
+}
+
+
+// ---------------------------------------------------------------- directed: trace / prefetch / ic_inv
+/// Finding 7 single-form scenarios: capture line-reference
+/// validity, prefetch install/refresh/suppression (spec 4.8c),
+/// and physical invalidation against a pending fill and a
+/// stalled ring response (spec 4.8b).
+fn trace_single<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Future<Output = ()>>> {
+    Box::pin(async move {
+        h.shared.peer.borrow_mut().mode = PeerMode::Manual;
+
+        // Capture validity: a fill waiter and a hit carry the
+        // live reference. A check miss, a translation fault, and
+        // a permission fault carry no usable reference, so none
+        // of them can authorize trace capture (spec 4.8b).
+        let r = req(1, 0x1000, 32);
+        expect_itlb(&ctx, &h, &r);
+        expect_mem(&ctx, &h, 0x1000, 0);
+        present1(&ctx, &h, r).await;
+        expect_data(&ctx, &h, 1, 0x1000, 32, line_data(0x1000), "miss");
+        answer_itlb(&ctx, &h, 0, itlb_resp(1, 0x1000, ITLB_PERM_FULL, 0, 0)).await;
+        wait_mem_count(&ctx, &h, 1).await;
+        let (_, mr) = last_mem(&h);
+        answer_mem(&ctx, &h, mr.mshr_id, line_data(0x1000), false).await;
+        let (_, fill_resp) = wait_resp(&ctx, &h, 1).await.expect("fill resp");
+        check(
+            &ctx,
+            fill_resp.line_ref.valid && fill_resp.line_ref_usable,
+            "fill waiter carries a live line reference".into(),
+        );
+        let live_ref = fill_resp.line_ref;
+
+        let r = req(2, 0x1000, 32);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_data(&ctx, &h, 2, 0x1000, 32, line_data(0x1000), "hit");
+        answer_itlb(&ctx, &h, 0, itlb_resp(2, 0x1000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, hit_resp) = wait_resp(&ctx, &h, 2).await.expect("hit resp");
+        check(
+            &ctx,
+            hit_resp.line_ref == live_ref && hit_resp.line_ref_usable,
+            "hit carries the resident line reference".into(),
+        );
+
+        let mem_before = mem_count(&h);
+        let r = check_req(3, 0x2000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_check(&ctx, &h, 3, "miss");
+        answer_itlb(&ctx, &h, 0, itlb_resp(3, 0x2000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, chk) = wait_resp(&ctx, &h, 3).await.expect("check miss resp");
+        check(
+            &ctx,
+            chk.check_status == ICacheCheckStatus::CheckMiss
+                && !chk.line_ref.valid
+                && !chk.line_ref_usable
+                && chk.data == Bits::<512>::ZERO,
+            "check miss carries no reference and no data".into(),
+        );
+        check(
+            &ctx,
+            mem_count(&h) == mem_before,
+            "check miss allocates no miss entry".into(),
+        );
+
+        let r = check_req(4, 0x3000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_fault(&ctx, &h, 4, ICACHE_FAULT_INSTR_PAGE_FAULT, 0x3000, 0, 0);
+        answer_itlb(
+            &ctx,
+            &h,
+            0,
+            itlb_resp(4, 0x3000, 0, ICACHE_FAULT_INSTR_PAGE_FAULT, 0x3000),
+        )
+        .await;
+        let (_, flt) = wait_resp(&ctx, &h, 4).await.expect("check fault resp");
+        check(
+            &ctx,
+            flt.check_status == ICacheCheckStatus::Fault
+                && !flt.line_ref.valid
+                && !flt.line_ref_usable,
+            "check fault carries no reference".into(),
+        );
+
+        let r = check_req(5, 0x1000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_fault(&ctx, &h, 5, ICACHE_FAULT_INSTR_ACCESS, 0x1000, 0, 0);
+        answer_itlb(&ctx, &h, 0, itlb_resp(5, 0x1000, ITLB_PERM_R, 0, 0)).await;
+        let (_, perm) = wait_resp(&ctx, &h, 5).await.expect("perm fault resp");
+        check(
+            &ctx,
+            !perm.line_ref.valid && !perm.line_ref_usable,
+            "permission fault on a resident line carries no reference".into(),
+        );
+        h.shared.op("capture_line_ref_validity");
+
+        // Prefetch install, resident refresh, stale suppression
+        // (spec 4.8c).
+        let epoch = 0; // reset epoch, no flush yet in this scenario
+        send_pf(&ctx, &h, 0x2000, 0x22, epoch).await;
+        wait_cycles(&ctx, 2).await;
+        let r = check_req(6, 0x2000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_check(&ctx, &h, 6, "hit");
+        answer_itlb(&ctx, &h, 0, itlb_resp(6, 0x2000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, pf_chk) = wait_resp(&ctx, &h, 6).await.expect("prefetch check resp");
+        check(
+            &ctx,
+            pf_chk.check_status == ICacheCheckStatus::CheckHit
+                && pf_chk.line_ref.valid
+                && pf_chk.line_ref_usable,
+            "prefetch install is resident with a live reference".into(),
+        );
+        h.shared.op("prefetch_install");
+        check(
+            &ctx,
+            send_mask(&ctx, &h, pf_chk.line_ref, 0, 0).await,
+            "mask-set on the prefetch reference is accepted".into(),
+        );
+        let revokes_before = h.shared.revoke_log.borrow().len();
+        send_pf(&ctx, &h, 0x2000, 0x33, epoch).await;
+        wait_cycles(&ctx, 2).await;
+        check(
+            &ctx,
+            h.shared.revoke_log.borrow().len() == revokes_before,
+            "resident refresh sends no revocation".into(),
+        );
+        let r = check_req(7, 0x2000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_check(&ctx, &h, 7, "hit");
+        answer_itlb(&ctx, &h, 0, itlb_resp(7, 0x2000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, refr) = wait_resp(&ctx, &h, 7).await.expect("refresh check resp");
+        check(
+            &ctx,
+            refr.line_ref == pf_chk.line_ref && refr.trace_mask != 0,
+            "resident refresh keeps generation and trace mask".into(),
+        );
+        h.shared.op("prefetch_resident_refresh");
+
+        send_pf(&ctx, &h, 0x4000, 0x44, epoch.wrapping_add(1)).await;
+        wait_cycles(&ctx, 2).await;
+        let r = check_req(8, 0x4000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_check(&ctx, &h, 8, "miss");
+        answer_itlb(&ctx, &h, 0, itlb_resp(8, 0x4000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, stale) = wait_resp(&ctx, &h, 8).await.expect("stale pf check resp");
+        check(
+            &ctx,
+            stale.check_status == ICacheCheckStatus::CheckMiss,
+            "stale-epoch prefetch installs nothing".into(),
+        );
+        h.shared.op("prefetch_suppressed");
+
+        // Physical invalidation against a pending fill: the ack
+        // waits for the fill, the waiter gets data with no
+        // usable reference, and the line does not install.
+        let r = req(9, 0x6000, 32);
+        expect_itlb(&ctx, &h, &r);
+        expect_mem(&ctx, &h, 0x6000, 0);
+        present1(&ctx, &h, r).await;
+        expect_data(&ctx, &h, 9, 0x6000, 32, line_data(0x6000), "miss");
+        answer_itlb(&ctx, &h, 0, itlb_resp(9, 0x6000, ITLB_PERM_FULL, 0, 0)).await;
+        let mem_before = mem_count(&h);
+        wait_mem_count(&ctx, &h, mem_before).await;
+        let (_, mr) = last_mem(&h);
+        let acks_before = ic_inv_ack_count(&h);
+        send_ic_inv(&ctx, &h, 0x6000, 9).await;
+        wait_cycles(&ctx, 3).await;
+        check(
+            &ctx,
+            ic_inv_ack_count(&h) == acks_before,
+            "ic_inv ack waits for the pending fill".into(),
+        );
+        answer_mem(&ctx, &h, mr.mshr_id, line_data(0x6000), false).await;
+        let (_, waiter) = wait_resp(&ctx, &h, 9).await.expect("pending fill resp");
+        check(
+            &ctx,
+            !waiter.line_ref.valid && !waiter.line_ref_usable,
+            "suppressed fill waiter carries no usable reference".into(),
+        );
+        wait_ic_inv_ack(&ctx, &h, acks_before + 1).await;
+        check(
+            &ctx,
+            h.shared.ic_inv_ack_log.borrow().last().map(|a| a.1.snoop_id) == Some(9),
+            "ic_inv ack names the snoop".into(),
+        );
+        let r = check_req(10, 0x6000);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_check(&ctx, &h, 10, "miss");
+        answer_itlb(&ctx, &h, 0, itlb_resp(10, 0x6000, ITLB_PERM_FULL, 0, 0)).await;
+        let (_, after) = wait_resp(&ctx, &h, 10).await.expect("post ic_inv check");
+        check(
+            &ctx,
+            after.check_status == ICacheCheckStatus::CheckMiss,
+            "pending fill does not install after ic_inv".into(),
+        );
+        h.shared.op("ic_inv_pending_fill");
+
+        // Physical invalidation against a stalled ring response:
+        // data and reference stay stable, usability clears, and
+        // the referenced line revokes.
+        check(
+            &ctx,
+            send_mask(&ctx, &h, live_ref, 0, 0).await,
+            "mask-set on the resident reference is accepted".into(),
+        );
+        h.resp_sink.borrow_mut().stall = true;
+        let r = req(11, 0x1000, 32);
+        expect_itlb(&ctx, &h, &r);
+        present1(&ctx, &h, r).await;
+        expect_data(&ctx, &h, 11, 0x1000, 32, line_data(0x1000), "hit");
+        answer_itlb(&ctx, &h, 0, itlb_resp(11, 0x1000, ITLB_PERM_FULL, 0, 0)).await;
+        wait_cycles(&ctx, 3).await;
+        check(
+            &ctx,
+            resp_for(&h, 11).is_none(),
+            "response held in the stalled ring".into(),
+        );
+        let acks_before = ic_inv_ack_count(&h);
+        send_ic_inv(&ctx, &h, 0x1000, 10).await;
+        wait_ic_inv_ack(&ctx, &h, acks_before + 1).await;
+        wait_cycles(&ctx, 2).await;
+        h.resp_sink.borrow_mut().stall = false;
+        let (_, held) = wait_resp(&ctx, &h, 11).await.expect("held resp");
+        check(
+            &ctx,
+            h.shared
+                .revoke_log
+                .borrow()
+                .iter()
+                .any(|(_, r)| *r == live_ref),
+            format!("stalled-ring line revokes its reference: live {live_ref:?} log {:?} sink_len {} held_mask {}", h.shared.revoke_log.borrow(), h.revoke_sink.borrow().len, held.trace_mask),
+        );
+        check(
+            &ctx,
+            held.line_ref == live_ref && !held.line_ref_usable,
+            "held response keeps its reference, marked unusable".into(),
+        );
+        h.shared.op("ic_inv_stalled_ring");
+    })
+}
+
+/// Finding 7 dual-form scenarios: dual and fault check-only,
+/// shared-pair epoch retranslation as separate lane requests
+/// (spec 4.8a), and the parked-retry bound (spec 4.3).
+fn trace_dual(ctx: Ctx, h: Handles<Dual>) -> Pin<Box<dyn Future<Output = ()>>> {
+    Box::pin(async move {
+        let mut model = RefModel::new(h.cfg);
+        h.shared.peer.borrow_mut().mode = PeerMode::Auto;
+        fetch_auto(&ctx, &h, &mut model, req(1, 0x1000, 32)).await;
+        fetch_auto(&ctx, &h, &mut model, req(2, 0x2000, 32)).await;
+        h.shared.peer.borrow_mut().mode = PeerMode::Manual;
+
+        // Dual check-only: both lanes check-hit, no data, no
+        // miss allocation, live references on both lanes.
+        let (a, b) = (check_req(3, 0x1000), check_req(4, 0x2020));
+        expect_itlb(&ctx, &h, &a);
+        expect_itlb(&ctx, &h, &b);
+        let mem_before = mem_count(&h);
+        check(
+            &ctx,
+            present(&ctx, &h, lanes2(a, b)).await == 2,
+            "dual check pair accepted".into(),
+        );
+        expect_check(&ctx, &h, 3, "hit");
+        expect_check(&ctx, &h, 4, "hit");
+        answer_itlb_both(
+            &ctx,
+            &h,
+            itlb_resp(3, 0x1000, ITLB_PERM_FULL, 0, 0),
+            itlb_resp(4, 0x2020, ITLB_PERM_FULL, 0, 0),
+        )
+        .await;
+        for txn in [3u16, 4] {
+            let (_, resp) = wait_resp(&ctx, &h, txn).await.expect("dual check resp");
+            check(
+                &ctx,
+                resp.check_status == ICacheCheckStatus::CheckHit
+                    && resp.line_ref.valid
+                    && resp.line_ref_usable
+                    && resp.data == Bits::<512>::ZERO,
+                format!("dual check lane txn {txn} check-hit with live reference"),
+            );
+        }
+        check(
+            &ctx,
+            mem_count(&h) == mem_before,
+            "dual check allocates no miss entry".into(),
+        );
+        h.shared.op("dual_check_only");
+        h.shared.op("capture_line_ref_validity");
+
+        // Dual check fault plus check miss: the fault lane gets
+        // its own fault address and no reference. The miss lane
+        // check-misses and allocates nothing.
+        let (a, b) = (check_req(5, 0x3000), check_req(6, 0x4020));
+        expect_itlb(&ctx, &h, &a);
+        expect_itlb(&ctx, &h, &b);
+        present(&ctx, &h, lanes2(a, b)).await;
+        expect_fault(&ctx, &h, 5, ICACHE_FAULT_INSTR_PAGE_FAULT, 0x3000, 0, 0);
+        expect_check(&ctx, &h, 6, "miss");
+        answer_itlb_both(
+            &ctx,
+            &h,
+            itlb_resp(5, 0x3000, 0, ICACHE_FAULT_INSTR_PAGE_FAULT, 0x3000),
+            itlb_resp(6, 0x4020, ITLB_PERM_FULL, 0, 0),
+        )
+        .await;
+        let (_, flt) = wait_resp(&ctx, &h, 5).await.expect("dual check fault");
+        let (_, miss) = wait_resp(&ctx, &h, 6).await.expect("dual check miss");
+        check(
+            &ctx,
+            flt.check_status == ICacheCheckStatus::Fault
+                && flt.fault_addr == 0x3000
+                && !flt.line_ref.valid
+                && !flt.line_ref_usable,
+            "dual check fault lane carries no reference".into(),
+        );
+        check(
+            &ctx,
+            miss.check_status == ICacheCheckStatus::CheckMiss
+                && !miss.line_ref.valid
+                && !miss.line_ref_usable,
+            "dual check miss lane carries no reference".into(),
+        );
+        check(
+            &ctx,
+            mem_count(&h) == mem_before,
+            "fault and miss checks allocate no miss entry".into(),
+        );
+        h.shared.op("check_only_fault");
+
+        // Shared-pair epoch retranslation: a same-page pair
+        // shares one translation. A flush voids it. The stale
+        // shared answer retranslates as separate lane requests.
+        let (a, b) = (req(7, 0x5000, 32), req(8, 0x5020, 32));
+        expect_itlb(&ctx, &h, &a);
+        let itlb_before = itlb_count(&h);
+        check(
+            &ctx,
+            present(&ctx, &h, lanes2(a, b)).await == 2,
+            "shared pair accepted".into(),
+        );
+        wait_itlb_count(&ctx, &h, itlb_before + 1).await;
+        wait_cycles(&ctx, 2).await;
+        check(
+            &ctx,
+            itlb_count(&h) == itlb_before + 1,
+            "shared pair issues one translation before the flush".into(),
+        );
+        expect_ack(&ctx, &h);
+        let acks = ack_count(&h);
+        send_flush(&ctx, &h, flush_req(FLUSH_INVALIDATE_ALL, 0, 0)).await;
+        wait_ack_count(&ctx, &h, acks + 1).await;
+        model.invalidate_all();
+        // Retranslation expectations register before the stale
+        // answer, in lane order.
+        expect_itlb(&ctx, &h, &a);
+        expect_itlb(&ctx, &h, &b);
+        answer_itlb(&ctx, &h, 0, itlb_resp(7, 0x5000, ITLB_PERM_FULL, 0, 0)).await;
+        wait_itlb_count(&ctx, &h, itlb_before + 3).await;
+        {
+            let log = h.shared.itlb_log.borrow();
+            let first = log[itlb_before + 1];
+            let second = log[itlb_before + 2];
+            check(
+                &ctx,
+                first.1 == 0 && first.2.txn_id == 7 && second.1 == 1 && second.2.txn_id == 8,
+                format!(
+                    "shared pair retranslates as separate lanes: ({},{}) ({},{})",
+                    first.1, first.2.txn_id, second.1, second.2.txn_id
+                ),
+            );
+        }
+        expect_mem(&ctx, &h, 0x5000, 0);
+        expect_data(&ctx, &h, 7, 0x5000, 32, line_data(0x5000), "miss");
+        expect_data(&ctx, &h, 8, 0x5020, 32, line_data(0x5000), "coalesce");
+        let mem_before = mem_count(&h);
+        answer_itlb_both(
+            &ctx,
+            &h,
+            itlb_resp(7, 0x5000, ITLB_PERM_FULL, 0, 0),
+            itlb_resp(8, 0x5020, ITLB_PERM_FULL, 0, 0),
+        )
+        .await;
+        wait_mem_count(&ctx, &h, mem_before + 1).await;
+        let (_, mr) = last_mem(&h);
+        answer_mem(&ctx, &h, mr.mshr_id, line_data(0x5000), false).await;
+        let (_, ra) = wait_resp(&ctx, &h, 7).await.expect("retranslated older");
+        let (_, rb) = wait_resp(&ctx, &h, 8).await.expect("retranslated younger");
+        check(
+            &ctx,
+            ra.line_ref.valid
+                && ra.line_ref_usable
+                && rb.line_ref == ra.line_ref
+                && rb.line_ref_usable,
+            "retranslated pair fills with one live reference".into(),
+        );
+        model.install(0x5000, 0x5000, line_data(0x5000), None);
+        h.shared.op("shared_pair_epoch_retranslate");
+
+        // Parked-retry bound: the younger different-line miss
+        // parks translated. New hit work on its bank does not
+        // starve it. Its allocation lands within the park-slot
+        // bound of its translation answer (spec 4.3).
+        let (a, b) = (req(9, 0x6000, 32), req(10, 0x7020, 32));
+        expect_itlb(&ctx, &h, &a);
+        expect_itlb(&ctx, &h, &b);
+        expect_mem(&ctx, &h, 0x6000, 0);
+        expect_mem(&ctx, &h, 0x7000, 0);
+        present(&ctx, &h, lanes2(a, b)).await;
+        expect_data(&ctx, &h, 9, 0x6000, 32, line_data(0x6000), "miss");
+        expect_data(&ctx, &h, 10, 0x7020, 32, line_data(0x7000), "parked");
+        answer_itlb_both(
+            &ctx,
+            &h,
+            itlb_resp(9, 0x6000, ITLB_PERM_FULL, 0, 0),
+            itlb_resp(10, 0x7020, ITLB_PERM_FULL, 0, 0),
+        )
+        .await;
+        // New hit work on the parked request bank.
+        let hb = req(12, 0x5020, 32);
+        expect_itlb(&ctx, &h, &hb);
+        present1(&ctx, &h, hb).await;
+        expect_data(&ctx, &h, 12, 0x5020, 32, line_data(0x5000), "hit");
+        answer_itlb(&ctx, &h, 0, itlb_resp(12, 0x5020, ITLB_PERM_FULL, 0, 0)).await;
+        wait_resp(&ctx, &h, 12).await;
+        let mem_before = mem_count(&h);
+        wait_mem_count(&ctx, &h, mem_before).await;
+        let young_answer = h
+            .shared
+            .itlb_resp_log
+            .borrow()
+            .iter()
+            .find(|(_, _, r)| r.txn_id == 10)
+            .map(|(c, _, _)| *c)
+            .unwrap_or(0);
+        let young_mem = h
+            .shared
+            .mem_log
+            .borrow()
+            .iter()
+            .find(|(_, r)| r.paddr == 0x7000)
+            .map(|(c, _)| *c);
+        check(
+            &ctx,
+            young_mem.is_some_and(|c| c <= young_answer + h.cfg.twb as u64),
+            format!(
+                "parked retry allocates within the park-slot bound: answer {young_answer} mem {young_mem:?} bound {}",
+                h.cfg.twb
+            ),
+        );
+        // Drain both miss entries.
+        let mems: Vec<ICacheMemReq> = h
+            .shared
+            .mem_log
+            .borrow()
+            .iter()
+            .filter(|(_, r)| r.paddr == 0x6000 || r.paddr == 0x7000)
+            .map(|(_, r)| *r)
+            .collect();
+        check(&ctx, mems.len() == 2, "both dual misses allocate".into());
+        for mr in mems {
+            answer_mem(&ctx, &h, mr.mshr_id, line_data(mr.paddr), false).await;
+        }
+        wait_resp(&ctx, &h, 9).await;
+        wait_resp(&ctx, &h, 10).await;
+        h.shared.op("retry_bound");
+    })
 }
 
 // ---------------------------------------------------------------- directed: core
@@ -2979,7 +3643,10 @@ fn flush_epoch<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Future<Ou
         };
         h.fence_sink.borrow_mut().delay = 6;
         let mut fr = flush_req(FLUSH_INVALIDATE_ALL, 0, 0);
-        fr.fence = Some(fence);
+        fr.fence_form = fence.form + 1;
+        fr.fence_scope_addr = fence.scope.addr;
+        fr.fence_scope_asid = fence.scope.asid;
+        fr.fence_scope_vmid = fence.scope.vmid;
         expect_fence(&ctx, &h, fence);
         expect_ack(&ctx, &h);
         let acks = ack_count(&h);
@@ -3000,23 +3667,25 @@ fn flush_epoch<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Future<Ou
         model.invalidate_all();
         h.shared.op("flush_fence");
 
-        // Fence fields ignored on form 1 (spec 4.7).
+        // Form 1 carries no fence (spec 4.7). A fence form on a
+        // by-VA or range flush asserts at intake; the directed
+        // should-panic tests in icache_v2 cover that leg.
         fetch_auto(&ctx, &h, &mut model, req(txn, 0x1000, 32)).await;
         txn += 1;
         let fences = h.shared.fence_log.borrow().len();
-        let mut fr = flush_req(FLUSH_INVALIDATE_BY_VA, 0x1000, 0);
-        fr.fence = Some(fence);
+        let fr = flush_req(FLUSH_INVALIDATE_BY_VA, 0x1000, 0);
+        check(&ctx, fr.fence_form == 0, "form 1 fence form is none".into());
         flush_auto(&ctx, &h, &mut model, fr, &[(0x1000, Some(0x1000))]).await;
         check(
             &ctx,
             h.shared.fence_log.borrow().len() == fences,
-            "form 1 ignores fence fields".into(),
+            "form 1 issues no fence".into(),
         );
         let out = fetch_auto(&ctx, &h, &mut model, req(txn, 0x1000, 32)).await;
         check(
             &ctx,
             out == "miss",
-            "form 1 with fence still invalidates by VA".into(),
+            "form 1 invalidates by VA".into(),
         );
 
         // Epoch stale fill: answers waiters with pre-fence bytes,
@@ -3238,7 +3907,10 @@ fn flush_epoch<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Future<Ou
         h.shared.peer.borrow_mut().mode = PeerMode::Auto;
         h.fence_sink.borrow_mut().delay = 8;
         let mut fr = flush_req(FLUSH_INVALIDATE_ALL, 0, 0);
-        fr.fence = Some(fence);
+        fr.fence_form = fence.form + 1;
+        fr.fence_scope_addr = fence.scope.addr;
+        fr.fence_scope_asid = fence.scope.asid;
+        fr.fence_scope_vmid = fence.scope.vmid;
         expect_fence(&ctx, &h, fence);
         expect_ack(&ctx, &h);
         expect_ack(&ctx, &h);
@@ -4461,10 +5133,10 @@ fn mini<
     let itlb_sink = sim.add_named("itlb_sink", ItlbSink::construct());
     let ack_sink = sim.add_named("ack_sink", AckSink::construct());
     let fence_sink = sim.add_named("fence_sink", FenceSink::construct());
-    let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
-    bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
+    let ic_ack_sink = sim.add_named("ic_ack_sink", IcAckSink::construct());
     {
         let mut d = dut.borrow_mut();
+        bind(&mut d.ic_inv_ack, &ic_ack_sink, IcAckSink::recv_ref());
         bind(&mut d.icache_to_fetch, &resp_sink, RespSink::recv_ref());
         bind(&mut d.icache_to_fetch2, &resp_sink2, RespSink::recv_ref());
         bind(&mut d.mem_req, &mem_sink, MemSink::recv_ref());
@@ -4682,6 +5354,26 @@ fn uvm_dual_directed() {
     assert!(result.passed, "{}", result.report);
 }
 #[test]
+fn uvm_trace_single() {
+    let (result, _s) = run_scenario::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>(
+        "icache_trace_single",
+        7,
+        CFG_SINGLE,
+        trace_single,
+    );
+    assert!(result.passed, "{}", result.report);
+}
+#[test]
+fn uvm_trace_dual() {
+    let (result, _s) = run_scenario::<4, 2, 64, 4, 8, 8, 40, 2, 4, 2>(
+        "icache_trace_dual",
+        7,
+        CFG_DUAL,
+        trace_dual,
+    );
+    assert!(result.passed, "{}", result.report);
+}
+#[test]
 fn uvm_flush_epoch_single() {
     let (result, _s) = run_scenario::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>(
         "icache_flush_single",
@@ -4842,6 +5534,18 @@ fn uvm_coverage_closure() {
             1,
             CFG_DUAL,
             random_burst,
+        ),
+        run_scenario::<4, 2, 64, 4, 8, 4, 36, 1, 1, 8>(
+            "closure_trace_single",
+            7,
+            CFG_SINGLE,
+            trace_single,
+        ),
+        run_scenario::<4, 2, 64, 4, 8, 8, 40, 2, 4, 2>(
+            "closure_trace_dual",
+            7,
+            CFG_DUAL,
+            trace_dual,
         ),
     ];
     for (result, shared) in &runs {

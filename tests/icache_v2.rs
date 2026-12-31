@@ -6,12 +6,15 @@ use nova::cl::icache_v2::{
     bind_ic_inv_ack_sink, pure as ic_pure, FetchReqLanes, ICacheV2CL, IcInvAckSinkCL,
     FLUSH_TXN_ID,
 };
+use nova::cl::pl2_cache::IcPrefetchPush;
 use nova::cl::types::{
-    FetchToICacheReq, ICacheCheckStatus, ICacheFlushAck, ICacheFlushReq, ICacheMemReq, ICacheMemResp,
+    FetchToICacheReq, ICacheCheckStatus, ICacheFlushAck, ICacheFlushReq, ICacheLineRef,
+    ICacheMaskSetReq, ICacheMaskSetResp, ICacheMemReq, ICacheMemResp, IcInvReq,
     ICacheToFetchResp, ITLBReq, ITLBResp, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
     FLUSH_INVALIDATE_BY_RANGE, FLUSH_INVALIDATE_BY_VA, ICACHE_FAULT_INSTR_ACCESS,
     ICACHE_FAULT_INSTR_PAGE_FAULT, ICACHE_FAULT_NONE, ICACHE_FLUSH_ACK_EMPTY,
-    ICACHE_FLUSH_REQ_EMPTY, ICACHE_MEM_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY, ITLB_PERM_FULL,
+    ICACHE_FLUSH_REQ_EMPTY, ICACHE_LINE_REF_ALL, ICACHE_LINE_REF_EMPTY, ICACHE_MEM_REQ_EMPTY, ICACHE_TO_FETCH_RESP_EMPTY,
+    ITLB_PERM_FULL,
     ITLB_REQ_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Bits, Caller, CompHandle, Pending, PendingBatch, Sim};
@@ -24,6 +27,8 @@ struct FetchRespSink {
     pub items: [ICacheToFetchResp; 32],
     #[state(default = 0)]
     pub len: usize,
+    #[state(default = true)]
+    pub accept: bool,
     #[pending]
     pub in_q: PendingBatch<ICacheToFetchResp, 32>,
 }
@@ -34,7 +39,7 @@ impl FetchRespSink {
 }
 #[cl_impl]
 impl FetchRespSink {
-    #[callee]
+    #[callee(rdy = self.accept)]
     pub fn recv(&mut self, resp: ICacheToFetchResp) {
         self.in_q.push(resp);
     }
@@ -42,6 +47,44 @@ impl FetchRespSink {
     pub fn commit(&mut self) {
         for r in self.in_q.drain() {
             if self.len < 32 {
+                self.items[self.len] = r;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+#[cl_component]
+struct RevokeSink {
+    #[state(default = [ICACHE_LINE_REF_EMPTY; 128])]
+    pub items: [ICacheLineRef; 128],
+    #[state(default = 0)]
+    pub len: usize,
+    #[state(default = true)]
+    pub accept: bool,
+    #[pending]
+    pub in_q: PendingBatch<ICacheLineRef, 128>,
+}
+impl RevokeSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+    fn all(&self) -> Vec<ICacheLineRef> {
+        let mut out = self.items[..self.len].to_vec();
+        out.extend_from_slice(self.in_q.as_slice());
+        out
+    }
+}
+#[cl_impl]
+impl RevokeSink {
+    #[callee(rdy = self.accept)]
+    pub fn recv(&mut self, lref: ICacheLineRef) {
+        self.in_q.push(lref);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for r in self.in_q.drain() {
+            if self.len < 128 {
                 self.items[self.len] = r;
                 self.len += 1;
             }
@@ -196,7 +239,11 @@ struct Harness {
     flush_sink: CompHandle<FlushAckSink>,
     itlb_sink: CompHandle<ITLBReqSink>,
     fence_receiver: CompHandle<FenceReceiver>,
+    revoke_sink: CompHandle<RevokeSink>,
     fetch_in: Caller<FetchReqLanes, usize>,
+    mask_in: Caller<ICacheMaskSetReq, ICacheMaskSetResp>,
+    ic_inv_in: Caller<IcInvReq, ()>,
+    pf_in: Caller<IcPrefetchPush, ()>,
     mem_in: Caller<ICacheMemResp, ()>,
     itlb_in: Caller<ITLBResp, ()>,
     flush_in: Caller<ICacheFlushReq, ()>,
@@ -214,7 +261,10 @@ impl Harness {
         if let Some(s) = seed {
             sim.set_sched_seed(s);
         }
-        let dut = sim.add_named("icache_v2", ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct());
+        let mut ic_comp = ICacheV2CL::<4, 2, 64, 4, 8, 4, 36>::construct();
+        ic_comp.enable_trace_revoke();
+        let dut = sim.add_named("icache_v2", ic_comp);
+        let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
         let ic_ack_sink = sim.add_named("ic_ack_sink", IcInvAckSinkCL::construct());
         bind_ic_inv_ack_sink(&dut, &ic_ack_sink);
         let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
@@ -232,6 +282,10 @@ impl Harness {
             bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
             bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
             bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
+            bind(&mut d.trace_revoke_out[0], &revoke_sink, RevokeSink::recv_ref());
+            bind(&mut d.trace_revoke_builder_out[0], &revoke_sink, RevokeSink::recv_ref());
+            bind(&mut d.trace_revoke_cache_out[0], &revoke_sink, RevokeSink::recv_ref());
+            bind(&mut d.trace_revoke_fetch_out[0], &revoke_sink, RevokeSink::recv_ref());
         }
 
         type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
@@ -239,14 +293,23 @@ impl Harness {
         let mut mem_in = Caller::unbound();
         let mut itlb_in = Caller::unbound();
         let mut flush_in = Caller::unbound();
+        let mut mask_in = Caller::unbound();
+        let mut ic_inv_in = Caller::unbound();
+        let mut pf_in = Caller::unbound();
         bind(&mut fetch_in, &dut, IC::icache_from_fetch_ref());
         bind(&mut mem_in, &dut, IC::mem_resp_ref());
         bind(&mut itlb_in, &dut, IC::itlb_resp_ref());
         bind(&mut flush_in, &dut, IC::flush_req_ref());
+        bind(&mut mask_in, &dut, IC::set_trace_mask_ref());
+        bind(&mut ic_inv_in, &dut, IC::ic_inv_req_ref());
+        bind(&mut pf_in, &dut, IC::ic_prefetch_push_ref());
         sim.declare_external(&fetch_in);
         sim.declare_external(&mem_in);
         sim.declare_external(&itlb_in);
         sim.declare_external(&flush_in);
+        sim.declare_external(&mask_in);
+        sim.declare_external(&ic_inv_in);
+        sim.declare_external(&pf_in);
         sim.elaborate().expect("elaborate ICacheV2CL");
 
         Harness {
@@ -257,7 +320,11 @@ impl Harness {
             flush_sink,
             itlb_sink,
             fence_receiver,
+            revoke_sink,
             fetch_in,
+            mask_in,
+            ic_inv_in,
+            pf_in,
             mem_in,
             itlb_in,
             flush_in,
@@ -403,6 +470,45 @@ impl Harness {
         let mut out = b.items[..b.len].to_vec();
         out.extend_from_slice(b.in_q.as_slice());
         out
+    }
+
+    fn set_mask(&mut self, lref: ICacheLineRef, window_half: u8, granule: u8) -> bool {
+        let m = self.mask_in.clone();
+        let out = std::rc::Rc::new(std::cell::Cell::new(false));
+        let out2 = out.clone();
+        self.sim.tick_with(|| {
+            let resp = m.call(ICacheMaskSetReq {
+                valid: true,
+                line_ref: lref,
+                window_half,
+                granule,
+            });
+            out2.set(resp.valid && resp.accepted);
+        });
+        self.sim.tick();
+        out.get()
+    }
+
+    fn ic_inv(&mut self, line_addr: u64, snoop_id: u16) {
+        let c = self.ic_inv_in.clone();
+        self.sim.tick_with(|| {
+            c.call(IcInvReq { space: 0, line_addr, snoop_id });
+        });
+    }
+
+    fn prefetch(&mut self, line_addr: u64, data: [u8; 64], epoch: u64) {
+        let c = self.pf_in.clone();
+        self.sim.tick_with(|| {
+            c.call(IcPrefetchPush { space: 0, line_addr, line_data: data, epoch });
+        });
+        self.sim.tick();
+    }
+
+    fn check_hit(&mut self, txn_id: u16, vaddr: u64) -> ICacheToFetchResp {
+        let mut req = mk_fetch(txn_id, vaddr, 32);
+        req.check_only = true;
+        self.inject_fetch(req);
+        self.await_resp(txn_id)
     }
 
     fn await_resp(&mut self, txn_id: u16) -> ICacheToFetchResp {
@@ -710,7 +816,10 @@ fn flush_ack_waits_for_the_named_fence_to_finish() {
     };
     let mut flush = ICACHE_FLUSH_REQ_EMPTY;
     flush.valid = true;
-    flush.fence = Some(fence);
+    flush.fence_form = fence.form + 1;
+    flush.fence_scope_addr = fence.scope.addr;
+    flush.fence_scope_asid = fence.scope.asid;
+    flush.fence_scope_vmid = fence.scope.vmid;
     let request = h.flush_in.clone();
     h.sim.tick_with(|| request.call(flush));
 
@@ -964,6 +1073,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
     let fence_receiver = sim.add_named("fence_rx", FenceReceiver::cl_new());
     let tdir = sim.add_named("tdir", TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
     let inv_ack = sim.add_named("inv_ack", IcInvAckSinkCL::construct());
     bind_ic_inv_ack_sink(&dut, &inv_ack);
     {
@@ -980,11 +1090,14 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
             &tdir,
             TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref(),
         );
+        bind(&mut d.trace_revoke_builder_out[0], &revoke_sink, RevokeSink::recv_ref());
+        bind(&mut d.trace_revoke_cache_out[0], &revoke_sink, RevokeSink::recv_ref());
+        bind(&mut d.trace_revoke_fetch_out[0], &revoke_sink, RevokeSink::recv_ref());
     }
 
     let mut fetch_in: Caller<FetchReqLanes, usize> = Caller::unbound();
     let mut itlb_in: Caller<ITLBResp, ()> = Caller::unbound();
-    let mut call_set_mask: Caller<nova::cl::types::ICacheLineRef, ()> = Caller::unbound();
+    let mut call_set_mask: Caller<ICacheMaskSetReq, ICacheMaskSetResp> = Caller::unbound();
     let mut call_ic_inv: Caller<IcInvReq, ()> = Caller::unbound();
     bind(&mut fetch_in, &dut, IC::icache_from_fetch_ref());
     bind(&mut itlb_in, &dut, IC::itlb_resp_ref());
@@ -1049,7 +1162,13 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     dreq.path.line_refs[0] = lref;
     let (eidx, _ver) = tdir.borrow_mut().install_alloc(dreq);
     sim.tick_with(|| {
-        call_set_mask.call(lref);
+        let resp = call_set_mask.call(ICacheMaskSetReq {
+            valid: true,
+            line_ref: lref,
+            window_half: 0,
+            granule: 0,
+        });
+        assert!(resp.accepted, "mask-set on a live ref must be accepted");
     });
     sim.tick();
     assert!(tdir.borrow().entries[eidx].valid);
@@ -1068,5 +1187,654 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     assert!(
         !tdir.borrow().entries[eidx].valid,
         "back-invalidation must revoke matching line_ref entry in TraceDirectoryCL"
+    );
+}
+
+
+#[test]
+fn finding1_fill_waiter_resp_carries_installed_line_ref() {
+    let mut h = Harness::new(None);
+    h.map_va(0x1000, 0x5000, 0, ITLB_PERM_FULL);
+    h.map_va(0x1020, 0x5020, 0, ITLB_PERM_FULL);
+    h.map_va(0x1100, 0x5100, 0, ITLB_PERM_FULL);
+    let line = distinct_line();
+
+    // Two coalesced waiters on one miss: both fill responses must
+    // carry the installed line reference (ICache spec 4.8b: a data
+    // response without a live installation cannot authorize capture).
+    h.inject_fetch(mk_fetch(1, 0x1000, 32));
+    h.run(2);
+    h.inject_fetch(mk_fetch(2, 0x1020, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+    let mid = h.all_mem_reqs()[0].mshr_id;
+    h.inject_mem_resp(mid, line, false);
+    let r1 = h.await_resp(1);
+    let r2 = h.await_resp(2);
+    assert!(r1.line_ref.valid, "fill waiter response must carry a valid line_ref");
+    assert!(r2.line_ref.valid, "coalesced waiter response must carry a valid line_ref");
+    assert_eq!(r1.line_ref, r2.line_ref, "waiters on one fill name one installation");
+
+    // A later check-only hit names the same installed identity.
+    let mut r_chk = mk_fetch(3, 0x1000, 32);
+    r_chk.check_only = true;
+    h.inject_fetch(r_chk);
+    let r3 = h.await_resp(3);
+    assert_eq!(r3.check_status, ICacheCheckStatus::CheckHit);
+    assert_eq!(r3.line_ref, r1.line_ref, "check hit must name the fill installation");
+
+    // An error fill installs nothing: the response ref stays empty.
+    h.inject_fetch(mk_fetch(4, 0x1100, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 2);
+    let mid2 = h.all_mem_reqs()[1].mshr_id;
+    h.inject_mem_resp(mid2, line, true);
+    let r4 = h.await_resp(4);
+    assert_ne!(r4.fault, ICACHE_FAULT_NONE);
+    assert!(!r4.line_ref.valid, "error/no-install response must keep an empty line_ref");
+}
+
+#[test]
+fn finding1_flush_va_range_all_revoke_trace_ref_and_refill_gen_differs() {
+    use nova::cl::trace_directory::{TraceDirectoryCL, TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
+
+    type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
+    let mut sim = Sim::new();
+    let mut ic_comp = IC::construct();
+    ic_comp.enable_trace_revoke();
+    let dut = sim.add_named("icache", ic_comp);
+    let fetch_sink = sim.add_named("fetch_sink", FetchRespSink::construct());
+    let mem_sink = sim.add_named("mem_sink", MemReqSink::construct());
+    let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());
+    let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
+    let fence_receiver = sim.add_named("fence_rx", FenceReceiver::cl_new());
+    let tdir = sim.add_named("tdir", TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let revoke_sink = sim.add_named("revoke_sink", RevokeSink::construct());
+    let inv_ack = sim.add_named("inv_ack", IcInvAckSinkCL::construct());
+    bind_ic_inv_ack_sink(&dut, &inv_ack);
+    {
+        let mut d = dut.borrow_mut();
+        bind(&mut d.icache_to_fetch, &fetch_sink, FetchRespSink::recv_ref());
+        bind(&mut d.icache_to_fetch2, &fetch_sink, FetchRespSink::recv_ref());
+        bind(&mut d.mem_req, &mem_sink, MemReqSink::recv_ref());
+        bind(&mut d.flush_ack, &flush_sink, FlushAckSink::recv_ref());
+        bind(&mut d.mmu_fence, &fence_receiver, FenceReceiver::fence_ref());
+        bind(&mut d.itlb_req, &itlb_sink, ITLBReqSink::recv_ref());
+        bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
+        bind(
+            &mut d.trace_revoke_out[0],
+            &tdir,
+            TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref(),
+        );
+        bind(&mut d.trace_revoke_builder_out[0], &revoke_sink, RevokeSink::recv_ref());
+        bind(&mut d.trace_revoke_cache_out[0], &revoke_sink, RevokeSink::recv_ref());
+        bind(&mut d.trace_revoke_fetch_out[0], &revoke_sink, RevokeSink::recv_ref());
+    }
+    let mut fetch_in: Caller<FetchReqLanes, usize> = Caller::unbound();
+    let mut itlb_in: Caller<ITLBResp, ()> = Caller::unbound();
+    let mut mem_in: Caller<ICacheMemResp, ()> = Caller::unbound();
+    let mut flush_in: Caller<ICacheFlushReq, ()> = Caller::unbound();
+    let mut call_set_mask: Caller<ICacheMaskSetReq, ICacheMaskSetResp> = Caller::unbound();
+    bind(&mut fetch_in, &dut, IC::icache_from_fetch_ref());
+    bind(&mut itlb_in, &dut, IC::itlb_resp_ref());
+    bind(&mut mem_in, &dut, IC::mem_resp_ref());
+    bind(&mut flush_in, &dut, IC::flush_req_ref());
+    bind(&mut call_set_mask, &dut, IC::set_trace_mask_ref());
+    sim.declare_external(&fetch_in);
+    sim.declare_external(&itlb_in);
+    sim.declare_external(&mem_in);
+    sim.declare_external(&flush_in);
+    sim.declare_external(&call_set_mask);
+    sim.elaborate().expect("elaborate finding1 flush revoke");
+
+    // Preload three lines in sets 0, 1, 2 (way 0), identity mapped.
+    let line = distinct_line();
+    let vas = [0x2000u64, 0x2040, 0x2080];
+    {
+        let mut d = dut.borrow_mut();
+        for va in vas {
+            let ptag = ic_pure::extract_ptag(va, 6, 2);
+            for c in 0..2 {
+                let hva = va + (c * 32) as u64;
+                let bset = ic_pure::bank_set(hva, 6, 4, 64, 1);
+                d.state_tag_valid[0][bset][0] = true;
+                d.state_tag_ptag[0][bset][0] = ptag;
+                d.state_data[0][bset][0] = ic_pure::line_half(line, c);
+            }
+        }
+    }
+
+    // Check-only hit each line, publish a directory entry naming its
+    // ref, and register the trace mask.
+    let mut lrefs = [nova::cl::types::ICACHE_LINE_REF_EMPTY; 3];
+    let mut eidxs = [0usize; 3];
+    for (i, va) in vas.iter().enumerate() {
+        let txn = 20 + i as u16;
+        let mut req = mk_fetch(txn, *va, 32);
+        req.check_only = true;
+        let lanes = FetchReqLanes { reqs: [req, FETCH_TO_ICACHE_REQ_EMPTY], count: 1 };
+        sim.tick_with(|| {
+            let _ = fetch_in.call(lanes);
+        });
+        sim.tick_with(|| {
+            itlb_in.call(ITLBResp {
+                valid: true, txn_id: txn, paddr: *va, perm: ITLB_PERM_FULL,
+                fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+            });
+        });
+        for _ in 0..3 {
+            sim.tick();
+        }
+        let resp = fetch_sink.borrow().items[i];
+        assert_eq!(resp.txn_id, txn);
+        assert_eq!(resp.check_status, ICacheCheckStatus::CheckHit);
+        assert!(resp.line_ref.valid);
+        lrefs[i] = resp.line_ref;
+        let mut dreq: TraceDirInstallReq = TRACE_DIR_INSTALL_REQ_EMPTY;
+        dreq.start_pc = *va;
+        dreq.tid = 0;
+        dreq.bank0_count = 1;
+        dreq.path.ft_count = 1;
+        dreq.path.line_refs[0] = resp.line_ref;
+        let (eidx, _ver) = tdir.borrow_mut().install_alloc(dreq);
+        eidxs[i] = eidx;
+    }
+    sim.tick_with(|| {
+        for lref in lrefs {
+            let resp = call_set_mask.call(ICacheMaskSetReq {
+                valid: true,
+                line_ref: lref,
+                window_half: 0,
+                granule: 0,
+            });
+            assert!(resp.accepted, "mask-set on a live ref must be accepted");
+        }
+    });
+    sim.tick();
+    for eidx in eidxs {
+        assert!(tdir.borrow().entries[eidx].valid);
+    }
+
+    // VA flush of line A revokes only A's trace reference.
+    let mut fl = ICACHE_FLUSH_REQ_EMPTY;
+    fl.valid = true;
+    fl.flush_type = FLUSH_INVALIDATE_BY_VA;
+    fl.vaddr = 0x2000;
+    sim.tick_with(|| flush_in.call(fl));
+    sim.tick();
+    sim.tick_with(|| {
+        itlb_in.call(ITLBResp {
+            valid: true, txn_id: FLUSH_TXN_ID, paddr: 0x2000, perm: ITLB_PERM_FULL,
+            fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+        });
+    });
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert!(!tdir.borrow().entries[eidxs[0]].valid, "VA flush must revoke the affected trace ref");
+    assert!(tdir.borrow().entries[eidxs[1]].valid, "VA flush must not revoke other lines");
+    assert!(tdir.borrow().entries[eidxs[2]].valid, "VA flush must not revoke other lines");
+
+    // Range flush covering only line B revokes only B.
+    let mut fl = ICACHE_FLUSH_REQ_EMPTY;
+    fl.valid = true;
+    fl.flush_type = FLUSH_INVALIDATE_BY_RANGE;
+    fl.vaddr = 0x2040;
+    fl.vaddr_end = 0x2080;
+    sim.tick_with(|| flush_in.call(fl));
+    sim.tick();
+    sim.tick_with(|| {
+        itlb_in.call(ITLBResp {
+            valid: true, txn_id: FLUSH_TXN_ID, paddr: 0x2000, perm: ITLB_PERM_FULL,
+            fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+        });
+    });
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert!(!tdir.borrow().entries[eidxs[1]].valid, "range flush must revoke the affected trace ref");
+    assert!(tdir.borrow().entries[eidxs[2]].valid, "range flush must not revoke lines outside the range");
+
+    // Flush-all revokes the remaining line C.
+    let mut fl = ICACHE_FLUSH_REQ_EMPTY;
+    fl.valid = true;
+    fl.flush_type = FLUSH_INVALIDATE_ALL;
+    sim.tick_with(|| flush_in.call(fl));
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert!(!tdir.borrow().entries[eidxs[2]].valid, "flush-all must revoke trace refs");
+
+    // Refill line A: the new installation has a different generation,
+    // so a pre-flush trace can never check-hit against it.
+    let lanes = FetchReqLanes::single(mk_fetch(30, 0x2000, 32));
+    sim.tick_with(|| {
+        let _ = fetch_in.call(lanes);
+    });
+    sim.tick_with(|| {
+        itlb_in.call(ITLBResp {
+            valid: true, txn_id: 30, paddr: 0x2000, perm: ITLB_PERM_FULL,
+            fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+        });
+    });
+    for _ in 0..4 {
+        sim.tick();
+    }
+    assert_eq!(mem_sink.borrow().len, 1, "refill must miss after flush");
+    let mid = mem_sink.borrow().items[0].mshr_id;
+    sim.tick_with(|| {
+        mem_in.call(ICacheMemResp { valid: true, data: line, mshr_id: mid, error: false });
+    });
+    for _ in 0..4 {
+        sim.tick();
+    }
+    let mut req = mk_fetch(31, 0x2000, 32);
+    req.check_only = true;
+    let lanes = FetchReqLanes { reqs: [req, FETCH_TO_ICACHE_REQ_EMPTY], count: 1 };
+    sim.tick_with(|| {
+        let _ = fetch_in.call(lanes);
+    });
+    sim.tick_with(|| {
+        itlb_in.call(ITLBResp {
+            valid: true, txn_id: 31, paddr: 0x2000, perm: ITLB_PERM_FULL,
+            fault: 0, fault_addr: 0, fault_addr2: 0, fault_inst: 0,
+        });
+    });
+    for _ in 0..4 {
+        sim.tick();
+    }
+    let sink = fetch_sink.borrow();
+    let chk = sink.items[sink.len - 1];
+    assert_eq!(chk.txn_id, 31);
+    assert_eq!(chk.check_status, ICacheCheckStatus::CheckHit);
+    assert!(chk.line_ref.valid);
+    assert_ne!(chk.line_ref, lrefs[0], "refilled line must not match the pre-flush trace ref");
+    assert_ne!(chk.line_ref.gen, lrefs[0].gen, "flush plus refill must advance the generation");
+}
+
+#[test]
+fn finding2_mask_window_granule_fold_or_failure_and_response_mask() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+
+    // Check hit before any mask-set: mask field present and zero,
+    // reference usable.
+    let r0 = h.check_hit(20, 0x2000);
+    assert_eq!(r0.check_status, ICacheCheckStatus::CheckHit);
+    assert!(r0.line_ref.valid && r0.line_ref_usable);
+    assert_eq!(r0.trace_mask, 0, "no start recorded yet");
+    let lref = r0.line_ref;
+
+    // Window 0: granule 1 (PC[2:1]=01, PC[4:3]=00) sets bit 1;
+    // granule 5 (PC[2:1]=01, PC[4:3]=01) folds to bit 0.
+    assert!(h.set_mask(lref, 0, 1), "live mask-set must be accepted");
+    assert!(h.set_mask(lref, 0, 5), "live mask-set must be accepted");
+    // Window 1 is a separate 4-bit mask: granule 2 sets bit 2 there.
+    assert!(h.set_mask(lref, 1, 2), "live mask-set must be accepted");
+
+    // Failure return: stale generation, bad window, bad granule.
+    let mut stale = lref;
+    stale.gen = stale.gen.wrapping_add(1);
+    assert!(!h.set_mask(stale, 0, 3), "stale ref mask-set must fail");
+    assert!(!h.set_mask(lref, 2, 0), "window outside the line must fail");
+    assert!(!h.set_mask(lref, 0, 16), "granule outside the window must fail");
+
+    // OR merge stands; failed sets changed nothing. Response mask
+    // names the selected window on check and data responses.
+    let r1 = h.check_hit(21, 0x2000);
+    assert_eq!(r1.trace_mask, 0b0011, "window 0 mask is the OR of folded starts");
+    let r2 = h.check_hit(22, 0x2020);
+    assert_eq!(r2.trace_mask, 0b0100, "window 1 mask is separate");
+    assert_eq!(r2.line_ref, lref, "one generation across both windows");
+    h.inject_fetch(mk_fetch(23, 0x2000, 32));
+    let r3 = h.await_resp(23);
+    assert_eq!(r3.trace_mask, 0b0011, "data response carries the window mask");
+    assert!(r3.line_ref_usable);
+
+    // A trace victim never clears a shared bit: hits and further
+    // mask-sets only OR; the bit stands until the occupant changes.
+    assert!(h.set_mask(lref, 0, 1));
+    let r4 = h.check_hit(24, 0x2000);
+    assert_eq!(r4.trace_mask, 0b0011);
+}
+
+#[test]
+fn finding2_generation_8bit_wrap_drains_before_reuse() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    // Drive the resident generation to the 8-bit maximum.
+    {
+        let mut d = h.dut.borrow_mut();
+        for c in 0..2 {
+            let bset = ic_pure::bank_set(0x2000 + (c as u64) * 32, 6, 4, 64, 1);
+            d.state_line_gen[0][bset][0] = 255;
+        }
+    }
+    let r0 = h.check_hit(20, 0x2000);
+    assert_eq!(r0.line_ref.gen, 255, "generation is 8 bits, not 4");
+    assert!(h.set_mask(r0.line_ref, 0, 0));
+
+    // Hold revocation delivery: the wrap must not reuse gen 1
+    // until the broadcast drain is delivered.
+    h.revoke_sink.borrow_mut().accept = false;
+    h.ic_inv(0x2000, 7);
+    h.run(4);
+    assert_eq!(h.dut.borrow().state_revoke_count, 2, "per-line revoke plus wrap broadcast queued");
+    // Refill the line while the drain is held: the new occupant
+    // issues no usable reference (generation 0) and mask-set fails.
+    h.inject_fetch(mk_fetch(21, 0x2000, 32));
+    h.run(4);
+    assert_eq!(h.all_mem_reqs().len(), 1);
+    let mid = h.all_mem_reqs()[0].mshr_id;
+    h.inject_mem_resp(mid, line, false);
+    let r1 = h.await_resp(21);
+    assert!(
+        !r1.line_ref.valid || !r1.line_ref_usable,
+        "no generation reuse before the wrap drain is delivered"
+    );
+    let r2 = h.check_hit(22, 0x2000);
+    assert_eq!(r2.check_status, ICacheCheckStatus::CheckHit);
+    assert!(
+        !r2.line_ref.valid || !r2.line_ref_usable,
+        "check hit during wrap drain carries no usable reference"
+    );
+
+    // Release the drain: broadcast reaches every fanout consumer,
+    // then generation 1 is reused for the resident occupant.
+    h.revoke_sink.borrow_mut().accept = true;
+    h.run(4);
+    assert_eq!(h.dut.borrow().state_revoke_count, 0);
+    assert!(
+        h.revoke_sink.borrow().all().contains(&ICACHE_LINE_REF_ALL),
+        "wrap drain is a broadcast invalidation"
+    );
+    let r3 = h.check_hit(23, 0x2000);
+    assert!(r3.line_ref.valid && r3.line_ref_usable);
+    assert_eq!(r3.line_ref.gen, 1, "generation 1 reused only after drain");
+    assert!(h.set_mask(r3.line_ref, 0, 0), "mask-set works after drain");
+}
+
+#[test]
+fn finding2_lossless_revoke_queue_backpressure_and_flush() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    // Hold every revocation consumer. Fill the revoke queue with
+    // 16 per-line revocations (depth 16): each round installs a
+    // referenced line and back-invalidates it.
+    h.revoke_sink.borrow_mut().accept = false;
+    for i in 0..16u8 {
+        h.preload_line(0x2000, 0x2000, line, 0);
+        {
+            let mut d = h.dut.borrow_mut();
+            for c in 0..2 {
+                let bset = ic_pure::bank_set(0x2000 + (c as u64) * 32, 6, 4, 64, 1);
+                d.state_line_gen[0][bset][0] = i + 1;
+                d.state_trace_mask[0][bset][0] = 0;
+            }
+        }
+        let r = h.check_hit(20 + i as u16, 0x2000);
+        assert!(h.set_mask(r.line_ref, 0, 0));
+        h.ic_inv(0x2000, i as u16);
+        h.run(3);
+    }
+    assert_eq!(
+        h.dut.borrow().state_revoke_count, 16,
+        "revoke queue holds every revocation, none dropped"
+    );
+
+    // Queue full: a further back-invalidation of a referenced
+    // line waits (no ack, line stays) instead of dropping its
+    // revocation. A flush-all likewise waits to apply.
+    h.preload_line(0x2000, 0x2000, line, 0);
+    {
+        let mut d = h.dut.borrow_mut();
+        for c in 0..2 {
+            let bset = ic_pure::bank_set(0x2000 + (c as u64) * 32, 6, 4, 64, 1);
+            d.state_line_gen[0][bset][0] = 40;
+            d.state_trace_mask[0][bset][0] = 0;
+        }
+    }
+    let r = h.check_hit(60, 0x2000);
+    assert!(h.set_mask(r.line_ref, 0, 0));
+    h.ic_inv(0x2000, 99);
+    h.run(4);
+    let bset0 = ic_pure::bank_set(0x2000, 6, 4, 64, 1);
+    assert!(
+        h.dut.borrow().state_tag_valid[0][bset0][0],
+        "ic_inv waits for revoke room instead of dropping the revocation"
+    );
+
+    // Release consumers: queue drains in order, the held
+    // invalidation then applies and its revocation follows.
+    h.revoke_sink.borrow_mut().accept = true;
+    h.run(24);
+    assert_eq!(h.dut.borrow().state_revoke_count, 0);
+    assert!(
+        !h.dut.borrow().state_tag_valid[0][bset0][0],
+        "held ic_inv applies after the queue drains"
+    );
+    let delivered = h.revoke_sink.borrow().all();
+    // Four fanout consumers per revocation, 17 revocations.
+    assert_eq!(delivered.len(), 17 * 4, "every revocation reaches every consumer");
+    assert_eq!(delivered[0].gen, 1);
+    assert_eq!(delivered[16 * 4].gen, 40, "revocations stay in order");
+}
+
+#[test]
+fn finding2_flush_all_broadcast_revokes_every_referenced_line() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    // Reference every resident line (4 sets x 2 ways).
+    let mut txn = 20u16;
+    for set in 0..4u64 {
+        for way in 0..2usize {
+            let va = 0x2000 + set * 64 + (way as u64) * 0x1000;
+            h.preload_line(va, va, line, way);
+            let r = h.check_hit(txn, va);
+            txn += 1;
+            assert!(r.line_ref.valid);
+            assert!(h.set_mask(r.line_ref, 0, 0));
+        }
+    }
+    let mut fl = ICACHE_FLUSH_REQ_EMPTY;
+    fl.valid = true;
+    fl.flush_type = FLUSH_INVALIDATE_ALL;
+    let fl_in = h.flush_in.clone();
+    h.sim.tick_with(|| fl_in.call(fl));
+    h.run(6);
+    assert_eq!(h.all_flush_acks().len(), 1, "flush-all completes");
+    let delivered = h.revoke_sink.borrow().all();
+    assert!(
+        delivered.contains(&ICACHE_LINE_REF_ALL),
+        "flush-all revokes by broadcast, covering every referenced line"
+    );
+    assert_eq!(h.dut.borrow().state_revoke_count, 0, "broadcast drains");
+}
+
+#[test]
+fn finding2_stalled_ring_response_ref_unusable_after_ic_inv() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    let r0 = h.check_hit(20, 0x2000);
+    assert!(h.set_mask(r0.line_ref, 0, 0));
+
+    // Stall the response ring: Fetch does not accept.
+    h.fetch_sink.borrow_mut().accept = false;
+    h.inject_fetch(mk_fetch(21, 0x2000, 32));
+    h.run(4);
+    assert_eq!(h.dut.borrow().state_resp_count, 1, "response held in the ring");
+    assert_eq!(h.all_fetch_resps().len(), 1, "only the earlier check response delivered");
+
+    // Back-invalidate while the response is stalled.
+    h.ic_inv(0x2000, 7);
+    h.run(4);
+
+    // Release: the held response keeps txn/data/line_ref stable
+    // but its reference is marked unusable separately.
+    h.fetch_sink.borrow_mut().accept = true;
+    let r1 = h.await_resp(21);
+    assert_eq!(r1.line_ref, r0.line_ref, "held response reference stays stable");
+    assert!(!r1.line_ref_usable, "reference marked unusable after ic_inv");
+    assert_ne!(r1.data, Bits::<512>::ZERO, "held response data stays stable");
+}
+
+
+// Finding 6: a prefetch refresh of a resident line is the same
+// occupant. It updates the bytes and keeps generation, trace mask,
+// and the live line reference. It sends no revocation.
+#[test]
+fn finding6_prefetch_resident_refresh_keeps_ref_mask_and_sends_no_revoke() {
+    let mut h = Harness::new(None);
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    let r0 = h.check_hit(20, 0x2000);
+    assert!(r0.line_ref.valid && r0.line_ref_usable);
+    assert!(h.set_mask(r0.line_ref, 0, 0));
+    let revokes_before = h.revoke_sink.borrow().all().len();
+    let epoch = h.dut.borrow().state_flush_epoch;
+    h.prefetch(0x2000, [0xA5; 64], epoch);
+    h.run(3);
+    assert_eq!(
+        h.revoke_sink.borrow().all().len(),
+        revokes_before,
+        "resident refresh must not revoke the live reference"
+    );
+    let r1 = h.check_hit(21, 0x2000);
+    assert_eq!(r1.line_ref, r0.line_ref, "resident refresh keeps the generation");
+    assert!(r1.line_ref_usable);
+    assert_ne!(r1.trace_mask, 0, "resident refresh keeps the trace mask");
+    assert!(h.set_mask(r0.line_ref, 0, 1), "old reference stays live");
+    // Refreshed bytes are the resident bytes now.
+    h.inject_fetch(mk_fetch(22, 0x2000, 32));
+    let r2 = h.await_resp(22);
+    assert_eq!(r2.data, Bits::<512>::from_u128(0xA5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5)
+        | (Bits::<512>::from_u128(0xA5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5_A5A5) << 128));
+}
+
+// Finding 6: a stale-epoch push and a push for a line under
+// back-invalidation install nothing. A fresh push for a new line
+// installs and is then check-hit resident.
+#[test]
+fn finding6_prefetch_epoch_and_ic_inv_suppress_install() {
+    let mut h = Harness::new(None);
+    let epoch = h.dut.borrow().state_flush_epoch;
+    h.prefetch(0x2000, [0x11; 64], epoch.wrapping_add(1));
+    h.run(2);
+    let mut chk = mk_fetch(20, 0x2000, 32);
+    chk.check_only = true;
+    h.inject_fetch(chk);
+    let r0 = h.await_resp(20);
+    assert_eq!(r0.check_status, ICacheCheckStatus::CheckMiss, "stale epoch installs nothing");
+    assert!(!r0.line_ref.valid && !r0.line_ref_usable);
+    // Fresh epoch installs.
+    h.prefetch(0x2000, [0x22; 64], epoch);
+    h.run(2);
+    let r1 = h.check_hit(21, 0x2000);
+    assert_eq!(r1.check_status, ICacheCheckStatus::CheckHit);
+    assert!(r1.line_ref.valid && r1.line_ref_usable);
+    // Back-invalidate, then a same-epoch push in the suppression
+    // window must not resurrect the line.
+    // A push presented in the back-invalidation cycle loses.
+    // A later push is a new copy and may install.
+    {
+        let inv = h.ic_inv_in.clone();
+        let pf = h.pf_in.clone();
+        h.sim.tick_with(|| {
+            inv.call(IcInvReq { space: 0, line_addr: 0x2000, snoop_id: 7 });
+            pf.call(IcPrefetchPush {
+                space: 0,
+                line_addr: 0x2000,
+                line_data: [0x33; 64],
+                epoch,
+            });
+        });
+    }
+    h.run(4);
+    let mut chk2 = mk_fetch(22, 0x2000, 32);
+    chk2.check_only = true;
+    h.inject_fetch(chk2);
+    let r2 = h.await_resp(22);
+    assert_eq!(r2.check_status, ICacheCheckStatus::CheckMiss, "ic_inv suppression wins over prefetch");
+}
+
+// Finding 5: the flush port carries the flattened fence form and
+// scope fields of ICache spec 3.5. Form 1 is a virtual-memory
+// fence. The MMU neighbour receives form 0 with the same scope.
+#[test]
+fn finding5_flush_port_flattened_fence_fields_reach_mmu() {
+    let mut h = Harness::new(Some(12));
+    let mut flush = ICACHE_FLUSH_REQ_EMPTY;
+    flush.valid = true;
+    flush.fence_form = 1;
+    flush.fence_scope_addr = Some(0x5000);
+    flush.fence_scope_asid = Some(7);
+    flush.fence_scope_vmid = None;
+    let request = h.flush_in.clone();
+    h.sim.tick_with(|| request.call(flush));
+    for _ in 0..8 {
+        if h.fence_receiver.borrow().accepted.is_some() { break; }
+        h.sim.tick();
+    }
+    assert_eq!(
+        h.fence_receiver.borrow().accepted,
+        Some(MMUFence {
+            form: MMU_FENCE_SFENCE_VMA,
+            scope: MMUFenceScope { addr: Some(0x5000), asid: Some(7), vmid: None },
+        })
+    );
+    h.run(8);
+    assert_eq!(h.all_flush_acks().len(), 1, "ack follows fence completion");
+}
+
+// Finding 5: a fence on a by-VA flush is a protocol violation.
+// It must assert, never drop silently.
+#[test]
+#[should_panic(expected = "fence")] fn finding5_fence_on_va_flush_asserts() {
+    let mut h = Harness::new(None);
+    let mut flush = ICACHE_FLUSH_REQ_EMPTY;
+    flush.valid = true;
+    flush.flush_type = FLUSH_INVALIDATE_BY_VA;
+    flush.vaddr = 0x2000;
+    flush.fence_form = 1;
+    let request = h.flush_in.clone();
+    h.sim.tick_with(|| request.call(flush));
+    h.run(4);
+}
+
+// Finding 5: a fence on a range flush is a protocol violation.
+#[test]
+#[should_panic(expected = "fence")] fn finding5_fence_on_range_flush_asserts() {
+    let mut h = Harness::new(None);
+    let mut flush = ICACHE_FLUSH_REQ_EMPTY;
+    flush.valid = true;
+    flush.flush_type = FLUSH_INVALIDATE_BY_RANGE;
+    flush.vaddr = 0x2000;
+    flush.vaddr_end = 0x3000;
+    flush.fence_form = 3;
+    flush.fence_scope_vmid = Some(2);
+    let request = h.flush_in.clone();
+    h.sim.tick_with(|| request.call(flush));
+    h.run(4);
+}
+
+// Finding 7 UVM residue: the revocation fanout enable is a
+// composition contract, not resettable state. A reset cycle
+// after composition must not disable revocation.
+#[test]
+fn finding7_revoke_enable_survives_reset() {
+    let mut h = Harness::new(None);
+    h.sim.tick_reset();
+    let line = distinct_line();
+    h.preload_line(0x2000, 0x2000, line, 0);
+    let r0 = h.check_hit(20, 0x2000);
+    assert!(h.set_mask(r0.line_ref, 0, 0));
+    h.ic_inv(0x2000, 7);
+    h.run(4);
+    assert!(
+        h.revoke_sink.borrow().all().contains(&r0.line_ref),
+        "revocation still delivers after a reset cycle"
     );
 }

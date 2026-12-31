@@ -18,8 +18,17 @@ pub const FETCH_LOOKAHEAD_BYTES: usize = 4 * CACHE_BLK_SIZE;
 pub const FETCH_PDB_ENTRIES: usize = FETCH_LOOKAHEAD_BYTES / FT_SIZE;
 pub const FETCH_QUEUE_DEPTH: usize = 16;
 pub const FTQ_ENTRIES: usize = 8;
-pub const MAX_FT_PER_CYCLE: usize = 1;
-/// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (parity) or 2 (dual).
+/// Frontend spec section 2 `maxFTPerCycle`: 2 if `pairEnable`,
+/// else 1. Pair and dual fetch are independent enables, so this
+/// follows `PAIR_ENABLE_DEFAULT`, not `MAX_FETCH_REQ_PER_CYCLE`.
+pub const MAX_FT_PER_CYCLE: usize = if PAIR_ENABLE_DEFAULT { 2 } else { 1 };
+/// Frontend spec section 2 `maxFetchReqPerCycle`: 1 (scalar
+/// composed default) or 2 (dual). This is the composed-default
+/// knob: flipping it drives fetch/ITLB lanes, ICache banks,
+/// TWB, and response ring together through the conditional
+/// constants below and the top-level generic defaults that read
+/// them. Named `nova_run` modes pin their own geometry and do
+/// not follow this knob.
 pub const MAX_FETCH_REQ_PER_CYCLE: usize = 1;
 const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE == 2);
 /// ICache conditional defaults (ICache spec section 2): dual-request
@@ -27,10 +36,15 @@ const _: () = assert!(MAX_FETCH_REQ_PER_CYCLE == 1 || MAX_FETCH_REQ_PER_CYCLE ==
 pub const ICACHE_NUM_BANKS: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 4 } else { 1 };
 pub const ICACHE_TWB_SIZE: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 8 } else { 4 };
 pub const ICACHE_RESP_DEPTH: usize = if MAX_FETCH_REQ_PER_CYCLE == 2 { 40 } else { 36 };
+/// Bank-set split of the composed ICache geometry: 4 sets x 2
+/// window halves = 8 half-sets spread over the banks, so the
+/// total geometry is invariant between scalar and dual forms.
+pub const ICACHE_BANK_SETS: usize = 8 / ICACHE_NUM_BANKS;
 /// Instruction translation lanes (MMU spec section 3.3): one ITLB
 /// port in the single-request form, two in the dual-request form.
 pub const ITLB_LANES: usize = MAX_FETCH_REQ_PER_CYCLE;
-pub const MAX_TAKEN_PRED_PER_CYCLE: usize = 1;
+/// Frontend spec section 2: equals `maxFTPerCycle`.
+pub const MAX_TAKEN_PRED_PER_CYCLE: usize = MAX_FT_PER_CYCLE;
 
 // ---- Core sizing ----
 
@@ -275,9 +289,15 @@ pub const LRSC_RESERVATION_SET_SIZE_EXP: usize = 6;
 // Reference values from Frontend §§2–2.1, BACv2 §6.2b, TAGEv2 §4.6,
 // ICache §4.8b, TraceCache §2, Decode §3, Rename §2, and Dispatch §§1–2.
 
+/// Composed-default enables (Frontend spec section 2: early,
+/// pair, and dual fetch are independent enables). The shipped
+/// composed default is scalar: pair and trace off, and dual
+/// fetch follows the `MAX_FETCH_REQ_PER_CYCLE` knob above.
+/// `nova_run` named modes are a separate, explicit selection;
+/// its default mode is paired dual trace (T8).
 pub const EARLY_FTQ_DEFAULT: bool = false;
 pub const PAIR_ENABLE_DEFAULT: bool = false;
-pub const DUAL_FETCH_DEFAULT: bool = false;
+pub const DUAL_FETCH_DEFAULT: bool = MAX_FETCH_REQ_PER_CYCLE == 2;
 pub const TRACE_ENABLE_DEFAULT: bool = false;
 
 pub const DECODE_WIDTH_PARITY: usize = MAX_WIDTH;

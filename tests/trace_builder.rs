@@ -9,7 +9,8 @@
 use nova::cl::trace_builder::TraceBuilderCL;
 use nova::cl::types::pure::rob_tag_pack;
 use nova::cl::types::{
-    ICacheLineRef, TraceCaptureAccept, TraceCaptureRetire, TraceTemplate, FT_TOKEN_EMPTY,
+    ICacheLineRef, ICacheMaskSetReq, ICacheMaskSetResp, TraceCaptureAccept,
+    TraceCaptureRetire, TraceTemplate, FT_TOKEN_EMPTY, ICACHE_MASK_SET_REQ_EMPTY,
     TRACE_TEMPLATE_EMPTY,
 };
 use ratchet::Sim;
@@ -338,4 +339,314 @@ fn c13b_live_builder_publishes_into_directory_and_buffer() {
     let eidx = lk.lanes[0].entry_idx as usize;
     assert_eq!(buf.borrow().payload[eidx].banks[0].count, 2);
     assert_eq!(buf.borrow().payload[eidx].version, lk.lanes[0].version);
+}
+
+
+#[test]
+fn finding1_empty_line_ref_publish_refused() {
+    use nova::cl::trace_buffer::TraceBufferCL;
+    use nova::cl::trace_builder::{
+        TRACE_CAPTURE_ACCEPT_BATCH_EMPTY, TRACE_CAPTURE_RETIRE_BATCH_EMPTY,
+    };
+    use nova::cl::trace_directory::TraceDirectoryCL;
+    use nova::cl::types::ICACHE_LINE_REF_EMPTY;
+    use ratchet::bind;
+
+    let mut sim = Sim::new();
+    let mut bld_c = TraceBuilderCL::<32, 1>::construct_live();
+    bld_c.enable_live_publish_ports();
+    let bld = sim.add(bld_c);
+    let dir = sim.add(TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let buf = sim.add(TraceBufferCL::<128, 4, 1>::construct());
+    {
+        let mut bm = bld.borrow_mut();
+        bind(&mut bm.dir_install[0], &dir, TraceDirectoryCL::<128, 4, 4, 2>::install_alloc_ref());
+        bind(&mut bm.buf_install[0], &buf, TraceBufferCL::<128, 4, 1>::install_payload_ref());
+    }
+    sim.elaborate().unwrap();
+
+    let mut tpl_branch = TRACE_TEMPLATE_EMPTY;
+    tpl_branch.inst = 0x0000_8067;
+    tpl_branch.controls = 0x1;
+
+    // Candidate whose second slot has no live line reference: even
+    // with the first slot valid, publication must be refused.
+    let mut acc = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
+    acc.items[0] = accept_uop(0x8000_4000, 30, true, true, line_ref(1, 0, 2));
+    acc.items[1] = accept_uop(0x8000_4004, 31, true, true, ICACHE_LINE_REF_EMPTY);
+    acc.items[1].template = tpl_branch;
+    acc.count = 2;
+    bld.borrow_mut().capture_accept_batch(acc);
+    sim.tick();
+    let mut ret = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
+    ret.items[0] = retire_uop(30, true, false);
+    ret.items[1] = retire_uop(31, true, false);
+    ret.count = 2;
+    bld.borrow_mut().observe_retire_batch(ret);
+    for _ in 0..3 {
+        sim.tick();
+    }
+    assert_eq!(bld.borrow().perf_published.get(), 0, "empty-ref candidate must never publish");
+    assert!(!bld.borrow().last_published[0].valid);
+    assert_eq!(dir.borrow().perf_installs.get(), 0, "empty-ref candidate must not install");
+    assert_eq!(bld.borrow().cap_count[0], 0, "refused candidate must reclaim capture slots");
+    assert!(!bld.borrow().cands[0][0].valid, "refused candidate must not wedge the builder");
+
+    // A following all-valid candidate still publishes.
+    let mut acc = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
+    acc.items[0] = accept_uop(0x8000_5000, 32, true, true, line_ref(2, 1, 3));
+    acc.items[1] = accept_uop(0x8000_5004, 33, true, true, line_ref(2, 1, 3));
+    acc.items[1].template = tpl_branch;
+    acc.count = 2;
+    bld.borrow_mut().capture_accept_batch(acc);
+    sim.tick();
+    let mut ret = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
+    ret.items[0] = retire_uop(32, true, false);
+    ret.items[1] = retire_uop(33, true, false);
+    ret.count = 2;
+    bld.borrow_mut().observe_retire_batch(ret);
+    sim.tick();
+    assert_eq!(bld.borrow().perf_published.get(), 1);
+    assert_eq!(bld.borrow().last_published[0].line_ref0, line_ref(2, 1, 3));
+    for _ in 0..2 {
+        sim.tick();
+    }
+    assert_eq!(dir.borrow().perf_installs.get(), 1);
+}
+
+// ---- Finding 2: builder sends mask-set before publication ----
+
+#[ratchet::cl_component]
+struct MaskFake {
+    #[state(default = [ICACHE_MASK_SET_REQ_EMPTY; 8])]
+    pub items: [ICacheMaskSetReq; 8],
+    #[state(default = 0)]
+    pub len: usize,
+    #[state(default = 99)]
+    pub accept_limit: usize,
+    #[state(default = true)]
+    pub ready: bool,
+    #[pending]
+    pub in_q: ratchet::PendingBatch<ICacheMaskSetReq, 8>,
+}
+impl MaskFake {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[ratchet::cl_impl]
+impl MaskFake {
+    #[callee(rdy = self.ready)]
+    pub fn set_mask(
+        &mut self,
+        req: ICacheMaskSetReq,
+    ) -> ICacheMaskSetResp {
+        let accepted = req.valid
+            && req.line_ref.valid
+            && self.len + self.in_q.len() < self.accept_limit;
+        self.in_q.push(req);
+        ICacheMaskSetResp { valid: true, accepted }
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for r in self.in_q.drain() {
+            if self.len < 8 {
+                self.items[self.len] = r;
+                self.len += 1;
+            }
+        }
+    }
+}
+
+#[ratchet::cl_component]
+struct DirInstallSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[state(default = true)]
+    pub accept: bool,
+    #[pending]
+    pub in_q: ratchet::PendingBatch<nova::cl::trace_directory::TraceDirInstallReq, 4>,
+}
+impl DirInstallSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[ratchet::cl_impl]
+impl DirInstallSink {
+    #[callee(rdy = self.accept)]
+    pub fn install(
+        &mut self,
+        req: nova::cl::trace_directory::TraceDirInstallReq,
+    ) -> (usize, u8) {
+        self.in_q.push(req);
+        (0, 1)
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.in_q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+#[ratchet::cl_component]
+struct BufInstallSink {
+    #[state(default = 0)]
+    pub len: usize,
+    #[pending]
+    pub in_q: ratchet::PendingBatch<
+        nova::cl::trace_buffer::PayloadInstallReq<{ nova::cl::params::RENAME_WIDTH }>,
+        4,
+    >,
+}
+impl BufInstallSink {
+    fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[ratchet::cl_impl]
+impl BufInstallSink {
+    #[callee]
+    pub fn install(
+        &mut self,
+        req: nova::cl::trace_buffer::PayloadInstallReq<{ nova::cl::params::RENAME_WIDTH }>,
+    ) {
+        self.in_q.push(req);
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.in_q.drain() {
+            self.len += 1;
+        }
+    }
+}
+
+fn finding2_builder_setup(
+    accept_limit: usize,
+) -> (
+    Sim,
+    ratchet::CompHandle<TraceBuilderCL<32, 1>>,
+    ratchet::CompHandle<MaskFake>,
+    ratchet::CompHandle<DirInstallSink>,
+    ratchet::CompHandle<BufInstallSink>,
+) {
+    use ratchet::bind;
+    let mut sim = Sim::new();
+    let mut bld_c = TraceBuilderCL::<32, 1>::construct_live();
+    bld_c.enable_live_publish_ports();
+    bld_c.enable_icache_mask_port();
+    let bld = sim.add(bld_c);
+    let mask = sim.add(MaskFake::construct());
+    mask.borrow_mut().accept_limit = accept_limit;
+    let dir = sim.add(DirInstallSink::construct());
+    let buf = sim.add(BufInstallSink::construct());
+    {
+        let mut bm = bld.borrow_mut();
+        bind(&mut bm.dir_install[0], &dir, DirInstallSink::install_ref());
+        bind(&mut bm.buf_install[0], &buf, BufInstallSink::install_ref());
+        bind(&mut bm.icache_mask_set[0], &mask, MaskFake::set_mask_ref());
+    }
+    sim.elaborate().unwrap();
+    (sim, bld, mask, dir, buf)
+}
+
+fn finding2_capture_two_lines(
+    sim: &mut Sim,
+    bld: &ratchet::CompHandle<TraceBuilderCL<32, 1>>,
+) {
+    use nova::cl::trace_builder::{
+        TRACE_CAPTURE_ACCEPT_BATCH_EMPTY, TRACE_CAPTURE_RETIRE_BATCH_EMPTY,
+    };
+    let mut tpl_branch = TRACE_TEMPLATE_EMPTY;
+    tpl_branch.inst = 0x0000_8067;
+    tpl_branch.controls = 0x1;
+    let mut acc = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
+    // Start in window 1 at granule 1 of its line; second slot is a
+    // different source line, window 0 granule 2.
+    acc.items[0] = accept_uop(0x8000_2022, 40, true, true, line_ref(3, 1, 4));
+    acc.items[1] = accept_uop(0x8000_2104, 41, true, true, line_ref(4, 0, 7));
+    acc.items[1].template = tpl_branch;
+    acc.count = 2;
+    bld.borrow_mut().capture_accept_batch(acc);
+    sim.tick();
+    let mut ret = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
+    ret.items[0] = retire_uop(40, true, false);
+    ret.items[1] = retire_uop(41, true, false);
+    ret.count = 2;
+    bld.borrow_mut().observe_retire_batch(ret);
+}
+
+#[test]
+fn finding2_builder_mask_set_before_publish_and_failure_cancels() {
+    // Both source references accepted: mask-set for the starting
+    // window/granule first, then the second source line, and only
+    // then publication.
+    let (mut sim, bld, mask, dir, buf) = finding2_builder_setup(99);
+    finding2_capture_two_lines(&mut sim, &bld);
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert_eq!(mask.borrow().len, 2, "one mask-set per distinct source window");
+    let m0 = mask.borrow().items[0];
+    assert_eq!(m0.line_ref, line_ref(3, 1, 4), "starting reference first");
+    assert_eq!((m0.window_half, m0.granule), (1, 1));
+    let m1 = mask.borrow().items[1];
+    assert_eq!(m1.line_ref, line_ref(4, 0, 7), "every source reference checked");
+    assert_eq!((m1.window_half, m1.granule), (0, 2));
+    assert_eq!(dir.borrow().len, 1, "publication after mask update");
+    assert_eq!(buf.borrow().len, 1);
+    assert_eq!(bld.borrow().perf_published.get(), 1);
+
+    // Second source reference fails: installation cancels, no
+    // publication, capture slots reclaimed.
+    let (mut sim, bld, mask, dir, _buf) = finding2_builder_setup(1);
+    finding2_capture_two_lines(&mut sim, &bld);
+    for _ in 0..8 {
+        sim.tick();
+    }
+    assert_eq!(mask.borrow().len, 2);
+    assert_eq!(dir.borrow().len, 0, "mask failure cancels installation");
+    assert_eq!(bld.borrow().perf_published.get(), 0);
+    assert_eq!(bld.borrow().perf_mask_fail_cancels.get(), 1);
+    assert_eq!(bld.borrow().cap_count[0], 0);
+}
+
+#[test]
+fn finding2_builder_revoke_cancels_inflight_and_staged_publish() {
+    // Revocation while the mask-set is still in flight (ICache
+    // port not ready) cancels the candidate; releasing the port
+    // afterwards publishes nothing.
+    let (mut sim, bld, mask, dir, _buf) = finding2_builder_setup(99);
+    mask.borrow_mut().ready = false;
+    finding2_capture_two_lines(&mut sim, &bld);
+    sim.tick();
+    assert!(bld.borrow().cands[0][0].awaiting_mask_ack);
+    bld.borrow_mut().invalidate_line(line_ref(3, 1, 4));
+    sim.tick();
+    assert!(!bld.borrow().cands[0][0].valid, "revoke cancels in-flight candidate");
+    mask.borrow_mut().ready = true;
+    for _ in 0..6 {
+        sim.tick();
+    }
+    assert_eq!(dir.borrow().len, 0);
+    assert_eq!(bld.borrow().perf_published.get(), 0);
+
+    // Revocation after mask acceptance but before the staged
+    // publication sends (directory held) cancels the staged
+    // publication; invalidation wins on the publication edge.
+    let (mut sim, bld, _mask, dir, _buf) = finding2_builder_setup(99);
+    dir.borrow_mut().accept = false;
+    finding2_capture_two_lines(&mut sim, &bld);
+    for _ in 0..6 {
+        sim.tick();
+    }
+    assert_eq!(dir.borrow().len, 0, "publication staged behind held directory");
+    bld.borrow_mut().invalidate_line(line_ref(4, 0, 7));
+    sim.tick();
+    dir.borrow_mut().accept = true;
+    for _ in 0..4 {
+        sim.tick();
+    }
+    assert_eq!(dir.borrow().len, 0, "revoke cancels staged publication");
 }

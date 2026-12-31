@@ -65,7 +65,9 @@ use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
     MAX_WIDTH,
     BPU_GHR_WIDTH, CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT,
-    FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
+    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FTQ_ENTRIES, ICACHE_BANK_SETS, ICACHE_NUM_BANKS,
+    ICACHE_RESP_DEPTH, ICACHE_TWB_SIZE, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE,
+    PAIR_ENABLE_DEFAULT, RESPONSE_BUFFER_DEPTH, TRACE_ENABLE_DEFAULT,
 };
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
@@ -75,6 +77,9 @@ use crate::cl::pl2_cache::{
     IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
     PF_DEST_ICACHE,
 };
+use crate::cl::fetch::FetchCL;
+use crate::cl::trace_builder::TraceBuilderCL;
+use crate::cl::trace_cache::TraceCacheCL;
 use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
@@ -160,7 +165,10 @@ struct BridgePopCounts {
 /// here, guaranteeing zero §5 combinational cycles and zero response drops
 /// under downstream backpressure.
 #[cl_component]
-pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRACE_ENABLE: bool = false> {
+pub struct O3CpuBridgeCL<
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
+> {
     #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; BRIDGE_Q])]
     st_ic_resp: [ICacheToFetchResp; BRIDGE_Q],
     #[state(default = 0)]
@@ -3287,13 +3295,13 @@ pub struct O3Cpu<
     const L2_CPRED: u8 = CPRED_GSHARE,
     const PREFETCH_PORT: bool = true,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
-    const IC_TWB: usize = 4,
-    const IC_RESP: usize = 36,
-    const IC_BANKS: usize = 1,
-    const IC_BANK_SETS: usize = 8,
-    const PAIR_ENABLE: bool = false,
+    const IC_TWB: usize = ICACHE_TWB_SIZE,
+    const IC_RESP: usize = ICACHE_RESP_DEPTH,
+    const IC_BANKS: usize = ICACHE_NUM_BANKS,
+    const IC_BANK_SETS: usize = ICACHE_BANK_SETS,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
     const FTQ_N: usize = FTQ_ENTRIES,
-    const TRACE_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
     const ORD_DECODE_W: usize = MAX_WIDTH,
 > {
     pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>,
@@ -3479,13 +3487,6 @@ impl<
         {
             let mut f = core.frontend.fetch.borrow_mut();
             bind(&mut f.icache_req, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::icache_from_fetch_ref());
-            if core.frontend.trace_dir.is_some() {
-                bind(
-                    &mut f.icache_set_trace_mask[0],
-                    &icache,
-                    IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::set_trace_mask_ref(),
-                );
-            }
             // Fetch fence.i flush merges with DVM ICache flush
             // in the participant adapter (origin-tracked ack).
             bind(
@@ -3529,12 +3530,46 @@ impl<
                 BrT::<LANES, TRACE_ENABLE>::ic_inv_ack_in_ref(),
             );
             if let Some(ref tdir) = core.frontend.trace_dir {
+                // Lossless revocation fanout (ICache spec 4.8b):
+                // directory, builder in-flight work, staged
+                // trace transfer, and Fetch staged references.
+                // The queue head pops only when all accept.
                 bind(
                     &mut ic.trace_revoke_out[0],
                     tdir,
                     TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ext_ref(),
                 );
+                if let Some(ref tb) = core.control.trace_builder {
+                    bind(
+                        &mut ic.trace_revoke_builder_out[0],
+                        tb,
+                        TraceBuilderCL::<32, NT>::invalidate_line_ref(),
+                    );
+                }
+                if let Some(ref tc) = core.frontend.trace_cache {
+                    bind(
+                        &mut ic.trace_revoke_cache_out[0],
+                        tc,
+                        TraceCacheCL::<NT>::invalidate_line_ext_ref(),
+                    );
+                }
+                bind(
+                    &mut ic.trace_revoke_fetch_out[0],
+                    &core.frontend.fetch,
+                    FetchCL::<NT, MAX_WIDTH, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, LANES, TRACE_ENABLE>::trace_revoke_in_ref(),
+                );
             }
+        }
+
+        // Trace builder is the mask producer (ICache spec 4.8b):
+        // mask-set before publication, failure cancels.
+        if let Some(ref tb) = core.control.trace_builder {
+            let mut tbm = tb.borrow_mut();
+            bind(
+                &mut tbm.icache_mask_set[0],
+                &icache,
+                IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::set_trace_mask_ref(),
+            );
         }
 
         // 2. Commit & LSQ -> MMUCL (forward requests); responses via Bridge.

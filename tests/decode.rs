@@ -427,3 +427,25 @@ fn test_decode_vec_lsu_s1_split_plan_and_uop_contracts() {
     let (ill_ovf, _, _, _) = vec_lsu_split_plan(Tag::TagVlseg, 4, 4, vt_e32_m4);
     assert!(ill_ovf, "segment uopNum > 8 must be rejected as illegal");
 }
+
+
+#[test]
+fn finding1_decode_carries_line_ref_and_from_trace_to_rename() {
+    use nova::cl::types::ICacheLineRef;
+    let mut h = Harness::new(32, None);
+    let fi = h.fetch_in.clone();
+    let lref = ICacheLineRef { valid: true, set: 2, way: 1, gen: 7 };
+    let mut freq = FetchToDecodeReq::<4, 1>::default();
+    freq.size = 1;
+    freq.valid[0] = true;
+    freq.insts[0] = mk_fd(1, 0x1000, 0x0051_0093);
+    freq.insts[0].line_ref = lref;
+    freq.insts[0].from_trace = true;
+    h.sim.tick_with(|| fi.call(freq));
+    h.sim.tick();
+    h.sim.tick();
+    assert_eq!(h.ren.borrow().len, 1);
+    let inst = h.ren.borrow().items[0].insts[0];
+    assert_eq!(inst.line_ref, lref, "decode must carry the fetch line_ref to rename");
+    assert!(inst.from_trace, "decode must carry from_trace to rename");
+}

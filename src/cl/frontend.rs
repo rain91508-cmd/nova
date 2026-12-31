@@ -35,8 +35,8 @@ use crate::cl::params::{
     FrontendBuildPreset, FrontendTraceConfig, BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS,
     BTB_WAYS, CPRED_L1_BANKS, CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS,
     CPRED_L2_TRAIN_BUF_DEPTH, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
-    IPRED_ASSOC, IPRED_SETS, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS,
-    RAS_DEPTH,
+    FTQ_ENTRIES, IPRED_ASSOC, IPRED_SETS, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE,
+    MAX_THREADS, PAIR_ENABLE_DEFAULT, RAS_DEPTH, TRACE_ENABLE_DEFAULT,
 };
 use crate::cl::ras::RAS;
 use crate::cl::tage_v2::{TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
@@ -333,7 +333,7 @@ impl<const C: usize, const G: u32, const H: usize> L2CPredHandle<C, G, H> {
 pub struct FrontendV2<
     const NT: usize = 1,
     const W: usize = 4,
-    const FTQ_N: usize = 8,
+    const FTQ_N: usize = FTQ_ENTRIES,
     const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const PB_CAP: usize = 16,
@@ -346,8 +346,8 @@ pub struct FrontendV2<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
-    const PAIR_ENABLE: bool = false,
-    const TRACE_ENABLE: bool = false,
+    const PAIR_ENABLE: bool = PAIR_ENABLE_DEFAULT,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
     const ORD_DECODE_W: usize = W,
 > {
     pub bridge: CompHandle<FrontendBridgeCL<NT, LANES>>,

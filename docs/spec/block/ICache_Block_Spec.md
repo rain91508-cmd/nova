@@ -13,7 +13,9 @@ ports. 3.5 Flush port).
 contract. 4.3 Parking. 4.4 Miss entry and coalescing. 4.5 Line
 fill.
 
-4.6 Replacement. 4.7 Flush. 4.8 Backpressure. 4.9 Reset).
+4.6 Replacement. 4.7 Flush. 4.8 Backpressure. 4.8a Dual service.
+4.8b Trace access and invalidation. 4.8c Prefetch install.
+4.9 Reset).
 5. Timing and Flows. 6. Prohibitions.
 
 ICache serves instruction windows to Fetch (Fetch §3.4). ICache
@@ -270,6 +272,14 @@ physical line address. The response names its miss entry.
 | `mem_resp_data` | `CacheLineWidth * 8` | Line bytes |
 | `mem_resp_mshr_id` | `MissIdWidth` | Miss entry identity |
 | `mem_resp_error` | 1 | Fetch failed |
+| `pf_push_valid` | 1 | Prefetch push is valid |
+| `pf_push_ready` | 1 | ICache accepts the prefetch push |
+| `pf_push_paddr` | `AddrWidth` | Physical line address |
+| `pf_push_data` | `CacheLineWidth * 8` | Line bytes |
+| `pf_push_epoch` | fields | Flush epoch at issue, §4.8c |
+
+Section 4.8c defines the prefetch push. The memory neighbour
+owns the push source (PL2 §1.3 `ic_prefetch_push`).
 
 ### 3.4 Translation ports
 
@@ -335,13 +345,26 @@ response outside flush work is a protocol violation.
 | `flush_req_vaddr_end` | `AddrWidth` | End virtual address, exclusive |
 | `flush_req_tid` | `ThreadIdWidth` | Thread of the request |
 | `flush_req_fence_form` | 2 | Fence form, §4.7 |
-| `flush_req_fence_scope` | fields | Fence scope fields |
+| `flush_req_fence_scope_addr` | `AddrWidth` | Fenced address, or none |
+| `flush_req_fence_scope_asid` | fields | Fenced address-space identity, or none |
+| `flush_req_fence_scope_vmid` | fields | Fenced virtual-machine identity, or none |
 | `flush_ack` | 1 | Flush is complete |
 
 The context fields ride the flush request. Their names replace
 the `icache_req_` prefix with `flush_req_`. Their widths and
 meanings match §3.1. One flush request waits in the port.
 The ready level falls while that request waits.
+
+One acknowledge answers each accepted flush request. The
+acknowledge follows invalidation, fence completion, and
+miss-entry drain (§4.7). A producer with a completion order
+waits for the acknowledge.
+
+The local Fetch producer does not wait. Flush ownership blocks
+new fetch acceptance (§4.8). The
+epoch voids each held translation (§4.3). The local acknowledge
+is a completion notice only. An external producer waits for the
+acknowledge as its completion.
 
 ## 4. Mechanisms
 
@@ -548,8 +571,11 @@ Flush form 2 invalidates by virtual range. Each page translates
 in turn. Exactly the lines that intersect the range invalidate.
 No line outside the range invalidates. An empty range is a
 no-op. A fault page is skipped.
-Forms 1 and 2 touch cache lines only. The fence fields are
-ignored there.
+Forms 1 and 2 touch cache lines only. A fence form stands
+only with form 0. A nonzero fence form with form 1 or form 2
+is a protocol violation. ICache asserts on that form. No fence
+drops without a signal. A scope field with fence form 0 is a
+protocol violation. ICache asserts on that scope.
 
 Flush form 3 is a protocol violation. Flush form 3
 aliases no other form. Fence form 3 is a separate field.
@@ -747,6 +773,43 @@ TraceCache §5 cancels affected transfers and pending publications.
 Return `ic_inv_ack(snoop_id)` only after no older copy can become usable.
 A concurrent install or transfer loses to invalidation.
 This path does not rely on a translation epoch change.
+
+### 4.8c Prefetch install
+
+The memory neighbour pushes one physical line with its bytes.
+The push carries the flush epoch at issue. ICache supplies the
+current epoch to the source. The push has no waiter. The push
+gets no response. A dropped push is silent.
+
+ICache accepts a push only in the idle flush state. The epoch
+must match the current flush epoch. A stale epoch drops the
+push. Flush work in flight drops the push. A physical
+invalidation for the same line drops the push (§4.8b). The
+invalidation wins in the same cycle. A later push is a new
+copy. A later push can install after the invalidation
+acknowledge.
+
+A push for a new line installs in the victim way (§4.6). The
+set index comes from the physical address. The index bits lie
+inside the page offset. The install writes tag and data in
+both banks of the line pair. The install updates replacement state.
+
+The new occupant clears both trace masks. The new
+occupant advances the generation (§4.8b). A referenced victim
+revokes its line reference before use. A push without
+revocation room drops. No revocation drops for a push.
+
+A push for a resident line refreshes the resident bytes. The
+occupant does not change. The generation stands. Both trace
+masks stand. The live line reference stands.
+
+No revocation sends for a refresh. The refresh updates
+replacement state.
+
+A demand fill in the same cycle applies first. A same-line
+push then refreshes the filled line. No push answers a waiter.
+No push allocates a miss entry. No push reads a tag for a
+demand response.
 
 ### 4.9 Reset
 

@@ -26,14 +26,15 @@ use crate::cl::types::TctFeedbackBundle;
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
     CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
-    MAX_THREADS, MAX_WIDTH,
+    MAX_THREADS, MAX_WIDTH, TRACE_ENABLE_DEFAULT,
 };
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
     FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken,
     ICacheCheckStatus, ICacheFlushReq, ICacheLineRef, ICacheToFetchResp, TctHintBundle, TermKind,
     VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY,
-    FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY, ICACHE_LINE_REF_EMPTY,
+    FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY, ICACHE_LINE_REF_ALL,
+    ICACHE_LINE_REF_EMPTY,
     TCT_HINT_BUNDLE_EMPTY, VM_CONTEXT_M_BARE,
 };
 use ratchet::{
@@ -103,6 +104,8 @@ pub struct AssembleStage {
     pub fault_addr2: u64,
     pub fault_inst: u64,
     pub stamp: FetchTargetStamp,
+    pub from_trace: bool,
+    pub line_ref: ICacheLineRef,
 }
 
 pub const ASSEMBLE_STAGE_EMPTY: AssembleStage = AssembleStage {
@@ -114,6 +117,8 @@ pub const ASSEMBLE_STAGE_EMPTY: AssembleStage = AssembleStage {
     fault_addr2: 0,
     fault_inst: 0,
     stamp: FETCH_TARGET_STAMP_EMPTY,
+    from_trace: false,
+    line_ref: ICACHE_LINE_REF_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -512,7 +517,7 @@ pub struct FetchCL<
     const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
-    const TRACE_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = TRACE_ENABLE_DEFAULT,
 > {
     // Global state.
     #[state(default = ProbeVal::new(1))]
@@ -603,6 +608,14 @@ pub struct FetchCL<
     pending_clear_states: PendingBatch<usize, NT>,
     #[pending(vis = bypass)]
     pending_decode_drain: Pending<DecodeDrainSelReq>,
+    /// ICache trace revocations (ICache spec 4.8b fanout):
+    /// staged references naming a dead line clear before use.
+    /// Registered, not bypass: Fetch already calls the ICache
+    /// in the same once phase, so a bypass input would close a
+    /// combinational loop. The check-hit usability gate covers
+    /// the delivery cycle; staged refs clear the next cycle.
+    #[pending]
+    pending_trace_revokes: PendingBatch<ICacheLineRef, 4>,
 
     // Staged commit delta.
     #[pending]
@@ -655,9 +668,6 @@ pub struct FetchCL<
     pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
     #[caller]
     pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
-    /// FE-7: optional port to register trace-referenced line_refs in ICacheV2CL (enabled in O3Cpu).
-    #[caller]
-    pub icache_set_trace_mask: Vec<Caller<ICacheLineRef, ()>>,
 }
 
 impl<
@@ -698,7 +708,6 @@ impl<
             f.trace_cache_cancel = vec![Caller::unbound()];
             f.tct_feedback = vec![Caller::unbound()];
             f.tct_retry_inc = vec![Caller::unbound()];
-            f.icache_set_trace_mask = vec![Caller::unbound()];
         }
         f
     }
@@ -728,6 +737,15 @@ impl<
     pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
         if resp.valid {
             self.pending_icache_resps.push(resp);
+        }
+    }
+
+    /// Trace revocation from the ICache fanout (ICache spec
+    /// 4.8b). The broadcast sentinel clears every staged ref.
+    #[callee]
+    pub fn trace_revoke_in(&mut self, lref: ICacheLineRef) {
+        if lref.valid {
+            self.pending_trace_revokes.push(lref);
         }
     }
 
@@ -827,7 +845,16 @@ impl<
                     fl.valid = true;
                     fl.flush_type = FLUSH_INVALIDATE_ALL;
                     fl.tid = t;
-                    fl.fence = ci.icache_fence;
+                    // Flatten the commit fence bundle onto the
+                    // ICache flush port (ICache spec 3.5): the
+                    // port form is the MMU form plus one, and
+                    // form 0 names no fence.
+                    if let Some(fence) = ci.icache_fence {
+                        fl.fence_form = fence.form.wrapping_add(1);
+                        fl.fence_scope_addr = fence.scope.addr;
+                        fl.fence_scope_asid = fence.scope.asid;
+                        fl.fence_scope_vmid = fence.scope.vmid;
+                    }
                     held_fl = fl;
                     held_fl_valid = true;
                 }
@@ -925,6 +952,38 @@ impl<
             tid += 1;
         }
 
+        // ---- Step 2b: Trace revocations clear staged references
+        // before any response or assembly can use them. A PDB
+        // entry whose staged ref dies keeps its state; the
+        // check-hit gate then fails and reissues data.
+        for dead in self.pending_trace_revokes.drain() {
+            let all = dead == ICACHE_LINE_REF_ALL;
+            let mut t = 0;
+            while t < NT {
+                let mut slot = 0;
+                while slot < PDB_CAP {
+                    if pdb[t][slot].trace_line_ref.valid
+                        && (all || pdb[t][slot].trace_line_ref == dead)
+                    {
+                        pdb[t][slot].trace_line_ref = ICACHE_LINE_REF_EMPTY;
+                        perf_line_ref_revokes =
+                            perf_line_ref_revokes.wrapping_add(1);
+                    }
+                    slot += 1;
+                }
+                let mut st = 0;
+                while st < 2 {
+                    if stages[t][st].line_ref.valid
+                        && (all || stages[t][st].line_ref == dead)
+                    {
+                        stages[t][st].line_ref = ICACHE_LINE_REF_EMPTY;
+                    }
+                    st += 1;
+                }
+                t += 1;
+            }
+        }
+
         // ---- Step 3: Process incoming I-cache responses ----
         for resp in self.pending_icache_resps.drain() {
             let index = resp.txn_id as usize;
@@ -946,6 +1005,7 @@ impl<
                     in_trace_mode[rtid] = false;
                     pdb[rtid][slot].state = PDB_DATA_VALID;
                     pdb[rtid][slot].trace_hit = false;
+                    pdb[rtid][slot].trace_line_ref = ICACHE_LINE_REF_EMPTY;
                     pdb[rtid][slot].data = resp.data;
                     pdb[rtid][slot].fault = resp.fault;
                     pdb[rtid][slot].fault_addr = resp.fault_addr;
@@ -954,7 +1014,14 @@ impl<
                 } else if TRACE_ENABLE && pdb[rtid][slot].trace_hit && resp.check_status == ICacheCheckStatus::CheckHit {
                     let tc_port = 0usize;
                     let staged_lref = pdb[rtid][slot].trace_line_ref;
-                    let lref_ok = !staged_lref.valid || !resp.line_ref.valid || staged_lref == resp.line_ref;
+                    // ICache spec 4.8b: a check hit requires a valid
+                    // staged ref and a valid response ref naming the
+                    // same live installation. An invalid ref on
+                    // either side is not a check hit.
+                    let lref_ok = staged_lref.valid
+                        && resp.line_ref.valid
+                        && resp.line_ref_usable
+                        && staged_lref == resp.line_ref;
                     let hint = pdb[rtid][slot].tct_hint;
                     if lref_ok {
                         perf_check_hits = perf_check_hits.wrapping_add(1);
@@ -970,6 +1037,7 @@ impl<
                         pdb[rtid][slot].state = PDB_DATA_VALID;
                         pdb[rtid][slot].trace_hit = false;
                         pdb[rtid][slot].from_trace = true;
+                        pdb[rtid][slot].trace_line_ref = resp.line_ref;
                         pdb[rtid][slot].fault = 0;
                         if slot == pdb_head[rtid] && status[rtid] == FETCH_STATUS_RUNNING {
                             status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
@@ -994,6 +1062,7 @@ impl<
                         in_trace_mode[rtid] = false;
                         pdb[rtid][slot].state = PDB_REISSUE_DATA;
                         pdb[rtid][slot].trace_hit = false;
+                        pdb[rtid][slot].trace_line_ref = ICACHE_LINE_REF_EMPTY;
                     }
                 } else if TRACE_ENABLE && resp.check_status == ICacheCheckStatus::CheckMiss {
                     let tc_port = 0usize;
@@ -1019,17 +1088,19 @@ impl<
                     in_trace_mode[rtid] = false;
                     pdb[rtid][slot].state = PDB_REISSUE_DATA;
                     pdb[rtid][slot].trace_hit = false;
+                    pdb[rtid][slot].trace_line_ref = ICACHE_LINE_REF_EMPTY;
                 } else {
-                    if TRACE_ENABLE {
-                        if resp.line_ref.valid && !self.icache_set_trace_mask.is_empty() {
-                            let mask_port = 0usize;
-                            if self.icache_set_trace_mask[mask_port].rdy() {
-                                self.icache_set_trace_mask[mask_port].call(resp.line_ref);
-                            }
-                        }
-                    }
+                    // Mask registration is the trace builder's
+                    // publication step (ICache spec 4.8b), not a
+                    // Fetch data-response side effect. A reference
+                    // marked unusable is never carried into capture.
                     pdb[rtid][slot].state = PDB_DATA_VALID;
                     pdb[rtid][slot].trace_hit = false;
+                    pdb[rtid][slot].trace_line_ref = if resp.line_ref_usable {
+                        resp.line_ref
+                    } else {
+                        ICACHE_LINE_REF_EMPTY
+                    };
                     pdb[rtid][slot].data = resp.data;
                     pdb[rtid][slot].fault = 0;
                     pdb[rtid][slot].fault_addr = resp.fault_addr;
@@ -1223,14 +1294,8 @@ impl<
                             inst.is_branch = c.branch_type != crate::cl::types::BranchType::NoBranch;
                             inst.is_call = c.is_call;
                             inst.is_return = c.is_return;
-                            let pdb_slot = if stage_idx == 0 {
-                                pdb_head[tid]
-                            } else if pdb_head[tid] < PDB_CAP {
-                                pdb[tid][pdb_head[tid]].next
-                            } else {
-                                PDB_CAP
-                            };
-                            inst.from_trace = pdb_slot < PDB_CAP && pdb[tid][pdb_slot].from_trace;
+                            inst.from_trace = cur.from_trace;
+                            inst.line_ref = cur.line_ref;
                             inst.is_uncond = inst.is_branch
                                 && c.branch_type != crate::cl::types::BranchType::DirectCond;
                             if c.addend.is_some() {
@@ -1763,6 +1828,8 @@ impl<
                         fault_addr2: ent.fault_addr2,
                         fault_inst: ent.fault_inst,
                         stamp: ent.stamp,
+                        from_trace: ent.from_trace,
+                        line_ref: ent.trace_line_ref,
                     };
                     pdb[tid][slot] = pure::free_pdb_entry(pdb_free_head[tid]);
                     pdb_free_head[tid] = slot;

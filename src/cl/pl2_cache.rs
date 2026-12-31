@@ -14274,7 +14274,10 @@ impl<
                                 if self.dvm_ic_flush_req.rdy() {
                                     self.dvm_ic_flush_req.call(ICacheFlushReq {
                                         valid: true,
-                                        fence: None,
+                                        fence_form: 0,
+                                        fence_scope_addr: None,
+                                        fence_scope_asid: None,
+                                        fence_scope_vmid: None,
                                         flush_type: if dvms[di].op == DVM_OP_IC_INV_PHYS {
                                             FLUSH_INVALIDATE_ALL
                                         } else {
