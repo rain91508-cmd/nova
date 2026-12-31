@@ -693,6 +693,34 @@ impl<
         resp
     }
 
+    /// Read-only fixed window peek for lane B (no MRU side effect).
+    #[callee]
+    pub fn fixed_window_peek(&self, req: BTBFixedWindowReq) -> BTBFixedWindowResp<SLOTS> {
+        assert!(SLOTS <= 16, "fixed BTB window exceeds its slot mask");
+        let wbase = pure::align_down(req.start_pc, FT_SZ as u64);
+        let first = (req.start_pc.wrapping_sub(wbase).wrapping_shr(1) as usize)
+            .wrapping_add(req.suppress_start as usize);
+        let set_idx = self.win_index(wbase);
+        let way = self.find_way(set_idx, self.win_tag(wbase));
+        let mut resp = BTBFixedWindowResp {
+            records: [BTB_WINDOW_REC_EMPTY; SLOTS],
+            slots_valid: 0,
+            hit: way.is_some(),
+        };
+        if let Some(way) = way {
+            let mut slot = 0;
+            while slot < SLOTS {
+                if slot >= first {
+                    let rec = self.read_record(set_idx, way, slot);
+                    resp.records[slot] = rec;
+                    resp.slots_valid |= (rec.valid as u16).wrapping_shl(slot as u32);
+                }
+                slot += 1;
+            }
+        }
+        resp
+    }
+
     /// 2A.4' T5 pure committed window read with NO MRU side effect.
     #[callee]
     pub fn committed_window(&self, start_pc: u64) -> BTBWindowResp<SLOTS> {

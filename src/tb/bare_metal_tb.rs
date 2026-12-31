@@ -282,9 +282,13 @@ pub struct O3CoreBareMetalTb<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const LANES: usize = 1,
+    const PAIR_ENABLE: bool = false,
+    const FTQ_N: usize = 8,
+    const TRACE_ENABLE: bool = false,
 > {
     pub sim: Sim,
-    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
+    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
     pub agent: CompHandle<BareMetalAgentCL>,
     pub cfg: BareMetalConfig,
 
@@ -303,6 +307,7 @@ pub struct O3CoreBareMetalTb<
     // External callers into O3Core.
     call_set_pc: Caller<(usize, u64), ()>,
     call_icache_resp: Caller<ICacheToFetchResp, ()>,
+    call_icache_resp2: Caller<ICacheToFetchResp, ()>,
     call_translate_result: Caller<TranslateResult, ()>,
     call_dcache_load_resp: Caller<LoadDCacheResp, ()>,
     call_sq_store_complete: Caller<SQStoreCompleteReq, ()>,
@@ -327,13 +332,17 @@ impl<
         const LATENCY: usize,
         const L1_CPRED: u8,
         const L2_CPRED: u8,
-    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+        const LANES: usize,
+        const PAIR_ENABLE: bool,
+        const FTQ_N: usize,
+        const TRACE_ENABLE: bool,
+    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
 {
     pub fn new_configured(cfg: BareMetalConfig) -> Self {
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED> =
+        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE> =
             O3Core::build(&mut sim, "tb_core", cfg.trap_latency, cfg.ipred_enabled);
         let agent = sim.add_named("tb_agent", BareMetalAgentCL::construct());
 
@@ -376,15 +385,21 @@ impl<
         // Bind external callers into O3Core.
         let mut call_set_pc: Caller<(usize, u64), ()> = Caller::unbound();
         let mut call_icache_resp: Caller<ICacheToFetchResp, ()> = Caller::unbound();
+        let mut call_icache_resp2: Caller<ICacheToFetchResp, ()> = Caller::unbound();
         let mut call_translate_result: Caller<TranslateResult, ()> = Caller::unbound();
         let mut call_dcache_load_resp: Caller<LoadDCacheResp, ()> = Caller::unbound();
         let mut call_sq_store_complete: Caller<SQStoreCompleteReq, ()> = Caller::unbound();
 
-        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1>::set_pc_ref());
+        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1, PAIR_ENABLE>::set_pc_ref());
         bind(
             &mut call_icache_resp,
             &core.frontend.bridge,
-            FrontendBridgeCL::<1>::icache_resp_ref(),
+            FrontendBridgeCL::<1, LANES>::icache_resp_ref(),
+        );
+        bind(
+            &mut call_icache_resp2,
+            &core.frontend.bridge,
+            FrontendBridgeCL::<1, LANES>::icache_resp2_ref(),
         );
         bind(
             &mut call_translate_result,
@@ -404,6 +419,7 @@ impl<
 
         sim.declare_external(&call_set_pc);
         sim.declare_external(&call_icache_resp);
+        sim.declare_external(&call_icache_resp2);
         sim.declare_external(&call_translate_result);
         sim.declare_external(&call_dcache_load_resp);
         sim.declare_external(&call_sq_store_complete);
@@ -427,6 +443,7 @@ impl<
             pc_seeded: false,
             call_set_pc,
             call_icache_resp,
+            call_icache_resp2,
             call_translate_result,
             call_dcache_load_resp,
             call_sq_store_complete,
@@ -766,7 +783,7 @@ impl<
             }
         }
 
-        // Single-slot I-cache response delivery (deterministic or 90/9/1 random).
+        // Per-lane I-cache response delivery (1 or 2 lanes, deterministic or 90/9/1 random).
         let due_ic: Option<ICacheToFetchResp> = if self.cfg.ic_rand_en {
             let eligible: Vec<usize> = self
                 .ic_rand_q
@@ -789,10 +806,37 @@ impl<
         } else {
             None
         };
+        let due_ic2: Option<ICacheToFetchResp> = if LANES == 2 && due_ic.is_some() && self.call_icache_resp2.rdy() {
+            if self.cfg.ic_rand_en {
+                let eligible: Vec<usize> = self
+                    .ic_rand_q
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(_, rc))| if rc <= now { Some(i) } else { None })
+                    .collect();
+                if !eligible.is_empty() {
+                    let pick = eligible[self.ic_rng.randrange(eligible.len())];
+                    Some(self.ic_rand_q.remove(pick).0)
+                } else {
+                    None
+                }
+            } else if let Some(&(_, ready_cyc)) = self.ic_resp_q.front() {
+                if ready_cyc <= now {
+                    self.ic_resp_q.pop_front().map(|(r, _)| r)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // 2. Step the 36-component Sim and fire external callers.
         let set_pc_c = self.call_set_pc.clone();
         let ic_c = self.call_icache_resp.clone();
+        let ic_c2 = self.call_icache_resp2.clone();
         let tlb_c = self.call_translate_result.clone();
         let ld_c = self.call_dcache_load_resp.clone();
         let st_c = self.call_sq_store_complete.clone();
@@ -804,6 +848,9 @@ impl<
             }
             if let Some(resp) = due_ic {
                 ic_c.call(resp);
+            }
+            if let Some(resp2) = due_ic2 {
+                ic_c2.call(resp2);
             }
             for resp in &due_tlb {
                 if tlb_c.rdy() {

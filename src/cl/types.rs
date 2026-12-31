@@ -1267,6 +1267,8 @@ pub struct SlotPrediction {
     pub sat: bool,
     pub base_pred: u8,
     pub base_index: u16,
+    pub sc_participated: bool,
+    pub sc_low_margin: bool,
 }
 
 pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
@@ -1276,6 +1278,8 @@ pub const SLOT_PRED_EMPTY: SlotPrediction = SlotPrediction {
     sat: false,
     base_pred: 0,
     base_index: 0,
+    sc_participated: false,
+    sc_low_margin: false,
 };
 
 /// Compact TAGE terminal map including 400-bit raw path history (§1.6.2a §§3,7).
@@ -1289,6 +1293,8 @@ pub struct TageCheckpoint {
     pub sat: bool,
     pub base_pred: u8,
     pub base_index: u16,
+    pub sc_participated: bool,
+    pub sc_low_margin: bool,
     pub valid: bool,
 }
 
@@ -1301,6 +1307,8 @@ pub const TAGE_CKPT_EMPTY: TageCheckpoint = TageCheckpoint {
     sat: false,
     base_pred: 0,
     base_index: 0,
+    sc_participated: false,
+    sc_low_margin: false,
     valid: false,
 };
 
@@ -4771,3 +4779,506 @@ impl<const NT: usize> Default for O3ControlBackwardCtrl<NT> {
         }
     }
 }
+
+// ---- Phase 0A: Two-taken BAC, decoded traces & wide delivery contracts ----
+// Port directions and reset values follow Frontend §§2–4, BACv2 §§6.2a–b,
+// BPredUnitv2 §§4.6a/6.6a–b, FTQ §§3.1a/3.3a, ICache §4.8b, TraceCache §§2–5,
+// Decode §§1–4, Rename §§1–4, and Dispatch §§1–2.
+
+/// Bounded FT allocation token (FTQ §3.1a).
+/// Port direction: FTQ -> BACv2, BPredUnitv2, Fetch, TraceCache.
+/// Reset value: `FT_TOKEN_EMPTY` (`valid = false`, all fields 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FtToken {
+    pub valid: bool,
+    pub tid: u8,
+    pub slot: u8,
+    pub offset: u8,
+    pub gen: u8,
+}
+
+pub const FT_TOKEN_EMPTY: FtToken = FtToken {
+    valid: false,
+    tid: 0,
+    slot: 0,
+    offset: 0,
+    gen: 0,
+};
+
+/// Bounded BTB leader owner identity (BTBv2 §4.2a).
+/// Port direction: BTBv2 -> BPredUnitv2 -> delayed pair descriptor feedback.
+/// Reset value: `BTB_OWNER_REF_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BtbOwnerRef {
+    pub valid: bool,
+    pub set: u8,
+    pub way: u8,
+    pub gen: u8,
+}
+
+pub const BTB_OWNER_REF_EMPTY: BtbOwnerRef = BtbOwnerRef {
+    valid: false,
+    set: 0,
+    way: 0,
+    gen: 0,
+};
+
+/// Bounded ICache resident line reference (ICache §4.8b).
+/// Port direction: ICache -> Fetch -> TraceCache / TraceBuilder -> ICache.
+/// Reset value: `ICACHE_LINE_REF_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheLineRef {
+    pub valid: bool,
+    pub set: u16,
+    pub way: u8,
+    pub gen: u8,
+}
+
+pub const ICACHE_LINE_REF_EMPTY: ICacheLineRef = ICacheLineRef {
+    valid: false,
+    set: 0,
+    way: 0,
+    gen: 0,
+};
+
+/// S5 confirmation bundle (BPredUnitv2 §4.6a -> FTQ §3.3a).
+/// Reset value: `FT_CONFIRM_BUNDLE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FtConfirmBundle {
+    pub valid: bool,
+    pub token: FtToken,
+    pub bb_idx: u16,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub pred_target_valid: bool,
+    pub is_branch: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub slots_valid: u16,
+}
+
+pub const FT_CONFIRM_BUNDLE_EMPTY: FtConfirmBundle = FtConfirmBundle {
+    valid: false,
+    token: FT_TOKEN_EMPTY,
+    bb_idx: 0,
+    end_pc: 0,
+    pred_target: 0,
+    pred_target_valid: false,
+    is_branch: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+    slots_valid: 0,
+};
+
+/// Early-mode override bundle (BPredUnitv2 §4.6a -> BACv2 §6.2a & FTQ §4.5a).
+/// Reset value: `FT_OVERRIDE_BUNDLE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FtOverrideBundle {
+    pub valid: bool,
+    pub token: FtToken,
+    pub stage: u8,
+    pub end_pc: u64,
+    pub pred_target: u64,
+    pub pred_target_valid: bool,
+    pub term_kind: TermKind,
+    pub term_slot: Option<u8>,
+    pub slots_valid: u16,
+    pub new_successor: u64,
+}
+
+pub const FT_OVERRIDE_BUNDLE_EMPTY: FtOverrideBundle = FtOverrideBundle {
+    valid: false,
+    token: FT_TOKEN_EMPTY,
+    stage: 0,
+    end_pc: 0,
+    pred_target: 0,
+    pred_target_valid: false,
+    term_kind: TermKind::NoTerminal,
+    term_slot: None,
+    slots_valid: 0,
+    new_successor: 0,
+};
+
+/// Early-mode retry bundle (BPredUnitv2 §4.6a -> BACv2 §6.2a & FTQ §4.5a).
+/// Reset value: `FT_RETRY_BUNDLE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FtRetryBundle {
+    pub valid: bool,
+    pub token: FtToken,
+    pub stage: u8,
+    pub orig_start_pc: u64,
+    pub suppress_start: bool,
+}
+
+pub const FT_RETRY_BUNDLE_EMPTY: FtRetryBundle = FtRetryBundle {
+    valid: false,
+    token: FT_TOKEN_EMPTY,
+    stage: 0,
+    orig_start_pc: 0,
+    suppress_start: false,
+};
+
+/// Trace Confidence Table hint registered against an FT token (BACv2 §6.2b -> FTQ §3.1a -> Fetch).
+/// Reset value: `TCT_HINT_BUNDLE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TctHintBundle {
+    pub valid: bool,
+    pub token: FtToken,
+    pub index: u16,
+    pub prefer_trace: bool,
+}
+
+pub const TCT_HINT_BUNDLE_EMPTY: TctHintBundle = TctHintBundle {
+    valid: false,
+    token: FT_TOKEN_EMPTY,
+    index: 0,
+    prefer_trace: false,
+};
+
+/// Ordered TCT delivery feedback (Decode §4 -> BACv2 §6.2b).
+/// Reset value: `TCT_FEEDBACK_BUNDLE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TctFeedbackBundle {
+    pub valid: bool,
+    pub tid: u8,
+    pub index: u16,
+    pub reward: bool,
+    pub clear_retry: bool,
+}
+
+pub const TCT_FEEDBACK_BUNDLE_EMPTY: TctFeedbackBundle = TctFeedbackBundle {
+    valid: false,
+    tid: 0,
+    index: 0,
+    reward: false,
+    clear_retry: false,
+};
+
+/// ICache check-only / data response classification (ICache §4.8b).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum ICacheCheckStatus {
+    #[default]
+    Data,
+    CheckHit,
+    CheckMiss,
+    Fault,
+}
+
+/// ICache check-only & trace-residency extension (Fetch <-> ICache §4.8b).
+/// Reset value: `ICACHE_TRACE_ACCESS_EXT_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheTraceAccessExt {
+    pub check_only: bool,
+    pub status: ICacheCheckStatus,
+    pub line_ref: ICacheLineRef,
+    pub trace_mask: u8,
+}
+
+pub const ICACHE_TRACE_ACCESS_EXT_EMPTY: ICacheTraceAccessExt = ICacheTraceAccessExt {
+    check_only: false,
+    status: ICacheCheckStatus::Data,
+    line_ref: ICACHE_LINE_REF_EMPTY,
+    trace_mask: 0,
+};
+
+/// Trace builder mask-set request to ICache (TraceCache §4.1 -> ICache §4.8b).
+/// Reset value: `ICACHE_MASK_SET_REQ_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMaskSetReq {
+    pub valid: bool,
+    pub line_ref: ICacheLineRef,
+    pub window_half: u8,
+    pub granule: u8,
+}
+
+pub const ICACHE_MASK_SET_REQ_EMPTY: ICacheMaskSetReq = ICacheMaskSetReq {
+    valid: false,
+    line_ref: ICACHE_LINE_REF_EMPTY,
+    window_half: 0,
+    granule: 0,
+};
+
+/// ICache mask-set response to TraceBuilder (ICache §4.8b -> TraceCache §4.1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMaskSetResp {
+    pub valid: bool,
+    pub accepted: bool,
+}
+
+/// 7-bit static operand descriptor (TraceCache §2.2): 2-bit class + 5-bit index.
+/// Class 0=Int, 1=Float, 2=Vec, 3/index=0 Absent, 3/index=1 fflags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TraceOperand {
+    pub class: u8,
+    pub index: u8,
+}
+
+pub const TRACE_OPERAND_ABSENT: TraceOperand = TraceOperand { class: 3, index: 0 };
+pub const TRACE_OPERAND_FFLAGS: TraceOperand = TraceOperand { class: 3, index: 1 };
+
+impl Default for TraceOperand {
+    fn default() -> Self {
+        TRACE_OPERAND_ABSENT
+    }
+}
+
+/// 112-bit static instruction template (TraceCache §2.2, Decode §1).
+/// Port direction: Decode -> TraceBuilder / TraceBuffer -> Decode expander.
+/// Reset value: `TRACE_TEMPLATE_EMPTY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TraceTemplate {
+    pub inst: u32,
+    pub srcs: [TraceOperand; MAX_SRC_REGS],
+    pub dests: [TraceOperand; MAX_DEST_REGS],
+    pub op_class: u8,
+    pub category: u8,
+    pub special_class: u8,
+    pub ft_ordinal: u8,
+    pub halfword_offset: u8,
+    pub is_32bit: bool,
+    pub src_count: u8,
+    pub dest_count: u8,
+    pub controls: u16,
+}
+
+pub const TRACE_TEMPLATE_EMPTY: TraceTemplate = TraceTemplate {
+    inst: 0,
+    srcs: [TRACE_OPERAND_ABSENT; MAX_SRC_REGS],
+    dests: [TRACE_OPERAND_ABSENT; MAX_DEST_REGS],
+    op_class: 0,
+    category: 0,
+    special_class: 0,
+    ft_ordinal: 0,
+    halfword_offset: 0,
+    is_32bit: false,
+    src_count: 0,
+    dest_count: 0,
+    controls: 0,
+};
+
+impl Default for TraceTemplate {
+    fn default() -> Self {
+        TRACE_TEMPLATE_EMPTY
+    }
+}
+
+impl TraceTemplate {
+    /// Pack into exact 112-bit layout from TraceCache §2.2 (low-to-high).
+    pub fn pack_112(&self) -> u128 {
+        let mut bits: u128 = self.inst as u128;
+        let mut shift: u32 = 32;
+        for op in self.srcs {
+            let code = (((op.class & 0x3) as u128) << 5) | ((op.index & 0x1F) as u128);
+            bits |= code << shift;
+            shift += 7;
+        }
+        for op in self.dests {
+            let code = (((op.class & 0x3) as u128) << 5) | ((op.index & 0x1F) as u128);
+            bits |= code << shift;
+            shift += 7;
+        }
+        // shift == 74
+        bits |= ((self.op_class & 0x1F) as u128) << shift;
+        shift += 5;
+        bits |= ((self.category & 0x3F) as u128) << shift;
+        shift += 6;
+        bits |= ((self.special_class & 0x0F) as u128) << shift;
+        shift += 4;
+        // shift == 89
+        bits |= ((self.ft_ordinal & 0x03) as u128) << shift;
+        shift += 2;
+        bits |= ((self.halfword_offset & 0x0F) as u128) << shift;
+        shift += 4;
+        bits |= (self.is_32bit as u128) << shift;
+        shift += 1;
+        // shift == 96
+        bits |= ((self.src_count & 0x07) as u128) << shift;
+        shift += 3;
+        bits |= ((self.dest_count & 0x03) as u128) << shift;
+        shift += 2;
+        // shift == 101
+        bits |= ((self.controls & 0x07FF) as u128) << shift;
+        bits
+    }
+
+    /// Unpack from exact 112-bit layout (TraceCache §2.2).
+    pub fn unpack_112(bits: u128) -> Self {
+        let inst = (bits & 0xFFFF_FFFF) as u32;
+        let mut shift: u32 = 32;
+        let mut srcs = [TRACE_OPERAND_ABSENT; MAX_SRC_REGS];
+        for slot in &mut srcs {
+            let code = ((bits >> shift) & 0x7F) as u8;
+            *slot = TraceOperand {
+                class: (code >> 5) & 0x3,
+                index: code & 0x1F,
+            };
+            shift += 7;
+        }
+        let mut dests = [TRACE_OPERAND_ABSENT; MAX_DEST_REGS];
+        for slot in &mut dests {
+            let code = ((bits >> shift) & 0x7F) as u8;
+            *slot = TraceOperand {
+                class: (code >> 5) & 0x3,
+                index: code & 0x1F,
+            };
+            shift += 7;
+        }
+        let op_class = ((bits >> shift) & 0x1F) as u8;
+        shift += 5;
+        let category = ((bits >> shift) & 0x3F) as u8;
+        shift += 6;
+        let special_class = ((bits >> shift) & 0x0F) as u8;
+        shift += 4;
+        let ft_ordinal = ((bits >> shift) & 0x03) as u8;
+        shift += 2;
+        let halfword_offset = ((bits >> shift) & 0x0F) as u8;
+        shift += 4;
+        let is_32bit = ((bits >> shift) & 0x1) != 0;
+        shift += 1;
+        let src_count = ((bits >> shift) & 0x07) as u8;
+        shift += 3;
+        let dest_count = ((bits >> shift) & 0x03) as u8;
+        shift += 2;
+        let controls = ((bits >> shift) & 0x07FF) as u16;
+        Self {
+            inst,
+            srcs,
+            dests,
+            op_class,
+            category,
+            special_class,
+            ft_ordinal,
+            halfword_offset,
+            is_32bit,
+            src_count,
+            dest_count,
+            controls,
+        }
+    }
+}
+
+/// Delivery queue credit return bundle (Rename -> Decode §3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DeliveryCreditReturn {
+    pub valid: bool,
+    pub tid: u8,
+    pub count: u8,
+}
+
+/// Dispatch input FIFO credit advertisement (Dispatch §1 -> Rename §1).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct DispatchCreditBundle {
+    pub tid: u8,
+    pub credits: u8,
+    pub blocked: bool,
+}
+
+/// Accepted Rename capture tap record (Rename §4 -> TraceBuilder §4).
+/// Reset value: `TRACE_CAPTURE_ACCEPT_EMPTY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TraceCaptureAccept {
+    pub valid: bool,
+    pub tid: u8,
+    pub is_first_uop: bool,
+    pub is_last_uop: bool,
+    pub from_trace: bool,
+    pub rob_tag: u16,
+    pub orig_pc: u64,
+    pub ft_token: FtToken,
+    pub line_ref: ICacheLineRef,
+    pub template: TraceTemplate,
+}
+
+pub const TRACE_CAPTURE_ACCEPT_EMPTY: TraceCaptureAccept = TraceCaptureAccept {
+    valid: false,
+    tid: 0,
+    is_first_uop: false,
+    is_last_uop: false,
+    from_trace: false,
+    rob_tag: ROB_TAG_NONE,
+    orig_pc: 0,
+    ft_token: FT_TOKEN_EMPTY,
+    line_ref: ICACHE_LINE_REF_EMPTY,
+    template: TRACE_TEMPLATE_EMPTY,
+};
+
+impl Default for TraceCaptureAccept {
+    fn default() -> Self {
+        TRACE_CAPTURE_ACCEPT_EMPTY
+    }
+}
+
+/// Retirement observation for trace publication (Commit -> TraceBuilder §4).
+/// Reset value: `TRACE_CAPTURE_RETIRE_EMPTY`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct TraceCaptureRetire {
+    pub valid: bool,
+    pub tid: u8,
+    pub rob_tag: u16,
+    pub is_last_uop: bool,
+    pub success: bool,
+    pub fault: bool,
+    pub branch_taken: bool,
+    pub actual_target: u64,
+}
+
+pub const TRACE_CAPTURE_RETIRE_EMPTY: TraceCaptureRetire = TraceCaptureRetire {
+    valid: false,
+    tid: 0,
+    rob_tag: ROB_TAG_NONE,
+    is_last_uop: false,
+    success: false,
+    fault: false,
+    branch_taken: false,
+    actual_target: 0,
+};
+
+/// Frozen Phase 0 event-log kinds keyed by thread and bounded hardware identity.
+/// Debug sequence numbers are carried in `ProbeVal<u64>` for observation only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub enum FrontendEventKind {
+    #[default]
+    FtAdmit,
+    FtOverride,
+    FtRetry,
+    FtConfirm,
+    FtPop,
+    ICacheReq,
+    ICacheResp,
+    ICacheInvalidate,
+    TraceLookup,
+    TraceTransfer,
+    TracePublish,
+    TctDecision,
+    TctFeedback,
+    DeliveryAppend,
+    RenameAccept,
+    CheckpointSave,
+    CheckpointRestore,
+    DispatchInsert,
+    CommitRetire,
+}
+
+/// Frozen Phase 0 event-log entry (exit contract of Phase 0).
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct FrontendEventRecord {
+    pub cycle: u64,
+    pub tid: u8,
+    pub kind: FrontendEventKind,
+    pub ft_token: FtToken,
+    pub rob_tag: u16,
+    pub pc: u64,
+    pub aux: u64,
+    pub debug_seq: ProbeVal<u64>,
+}
+
+pub const FRONTEND_EVENT_EMPTY: FrontendEventRecord = FrontendEventRecord {
+    cycle: 0,
+    tid: 0,
+    kind: FrontendEventKind::FtAdmit,
+    ft_token: FT_TOKEN_EMPTY,
+    rob_tag: ROB_TAG_NONE,
+    pc: 0,
+    aux: 0,
+    debug_seq: ProbeVal::new(0),
+};

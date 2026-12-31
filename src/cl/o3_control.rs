@@ -17,7 +17,8 @@
 use crate::cl::commit::CommitCL;
 use crate::cl::free_list::FreeList;
 use crate::cl::params::{
-    ALLOC_WIDTH, COMMIT_WIDTH, ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH, NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
+    FrontendBuildPreset, ALLOC_WIDTH, COMMIT_WIDTH, ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH,
+    NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
 use crate::cl::rename::RenameCL;
 use crate::cl::tlbi_controller::TidSinkCL;
@@ -383,6 +384,24 @@ impl<
         trap_latency: usize,
         num_phys_regs: [usize; NUM_RENAMEABLE_CLASSES],
         num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
+    ) -> Self {
+        Self::build_with_preset(
+            sim,
+            prefix,
+            trap_latency,
+            num_phys_regs,
+            num_arch_regs,
+            FrontendBuildPreset::P,
+        )
+    }
+
+    pub fn build_with_preset(
+        sim: &mut Sim,
+        prefix: &str,
+        trap_latency: usize,
+        num_phys_regs: [usize; NUM_RENAMEABLE_CLASSES],
+        num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
+        _preset: FrontendBuildPreset,
     ) -> Self {
         type BridgeT<const N: usize> = O3ControlBridgeCL<N>;
         type RenT<const N: usize, const CK: usize, const R: usize> = RenameCL<N, 16, CK, R>;

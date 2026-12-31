@@ -2653,3 +2653,324 @@ pub fn bind_ic_inv_ack_sink<
         IcInvAckSinkCL::ic_inv_ack_in_ref(),
     );
 }
+
+// ---- Phase 1J: ICache Check-Only Access, Line Generations, Trace Masks & Invalidation ----
+// ICache_Block_Spec.md §§3, 4.8a–b:
+// - Per-line 8-bit generation across all banks + 2×4-bit per-window trace start masks.
+// - Check-only requests verify physical tag & execute permission without reading data,
+//   allocating a miss, or joining an existing miss; returns `CheckHit` (with line_ref + mask),
+//   `CheckMiss`, or `Fault`.
+// - Mask bit index for default width 4: `PC[2:1] XOR PC[4:3]` (OR merge; trace victim never clears).
+// - Physical invalidation `ic_inv_req(line_addr, snoop_id)` blocks new copies, revokes every alias
+//   and pending fill, marks held response references unusable separately while keeping the response
+//   stable, and emits `ic_inv_ack(snoop_id)` once complete.
+// - Generation wrap raises `dir_invalidate_on_wrap` so TraceDirectory drains old references before reuse.
+
+use ratchet::{probe, PendingBatch, ProbeState};
+use crate::cl::types::{
+    ICacheCheckStatus, ICacheLineRef, ICacheMaskSetReq, ICacheMaskSetResp, ICacheTraceAccessExt,
+    ICACHE_LINE_REF_EMPTY, ICACHE_TRACE_ACCESS_EXT_EMPTY,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMetaLine {
+    pub valid: bool,
+    pub paddr_line: u64,
+    pub gen: u8,
+    pub trace_mask: [u8; 2], // window half 0 (bytes 0..31) and half 1 (bytes 32..63)
+}
+
+pub const ICACHE_META_LINE_EMPTY: ICacheMetaLine = ICacheMetaLine {
+    valid: false,
+    paddr_line: 0,
+    gen: 1,
+    trace_mask: [0; 2],
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheCheckAccessReq {
+    pub valid: bool,
+    pub check_only: bool,
+    pub set: usize,
+    pub paddr_line: u64,
+    pub window_half: u8,
+    pub fault: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheCheckAccessResp {
+    pub ext: ICacheTraceAccessExt,
+    pub read_data_array: bool,
+    pub alloc_miss: bool,
+    pub ref_usable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct ICacheMetaInstallReq {
+    pub set: usize,
+    pub way: usize,
+    pub paddr_line: u64,
+}
+
+/// Phase 1J standalone ICache trace metadata, check-only, and invalidation controller.
+#[cl_component]
+pub struct ICacheTraceMetaCL<const NUM_SETS: usize = 64, const ASSOC: usize = 4> {
+    #[state(default = [[ICACHE_META_LINE_EMPTY; ASSOC]; NUM_SETS])]
+    pub lines: [[ICacheMetaLine; ASSOC]; NUM_SETS],
+    /// Held response slot to test invalidation during a held hit (keeps response stable,
+    /// marks `held_ref_usable = false` separately).
+    #[state(default = false)]
+    pub held_valid: bool,
+    #[state(default = ICACHE_LINE_REF_EMPTY)]
+    pub held_line_ref: ICacheLineRef,
+    #[state(default = 0)]
+    pub held_paddr_line: u64,
+    #[state(default = false)]
+    pub held_ref_usable: bool,
+    /// Set when any line generation wraps back to 1 (requires TraceDirectory invalidation).
+    #[state(default = false)]
+    pub dir_invalidate_on_wrap: bool,
+    /// Last acknowledged snoop invalidation.
+    #[state(default = None)]
+    pub last_inv_ack: Option<IcInvAck>,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_check_hits: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_check_misses: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_mask_sets: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_mask_rejects: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_snoop_invs: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_gen_wraps: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_install: Pending<ICacheMetaInstallReq>,
+    #[pending(vis = bypass)]
+    pending_mask_set: PendingBatch<ICacheMaskSetReq, 2>,
+    #[pending(vis = bypass)]
+    pending_inv: Pending<IcInvReq>,
+    #[pending(vis = bypass)]
+    pending_hold: Pending<(ICacheLineRef, u64)>,
+    #[pending(vis = bypass)]
+    pending_release_hold: Pending<bool>,
+}
+
+
+impl<const NUM_SETS: usize, const ASSOC: usize> ICacheTraceMetaCL<NUM_SETS, ASSOC> {
+    pub fn construct() -> Self {
+        assert!(NUM_SETS >= 1 && ASSOC >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NUM_SETS: usize, const ASSOC: usize> ICacheTraceMetaCL<NUM_SETS, ASSOC> {
+    fn mask_bit_of(&self, granule: u8) -> u8 {
+        // granule = PC[4:1] -> low 2 bits are PC[2:1], upper 2 bits are PC[4:3].
+        let idx = (granule & 0x3) ^ ((granule.wrapping_shr(2)) & 0x3);
+        1u8.wrapping_shl(idx as u32)
+    }
+
+    fn next_gen_of(&self, cur: u8) -> (u8, bool) {
+        let g = cur.wrapping_add(1);
+        if g == 0 { (1, true) } else { (g, false) }
+    }
+
+    /// Evaluate a check-only or data lookup against resident physical tags.
+    #[callee(vis = bypass)]
+    pub fn access_lookup(&mut self, req: ICacheCheckAccessReq) -> ICacheCheckAccessResp {
+        let mut resp = ICacheCheckAccessResp {
+            ext: ICACHE_TRACE_ACCESS_EXT_EMPTY,
+            read_data_array: false,
+            alloc_miss: false,
+            ref_usable: false,
+        };
+        if !req.valid {
+            return resp;
+        }
+        resp.ext.check_only = req.check_only;
+        if req.fault {
+            resp.ext.status = ICacheCheckStatus::Fault;
+            return resp;
+        }
+        let s = req.set % NUM_SETS;
+        let half = (req.window_half as usize) & 1;
+        let mut hit_way: Option<usize> = None;
+        let mut w = 0usize;
+        while w < ASSOC {
+            let ln = self.lines[s][w];
+            if ln.valid && ln.paddr_line == req.paddr_line {
+                hit_way = Some(w);
+                break;
+            }
+            w = w.wrapping_add(1);
+        }
+        if let Some(way) = hit_way {
+            let ln = self.lines[s][way];
+            resp.ext.line_ref = ICacheLineRef {
+                valid: true,
+                set: s as u16,
+                way: way as u8,
+                gen: ln.gen,
+            };
+            resp.ext.trace_mask = ln.trace_mask[half];
+            resp.ref_usable = true;
+            if req.check_only {
+                resp.ext.status = ICacheCheckStatus::CheckHit;
+                resp.read_data_array = false;
+                resp.alloc_miss = false;
+            } else {
+                resp.ext.status = ICacheCheckStatus::Data;
+                resp.read_data_array = true;
+                resp.alloc_miss = false;
+            }
+        } else if req.check_only {
+            // Check miss: NO data read, NO miss allocation (ICache §4.8b).
+            resp.ext.status = ICacheCheckStatus::CheckMiss;
+            resp.read_data_array = false;
+            resp.alloc_miss = false;
+        } else {
+            resp.ext.status = ICacheCheckStatus::Data;
+            resp.read_data_array = false;
+            resp.alloc_miss = true;
+        }
+        resp
+    }
+
+    fn ref_is_live(&self, lref: ICacheLineRef) -> bool {
+        if !lref.valid {
+            return false;
+        }
+        let s = lref.set as usize;
+        let w = lref.way as usize;
+        if s >= NUM_SETS || w >= ASSOC {
+            return false;
+        }
+        let ln = self.lines[s][w];
+        ln.valid && ln.gen == lref.gen
+    }
+
+    /// Revalidate a line reference before trace publication or transfer (ICache §4.8b).
+    #[callee]
+    pub fn revalidate_ref(&self, lref: ICacheLineRef) -> bool {
+        self.ref_is_live(lref)
+    }
+
+    /// Stage a trace mask bit set (OR merge on live reference only; fails on stale reference).
+    #[callee(vis = bypass)]
+    pub fn set_trace_mask(&mut self, req: ICacheMaskSetReq) -> ICacheMaskSetResp {
+        if !req.valid || !self.ref_is_live(req.line_ref) {
+            return ICacheMaskSetResp { valid: true, accepted: false };
+        }
+        self.pending_mask_set.push(req);
+        ICacheMaskSetResp { valid: true, accepted: true }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn install_line(&mut self, req: ICacheMetaInstallReq) {
+        self.pending_install.set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn ic_inv_req(&mut self, req: IcInvReq) {
+        self.pending_inv.set(req);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn hold_hit_response(&mut self, lref: ICacheLineRef, paddr_line: u64) {
+        self.pending_hold.set((lref, paddr_line));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn release_hold(&mut self) {
+        self.pending_release_hold.set(true);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_inv_ack = None;
+        self.dir_invalidate_on_wrap = false;
+
+        if self.pending_release_hold.try_consume().unwrap_or(false) {
+            self.held_valid = false;
+            self.held_ref_usable = false;
+            self.held_line_ref = ICACHE_LINE_REF_EMPTY;
+            self.held_paddr_line = 0;
+        }
+        if let Some((lref, paddr_line)) = self.pending_hold.try_consume() {
+            self.held_valid = true;
+            self.held_line_ref = lref;
+            self.held_paddr_line = paddr_line;
+            self.held_ref_usable = self.ref_is_live(lref);
+        }
+
+        // 1. Install / replace line (clears both masks and advances generation; loses to same-cycle inv).
+        let inv_opt = self.pending_inv.try_consume();
+        if let Some(inst) = self.pending_install.try_consume() {
+            let blocked_by_inv = match inv_opt {
+                Some(inv) => inv.line_addr == inst.paddr_line,
+                None => false,
+            };
+            if !blocked_by_inv && inst.set < NUM_SETS && inst.way < ASSOC {
+                let (ng, wrapped) = self.next_gen_of(self.lines[inst.set][inst.way].gen);
+                if wrapped {
+                    self.dir_invalidate_on_wrap = true;
+                    probe!(self.perf_gen_wraps += 1);
+                }
+                self.lines[inst.set][inst.way] = ICacheMetaLine {
+                    valid: true,
+                    paddr_line: inst.paddr_line,
+                    gen: ng,
+                    trace_mask: [0; 2],
+                };
+            }
+        }
+
+        // 2. Apply concurrent mask sets via OR (only on live references).
+        for mr in self.pending_mask_set.drain() {
+            if mr.valid && self.ref_is_live(mr.line_ref) {
+                let s = mr.line_ref.set as usize;
+                let w = mr.line_ref.way as usize;
+                let half = (mr.window_half as usize) & 1;
+                let bit = self.mask_bit_of(mr.granule);
+                self.lines[s][w].trace_mask[half] |= bit;
+                probe!(self.perf_mask_sets += 1);
+            } else {
+                probe!(self.perf_mask_rejects += 1);
+            }
+        }
+
+        // 3. Physical invalidation ALWAYS wins on the edge: revokes ALL aliases,
+        //    marks held response reference unusable while keeping response stable, and emits ack.
+        if let Some(inv) = inv_opt {
+            let mut s = 0usize;
+            while s < NUM_SETS {
+                let mut w = 0usize;
+                while w < ASSOC {
+                    if self.lines[s][w].valid && self.lines[s][w].paddr_line == inv.line_addr {
+                        let (ng, wrapped) = self.next_gen_of(self.lines[s][w].gen);
+                        if wrapped {
+                            self.dir_invalidate_on_wrap = true;
+                            probe!(self.perf_gen_wraps += 1);
+                        }
+                        self.lines[s][w].valid = false;
+                        self.lines[s][w].gen = ng;
+                        self.lines[s][w].trace_mask = [0; 2];
+                    }
+                    w = w.wrapping_add(1);
+                }
+                s = s.wrapping_add(1);
+            }
+            if self.held_valid && self.held_paddr_line == inv.line_addr {
+                // Keep held_valid & held_line_ref stable, mark unusable separately!
+                self.held_ref_usable = false;
+            }
+            self.last_inv_ack = Some(IcInvAck { snoop_id: inv.snoop_id });
+            probe!(self.perf_snoop_invs += 1);
+        }
+    }
+}

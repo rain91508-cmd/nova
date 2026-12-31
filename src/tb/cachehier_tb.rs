@@ -166,7 +166,6 @@ impl CacheHierMemAgentCL {
 struct HostPendWrite {
     txn_id: u16,
     addr: u64,
-    size: usize,
     op: ChiReqOp,
     excl: bool,
     beat_mask: u8,
@@ -258,9 +257,17 @@ pub struct O3CoreCachehierTb<
     const LATENCY: usize = 2,
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
+    const LANES: usize = 1,
+    const IC_TWB: usize = 4,
+    const IC_RESP: usize = 36,
+    const IC_BANKS: usize = 1,
+    const IC_BANK_SETS: usize = 8,
+    const PAIR_ENABLE: bool = false,
+    const FTQ_N: usize = 8,
+    const TRACE_ENABLE: bool = false,
 > {
     pub sim: Sim,
-    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
+    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
     pub mem_agent: CompHandle<CacheHierMemAgentCL>,
     pub cfg: CacheHierConfig,
 
@@ -320,8 +327,20 @@ impl O3CoreCachehierTb {
     }
 }
 
-impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_CPRED: u8>
-    O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>
+impl<
+        const L2_ENABLE: bool,
+        const LATENCY: usize,
+        const L1_CPRED: u8,
+        const L2_CPRED: u8,
+        const LANES: usize,
+        const IC_TWB: usize,
+        const IC_RESP: usize,
+        const IC_BANKS: usize,
+        const IC_BANK_SETS: usize,
+        const PAIR_ENABLE: bool,
+        const FTQ_N: usize,
+        const TRACE_ENABLE: bool,
+    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
@@ -332,7 +351,7 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED> =
+        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
         cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());
@@ -386,7 +405,7 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
         bind(
             &mut call_set_pc,
             &cpu.core.frontend.bac,
-            BACV2::<1>::set_pc_ref(),
+            BACV2::<1, PAIR_ENABLE>::set_pc_ref(),
         );
         bind(
             &mut call_cache_ctrl_cmd,
@@ -1050,7 +1069,6 @@ impl<const L2_ENABLE: bool, const LATENCY: usize, const L1_CPRED: u8, const L2_C
                     HostPendWrite {
                         txn_id: flit.txn_id,
                         addr: pa,
-                        size,
                         op,
                         excl: flit.excl,
                         beat_mask,

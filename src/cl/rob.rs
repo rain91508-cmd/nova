@@ -1766,3 +1766,263 @@ impl<
         }
     }
 }
+
+// ---- Phase 2G: Per-uop ROB & Commit Observations (ADR-0011, Rename §§3–4) ----
+// Provides bounded `(gen, idx)` ROB tags, per-micro-op retirement up to
+// `COMMIT_W` (8) across group boundaries and ring wrap, cuts between sibling
+// micro-ops, stale completion rejection, precise trap retirement, and
+// `TraceCaptureRetire` observations for TraceBuilder.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct PerUopRobSlot {
+    pub valid: bool,
+    pub rob_tag: u16,
+    pub is_last_uop: bool,
+    pub completed: bool,
+    pub fault: bool,
+    pub branch_taken: bool,
+    pub actual_target: u64,
+    pub ckpt_owner_slot: Option<u8>,
+}
+
+pub const PER_UOP_ROB_SLOT_EMPTY: PerUopRobSlot = PerUopRobSlot {
+    valid: false,
+    rob_tag: crate::cl::types::ROB_TAG_NONE,
+    is_last_uop: false,
+    completed: false,
+    fault: false,
+    branch_taken: false,
+    actual_target: 0,
+    ckpt_owner_slot: None,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct PerUopAllocReq {
+    pub count: usize,
+    pub is_last_uop: [bool; MAX_WIDTH],
+    pub ckpt_owner_slot: [Option<u8>; MAX_WIDTH],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct PerUopCompleteReq {
+    pub valid: bool,
+    pub rob_tag: u16,
+    pub fault: bool,
+    pub branch_taken: bool,
+    pub actual_target: u64,
+}
+
+const TRACE_CAP_RET_EMPTY: crate::cl::types::TraceCaptureRetire =
+    crate::cl::types::TRACE_CAPTURE_RETIRE_EMPTY;
+
+#[cl_component]
+pub struct RobPerUopCommitCL<const SIZE: usize = 32, const COMMIT_W: usize = 8> {
+    #[state(default = [PER_UOP_ROB_SLOT_EMPTY; SIZE])]
+    pub entries: [PerUopRobSlot; SIZE],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub tail: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    #[state(default = 0)]
+    pub tail_gen: u8,
+    #[state(default = [TRACE_CAP_RET_EMPTY; COMMIT_W])]
+    pub last_retire_obs: [crate::cl::types::TraceCaptureRetire; COMMIT_W],
+    #[state(default = 0)]
+    pub last_retired_uops: usize,
+    #[state(default = 0)]
+    pub last_retired_orig_insts: usize,
+    #[state(default = false)]
+    pub last_trap_raised: bool,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_completions_ignored: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_retired_uops: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_alloc: ratchet::Pending<PerUopAllocReq>,
+    #[pending(vis = bypass)]
+    pending_complete: ratchet::PendingBatch<PerUopCompleteReq, 8>,
+    #[pending(vis = bypass)]
+    pending_squash_after: ratchet::Pending<u16>,
+    #[pending(vis = bypass)]
+    pending_commit_step: ratchet::Pending<bool>,
+}
+
+impl<const SIZE: usize, const COMMIT_W: usize> RobPerUopCommitCL<SIZE, COMMIT_W> {
+    pub fn construct() -> Self {
+        assert!(SIZE >= COMMIT_W && COMMIT_W >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SIZE: usize, const COMMIT_W: usize> RobPerUopCommitCL<SIZE, COMMIT_W> {
+    #[callee(vis = bypass)]
+    pub fn alloc_uops(&mut self, req: PerUopAllocReq) -> usize {
+        let free = SIZE - self.count;
+        let n = if req.count < free { req.count } else { free };
+        let mut r = req;
+        r.count = n;
+        if n > 0 {
+            self.pending_alloc.set(r);
+        }
+        n
+    }
+
+    #[callee(vis = bypass)]
+    pub fn complete_uop(&mut self, req: PerUopCompleteReq) {
+        if req.valid {
+            self.pending_complete.push(req);
+        }
+    }
+
+    /// Squash all entries strictly younger than `boundary_tag` (supports cuts between sibling uops).
+    #[callee(vis = bypass)]
+    pub fn squash_younger_than(&mut self, boundary_tag: u16) {
+        self.pending_squash_after.set(boundary_tag);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn step_commit(&mut self) {
+        self.pending_commit_step.set(true);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_retire_obs = [TRACE_CAP_RET_EMPTY; COMMIT_W];
+        self.last_retired_uops = 0;
+        self.last_retired_orig_insts = 0;
+        self.last_trap_raised = false;
+
+        // 1. Apply completions (strict generation-checked ROB tag match; stale completions ignored).
+        for comp in self.pending_complete.drain() {
+            let idx = crate::cl::types::pure::rob_tag_unpack_idx(comp.rob_tag) % SIZE;
+            if self.entries[idx].valid && self.entries[idx].rob_tag == comp.rob_tag {
+                self.entries[idx].completed = true;
+                self.entries[idx].fault = comp.fault;
+                self.entries[idx].branch_taken = comp.branch_taken;
+                self.entries[idx].actual_target = comp.actual_target;
+            } else {
+                ratchet::probe!(self.perf_stale_completions_ignored += 1);
+            }
+        }
+
+        // 2. Squash strictly younger entries (works between sibling uops of one instruction).
+        let squashed = self.pending_squash_after.try_consume();
+        if let Some(btag) = squashed {
+            let mut keep = 0usize;
+            let mut found = false;
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % SIZE;
+                keep = keep.wrapping_add(1);
+                if self.entries[pos].valid && self.entries[pos].rob_tag == btag {
+                    found = true;
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+            if found {
+                let mut d = keep;
+                while d < self.count {
+                    let pos = (self.head.wrapping_add(d)) % SIZE;
+                    self.entries[pos] = PER_UOP_ROB_SLOT_EMPTY;
+                    d = d.wrapping_add(1);
+                }
+                self.count = keep;
+                self.tail = (self.head.wrapping_add(keep)) % SIZE;
+                let bpos = (self.head.wrapping_add(keep.wrapping_sub(1))) % SIZE;
+                let bgen = crate::cl::types::pure::rob_tag_unpack_gen(self.entries[bpos].rob_tag);
+                self.tail_gen = if self.tail == 0 {
+                    bgen.wrapping_add(1) & 0x3
+                } else {
+                    bgen
+                };
+            }
+        }
+
+        // 3. Commit oldest eligible prefix up to COMMIT_W across group boundaries & ring wrap.
+        if self.pending_commit_step.try_consume().unwrap_or(false) {
+            let mut retired = 0usize;
+            let mut origs = 0usize;
+            while retired < COMMIT_W && self.count > 0 {
+                let h = self.head;
+                let e = self.entries[h];
+                if !e.valid || !e.completed {
+                    break;
+                }
+                if e.fault {
+                    if retired == 0 {
+                        self.last_trap_raised = true;
+                        self.last_retire_obs[0] = crate::cl::types::TraceCaptureRetire {
+                            valid: true,
+                            tid: 0,
+                            rob_tag: e.rob_tag,
+                            is_last_uop: e.is_last_uop,
+                            success: false,
+                            fault: true,
+                            branch_taken: false,
+                            actual_target: 0,
+                        };
+                        self.entries[h] = PER_UOP_ROB_SLOT_EMPTY;
+                        self.head = (h.wrapping_add(1)) % SIZE;
+                        self.count = self.count.wrapping_sub(1);
+                        retired = 1;
+                    }
+                    break;
+                }
+                self.last_retire_obs[retired] = crate::cl::types::TraceCaptureRetire {
+                    valid: true,
+                    tid: 0,
+                    rob_tag: e.rob_tag,
+                    is_last_uop: e.is_last_uop,
+                    success: true,
+                    fault: false,
+                    branch_taken: e.branch_taken,
+                    actual_target: e.actual_target,
+                };
+                if e.is_last_uop {
+                    origs = origs.wrapping_add(1);
+                }
+                self.entries[h] = PER_UOP_ROB_SLOT_EMPTY;
+                self.head = (h.wrapping_add(1)) % SIZE;
+                self.count = self.count.wrapping_sub(1);
+                retired = retired.wrapping_add(1);
+            }
+            self.last_retired_uops = retired;
+            self.last_retired_orig_insts = origs;
+            ratchet::probe!(self.perf_retired_uops += retired as u64);
+        }
+
+        // 4. Allocate new uops (skipped if squashed this cycle).
+        if let Some(al) = self.pending_alloc.try_consume() {
+            if squashed.is_none() {
+                let mut i = 0usize;
+                while i < al.count && self.count < SIZE {
+                    let pos = self.tail;
+                    let tag = crate::cl::types::pure::rob_tag_pack(self.tail_gen, pos);
+                    self.entries[pos] = PerUopRobSlot {
+                        valid: true,
+                        rob_tag: tag,
+                        is_last_uop: al.is_last_uop[i],
+                        completed: false,
+                        fault: false,
+                        branch_taken: false,
+                        actual_target: 0,
+                        ckpt_owner_slot: al.ckpt_owner_slot[i],
+                    };
+                    let next_tail = (pos.wrapping_add(1)) % SIZE;
+                    if next_tail == 0 {
+                        self.tail_gen = self.tail_gen.wrapping_add(1) & 0x3;
+                    }
+                    self.tail = next_tail;
+                    self.count = self.count.wrapping_add(1);
+                    i = i.wrapping_add(1);
+                }
+            }
+        }
+    }
+}

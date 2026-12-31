@@ -19,7 +19,8 @@
 //! - Spec Change 7 pull-model drain (`decode_drain_sel` + `get_fd_tid_not_empty`)
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
-use crate::cl::ftq::{FTQPresentation, PopHeadCountReq};
+use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
+use crate::cl::trace_cache::{LiveTraceInstallReq, LiveTraceLookupReq, LiveTraceLookupResp};
 use crate::cl::icache_v2::FetchReqLanes;
 use crate::cl::params::{
     CACHE_BLK_SIZE, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, MAX_FETCH_REQ_PER_CYCLE,
@@ -27,10 +28,10 @@ use crate::cl::params::{
 };
 use crate::cl::types::{
     DecodeDrainSelReq, DecodeSquashToFetchReq, DynInstFetchDecode, FTQHeadEntry, FetchBackwardCtrl,
-    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, ICacheFlushReq,
-    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY,
-    FETCH_TARGET_STAMP_EMPTY, FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL,
-    ICACHE_FLUSH_REQ_EMPTY, VM_CONTEXT_M_BARE,
+    FetchResteerReq, FetchTargetStamp, FetchToDecodeReq, FetchToICacheReq, FtToken, ICacheFlushReq,
+    ICacheToFetchResp, TermKind, VMContext, DYN_INST_FD_EMPTY, FETCH_TARGET_STAMP_EMPTY,
+    FETCH_TO_ICACHE_REQ_EMPTY, FLUSH_INVALIDATE_ALL, FT_TOKEN_EMPTY, ICACHE_FLUSH_REQ_EMPTY,
+    VM_CONTEXT_M_BARE,
 };
 use ratchet::{
     cl_component, cl_impl, probe, Bits, Caller, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal,
@@ -53,6 +54,7 @@ const WINDOW_GRANULES: usize = FT_SIZE / 2; // 16 granules of 2 bytes
 pub struct PdbEntry {
     pub state: u8,
     pub vaddr: u64,
+    pub vctx_sig: u64,
     pub next: usize,
     pub data: Bits<512>,
     pub fault: u16,
@@ -60,11 +62,13 @@ pub struct PdbEntry {
     pub fault_addr2: u64,
     pub fault_inst: u64,
     pub stamp: FetchTargetStamp,
+    pub token: FtToken,
 }
 
 pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     state: PDB_FREE,
     vaddr: 0,
+    vctx_sig: 0,
     next: 0,
     data: Bits::<512>::ZERO,
     fault: 0,
@@ -72,6 +76,7 @@ pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     fault_addr2: 0,
     fault_inst: 0,
     stamp: FETCH_TARGET_STAMP_EMPTY,
+    token: FT_TOKEN_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -359,6 +364,22 @@ pub mod pure {
         (shifted.to_u64() & 0xFFFF) as u16
     }
 
+    pub fn vm_ctx_sig(vctx: &VMContext) -> u64 {
+        let flags: u64 = (vctx.cur_priv as u64)
+            | ((vctx.mprv as u64) << 4)
+            | ((vctx.mpp as u64) << 5)
+            | ((vctx.sum as u64) << 8)
+            | ((vctx.mxr as u64) << 9)
+            | ((vctx.v as u64) << 10)
+            | ((vctx.force_virt as u64) << 11)
+            | ((vctx.size as u64) << 12);
+        let mut h = flags ^ vctx.satp.rotate_left(7);
+        h ^= vctx.vsatp.rotate_left(17);
+        h ^= vctx.hgatp.rotate_left(29);
+        h ^= vctx.tcsr_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h
+    }
+
     pub fn build_icache_req(
         vaddr: u64,
         tid: usize,
@@ -468,6 +489,7 @@ pub struct FetchCL<
     const FQ_CAP: usize = FETCH_QUEUE_DEPTH,
     const PDB_CAP: usize = FETCH_PDB_ENTRIES,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const TRACE_ENABLE: bool = false,
 > {
     // Global state.
     #[state(default = ProbeVal::new(1))]
@@ -568,6 +590,12 @@ pub struct FetchCL<
     #[caller]
     pub ftq_peek_pair: Caller<usize, FTQPresentation>,
     #[caller]
+    pub ftq_peek_pair_tokens: Caller<usize, FTQTokenPresentation>,
+    #[caller]
+    pub ftq_peek_confirmed_head: Caller<usize, FTQConfirmedHeadView>,
+    #[caller]
+    pub ftq_removed_tokens: Caller<(), ([FtToken; 16], usize)>,
+    #[caller]
     pub ftq_peek_valid: Caller<usize, bool>,
     #[caller]
     pub ftq_peek_advance: Caller<(usize, usize), ()>,
@@ -577,6 +605,12 @@ pub struct FetchCL<
     pub csr_read: Caller<(usize, u32), u64>,
     #[caller]
     pub csr_vm_read: Caller<usize, VMContext>,
+    #[caller]
+    pub trace_lookup: Vec<Caller<LiveTraceLookupReq, LiveTraceLookupResp>>,
+    #[caller]
+    pub trace_install: Vec<Caller<LiveTraceInstallReq, ()>>,
+    #[caller]
+    pub trace_flush: Vec<Caller<(), ()>>,
 }
 
 impl<
@@ -585,7 +619,8 @@ impl<
         const FQ_CAP: usize,
         const PDB_CAP: usize,
         const LANES: usize,
-    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
+        const TRACE_ENABLE: bool,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>
 {
     // Free and live entries use the same next link. PDB_CAP ends the free list.
     const RESET_PDB: [PdbEntry; PDB_CAP] = {
@@ -606,7 +641,13 @@ impl<
             LANES == 1 || LANES == 2,
             "Fetch maxFetchReqPerCycle ({LANES}) must be 1 or 2"
         );
-        Self::cl_new()
+        let mut f = Self::cl_new();
+        if TRACE_ENABLE {
+            f.trace_lookup = vec![Caller::unbound()];
+            f.trace_install = vec![Caller::unbound()];
+            f.trace_flush = vec![Caller::unbound()];
+        }
+        f
     }
 }
 
@@ -617,7 +658,8 @@ impl<
         const FQ_CAP: usize,
         const PDB_CAP: usize,
         const LANES: usize,
-    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>
+        const TRACE_ENABLE: bool,
+    > FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>
 {
     #[callee(vis = bypass)]
     pub fn icache_resp(&mut self, resp: ICacheToFetchResp) {
@@ -711,6 +753,12 @@ impl<
                 let ci = bc.commit_info[t];
                 if ci.squash {
                     squashed_tid[t] = true;
+                }
+                if ci.icache_flush && TRACE_ENABLE {
+                    let tc_port = 0usize;
+                    if self.trace_flush[tc_port].rdy() {
+                        self.trace_flush[tc_port].call(());
+                    }
                 }
                 if ci.icache_flush && !held_fl_valid {
                     let mut fl = ICACHE_FLUSH_REQ_EMPTY;
@@ -831,6 +879,16 @@ impl<
             }
             let slot = index % PDB_CAP;
             if pdb[rtid][slot].state == PDB_ALLOCATED {
+                if TRACE_ENABLE && resp.fault == 0 {
+                    let tc_port = 0usize;
+                    if self.trace_install[tc_port].rdy() {
+                        self.trace_install[tc_port].call(LiveTraceInstallReq {
+                        vaddr: pdb[rtid][slot].vaddr,
+                        ctx_sig: pdb[rtid][slot].vctx_sig,
+                        data: resp.data,
+                        });
+                    }
+                }
                 pdb[rtid][slot].state = PDB_DATA_VALID;
                 pdb[rtid][slot].data = resp.data;
                 pdb[rtid][slot].fault = resp.fault;
@@ -1137,6 +1195,59 @@ impl<
             }
         }
 
+        // ---- Step 4b: Reconcile Early-FTQ removed provisional tokens ----
+        if self.ftq_removed_tokens.rdy() {
+            let (rem_toks, rem_cnt) = self.ftq_removed_tokens.call(());
+            if rem_cnt > 0 {
+                let mut tid = 0usize;
+                while tid < NT {
+                    if !squashed_tid[tid] && !resteered_tid[tid] && !cleared_tid[tid] && pdb_count[tid] > 0 {
+                        let mut prev = PDB_CAP;
+                        let mut curr = pdb_head[tid];
+                        let mut remaining = pdb_count[tid];
+                        while remaining > 0 {
+                            remaining = remaining.wrapping_sub(1);
+                            let ent = pdb[tid][curr];
+                            let next = ent.next;
+                            let mut removed = false;
+                            if ent.token.valid {
+                                let mut ri = 0usize;
+                                while ri < rem_cnt {
+                                    if rem_toks[ri] == ent.token {
+                                        removed = true;
+                                        break;
+                                    }
+                                    ri = ri.wrapping_add(1);
+                                }
+                            }
+                            if removed {
+                                if prev == PDB_CAP {
+                                    pdb_head[tid] = next;
+                                } else {
+                                    pdb[tid][prev].next = next;
+                                }
+                                if curr == pdb_tail[tid] {
+                                    pdb_tail[tid] = if prev == PDB_CAP { 0 } else { prev };
+                                }
+                                pdb_count[tid] = pdb_count[tid].wrapping_sub(1);
+                                if ent.state == PDB_ALLOCATED {
+                                    pdb[tid][curr].state = PDB_DISCARDED;
+                                    pdb[tid][curr].token = FT_TOKEN_EMPTY;
+                                } else {
+                                    pdb[tid][curr] = pure::free_pdb_entry(pdb_free_head[tid]);
+                                    pdb_free_head[tid] = curr;
+                                }
+                            } else {
+                                prev = curr;
+                            }
+                            curr = next;
+                        }
+                    }
+                    tid = tid.wrapping_add(1);
+                }
+            }
+        }
+
         // ---- Step 5: Requests and fills have independent grants ----
         // FE-1 dual scheduler: one grant serves all threads; both lanes
         // belong to the granted thread. The presentation pair is offered as
@@ -1171,10 +1282,10 @@ impl<
             if status[tid] == FETCH_STATUS_IDLE {
                 status[tid] = FETCH_STATUS_RUNNING;
             }
-            if !self.ftq_peek_advance.rdy() || !self.ftq_peek_pair.rdy() {
+            if !self.ftq_peek_advance.rdy() || !self.ftq_peek_pair_tokens.rdy() {
                 continue;
             }
-            let presentation = self.ftq_peek_pair.call(tid);
+            let presentation = self.ftq_peek_pair_tokens.call(tid);
             if presentation.count == 0 {
                 continue;
             }
@@ -1203,12 +1314,15 @@ impl<
             } else {
                 VM_CONTEXT_M_BARE
             };
+            let ctx_sig = if TRACE_ENABLE { pure::vm_ctx_sig(&vctx) } else { 0 };
             let mut lanes = FetchReqLanes {
                 reqs: [FETCH_TO_ICACHE_REQ_EMPTY; 2],
-                count: candidate,
+                count: 0,
             };
             let mut stamps = [FETCH_TARGET_STAMP_EMPTY; 2];
             let mut vaddrs = [0u64; 2];
+            let mut trace_hit = [false; 2];
+            let mut trace_data = [Bits::<512>::ZERO; 2];
             let mut li = 0;
             while li < candidate {
                 let entry = presentation.fts[li].expect("presented FT");
@@ -1217,19 +1331,43 @@ impl<
                 let txn_id = tid.wrapping_mul(PDB_CAP).wrapping_add(free_slots[li]) as u16;
                 stamps[li] = stamp;
                 vaddrs[li] = vaddr;
-                lanes.reqs[li] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                if TRACE_ENABLE {
+                    let tc_port = 0usize;
+                    let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
+                    if tr.hit {
+                        trace_hit[li] = true;
+                        trace_data[li] = tr.data;
+                        li += 1;
+                        continue;
+                    }
+                }
+                lanes.reqs[lanes.count] = pure::build_icache_req(vaddr, tid, txn_id, &vctx);
+                lanes.count += 1;
                 li += 1;
             }
-            // Acceptance prefix: cache-ready path returns the accepted
-            // count; the not-ready path takes all candidates into the
-            // pending slots.
-            let port_ready = self.icache_req.rdy();
-            let accepted = if port_ready {
+            // Acceptance prefix: trace-hit lanes bypass ICache completely;
+            // missing lanes go to icache_req (or held_ics if port not ready).
+            let port_ready = lanes.count == 0 || self.icache_req.rdy();
+            let ic_accepted = if lanes.count == 0 {
+                0
+            } else if port_ready {
                 let n = self.icache_req.call(lanes);
-                if n > candidate { candidate } else { n }
+                if n > lanes.count { lanes.count } else { n }
             } else {
-                candidate
+                lanes.count
             };
+            let mut accepted = 0usize;
+            let mut ic_seen = 0usize;
+            while accepted < candidate {
+                if trace_hit[accepted] {
+                    accepted += 1;
+                } else if ic_seen < ic_accepted {
+                    ic_seen += 1;
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
             if accepted == 0 {
                 continue;
             }
@@ -1240,15 +1378,17 @@ impl<
                 let slot = free_slots[li];
                 pdb_free_head[tid] = pdb[tid][slot].next;
                 pdb[tid][slot] = PdbEntry {
-                    state: PDB_ALLOCATED,
+                    state: if trace_hit[li] { PDB_DATA_VALID } else { PDB_ALLOCATED },
                     next: 0,
                     vaddr: vaddrs[li],
-                    data: Bits::<512>::ZERO,
+                    vctx_sig: ctx_sig,
+                    data: if trace_hit[li] { trace_data[li] } else { Bits::<512>::ZERO },
                     fault: 0,
                     fault_addr: 0,
                     fault_addr2: 0,
                     fault_inst: 0,
                     stamp: stamps[li],
+                    token: presentation.tokens[li],
                 };
                 if pdb_count[tid] == 0 {
                     pdb_head[tid] = slot;
@@ -1260,10 +1400,10 @@ impl<
                 perf_allocs = perf_allocs.wrapping_add(1);
                 li += 1;
             }
-            if !port_ready {
+            if !port_ready && lanes.count > 0 {
                 // Port was not ready at grant: stand in pending slots.
                 held_ics = lanes.reqs;
-                held_ic_count = accepted;
+                held_ic_count = lanes.count;
             }
         }
 
@@ -1324,15 +1464,22 @@ impl<
             if fill_granted || dest_n == 0 || pdb_count[tid] == 0 {
                 continue;
             }
-            // Collect fillable head entries: DataValid at cycle entry.
+            // Collect fillable head entries: DataValid at cycle entry AND confirmed in FTQ.
+            let conf = self.ftq_peek_confirmed_head.call(tid);
             let mut fill_slots = [PDB_CAP; 2];
             let mut fill_n = 0usize;
             let mut head = pdb_head[tid];
-            while fill_n < dest_n && fill_n < pdb_count[tid] {
+            while fill_n < dest_n && fill_n < pdb_count[tid] && fill_n < conf.count {
                 if self.state_pdb[tid][head].state != PDB_DATA_VALID
                     || pdb[tid][head].state != PDB_DATA_VALID
                 {
                     break;
+                }
+                if pdb[tid][head].token.valid && pdb[tid][head].token != conf.tokens[fill_n] {
+                    break;
+                }
+                if let Some(ce) = conf.fts[fill_n] {
+                    pdb[tid][head].stamp = pure::stamp_from_ftq(&ce);
                 }
                 fill_slots[fill_n] = head;
                 fill_n += 1;
@@ -1519,6 +1666,582 @@ impl<
             probe!(self.state_perf_ab_fills += d.perf_ab_fills);
             probe!(self.state_perf_straddle_emitted += d.perf_straddle_emitted);
             probe!(self.state_perf_fault_seal_cycles += d.perf_fault_seal_cycles);
+        }
+    }
+}
+
+// ---- Phase 1I: Ordinary Fetch Provisional Ledger & Confirmation Binding (Fetch §§3–5, 4.2a) ----
+// - Tracks provisional window requests keyed by `(FtToken, txn_id)`.
+// - Supports arbitrary dual-service reversed replies, first-lane-only acceptance,
+//   override keeping reusable bytes when window_base/context still match,
+//   discarded entries holding txn_id until single response drains (stale faults
+//   never wake walk or set seal), and gating assembly/fill strictly on confirmation.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub enum ProvLedgerState {
+    #[default]
+    Free,
+    Allocated,
+    DataValid,
+    Discarded,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvLedgerEntry {
+    pub state: ProvLedgerState,
+    pub token: crate::cl::types::FtToken,
+    pub txn_id: u16,
+    pub window_base: u64,
+    pub confirmed: bool,
+    pub bb_idx: Option<u16>,
+    pub fault: bool,
+    pub data_word: u64,
+    pub straddle_split: bool,
+}
+
+pub const PROV_LEDGER_ENTRY_EMPTY: ProvLedgerEntry = ProvLedgerEntry {
+    state: ProvLedgerState::Free,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    txn_id: 0,
+    window_base: 0,
+    confirmed: false,
+    bb_idx: None,
+    fault: false,
+    data_word: 0,
+    straddle_split: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvAllocReq {
+    pub token: crate::cl::types::FtToken,
+    pub window_base: u64,
+    pub straddle_split: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct ProvReplyMsg {
+    pub txn_id: u16,
+    pub fault: bool,
+    pub data_word: u64,
+}
+
+#[cl_component]
+pub struct FetchProvisionalLedgerCL<const DEPTH: usize = 8, const DECODE_W: usize = 4> {
+    #[state(default = [PROV_LEDGER_ENTRY_EMPTY; DEPTH])]
+    pub entries: [ProvLedgerEntry; DEPTH],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    #[state(default = 1)]
+    pub next_txn_id: u16,
+    #[state(default = 0)]
+    pub last_assembled_count: usize,
+    #[state(default = false)]
+    pub fault_surfaced: bool,
+    #[state(default = false)]
+    pub false_terminal_at_split: bool,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_faults_dropped: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_reused_bytes_on_override: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_alloc: ratchet::PendingBatch<ProvAllocReq, 2>,
+    #[pending(vis = bypass)]
+    pending_reply: ratchet::PendingBatch<ProvReplyMsg, 2>,
+    #[pending(vis = bypass)]
+    pending_confirm: ratchet::PendingBatch<(crate::cl::types::FtToken, u16), 2>,
+    #[pending(vis = bypass)]
+    pending_override: ratchet::Pending<(crate::cl::types::FtToken, u64)>,
+    #[pending(vis = bypass)]
+    pending_cancel_suffix: ratchet::Pending<(crate::cl::types::FtToken, bool)>,
+    #[pending(vis = bypass)]
+    pending_try_assemble: ratchet::Pending<bool>,
+}
+
+impl<const DEPTH: usize, const DECODE_W: usize> FetchProvisionalLedgerCL<DEPTH, DECODE_W> {
+    pub fn construct() -> Self {
+        assert!(DEPTH >= 2 && DECODE_W >= 1 && DECODE_W <= 8);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const DEPTH: usize, const DECODE_W: usize> FetchProvisionalLedgerCL<DEPTH, DECODE_W> {
+    #[callee(vis = bypass)]
+    pub fn alloc_lane(&mut self, req: ProvAllocReq) -> Option<u16> {
+        let mut live_or_disc = 0usize;
+        let mut i = 0usize;
+        while i < DEPTH {
+            if self.entries[i].state != ProvLedgerState::Free {
+                live_or_disc = live_or_disc.wrapping_add(1);
+            }
+            i = i.wrapping_add(1);
+        }
+        if live_or_disc.wrapping_add(self.pending_alloc.len()) >= DEPTH {
+            return None;
+        }
+        let tid = self.next_txn_id.wrapping_add(self.pending_alloc.len() as u16);
+        self.pending_alloc.push(req);
+        Some(tid)
+    }
+
+    #[callee(vis = bypass)]
+    pub fn receive_reply(&mut self, msg: ProvReplyMsg) {
+        self.pending_reply.push(msg);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn bind_confirm(&mut self, token: crate::cl::types::FtToken, bb_idx: u16) {
+        self.pending_confirm.push((token, bb_idx));
+    }
+
+    /// Override prediction on `token`; reuses buffered bytes if `new_window_base` matches.
+    #[callee(vis = bypass)]
+    pub fn apply_override(&mut self, token: crate::cl::types::FtToken, new_window_base: u64) {
+        self.pending_override.set((token, new_window_base));
+    }
+
+    /// Detach cancelled suffix from `token` (`inclusive=true` for retry).
+    #[callee(vis = bypass)]
+    pub fn cancel_suffix(&mut self, token: crate::cl::types::FtToken, inclusive: bool) {
+        self.pending_cancel_suffix.set((token, inclusive));
+    }
+
+    /// Attempt to assemble up to 2 ready confirmed head FTs (respects DECODE_W & confirmation gate).
+    #[callee(vis = bypass)]
+    pub fn try_assemble(&mut self) {
+        self.pending_try_assemble.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.last_assembled_count = 0;
+        self.fault_surfaced = false;
+        self.false_terminal_at_split = false;
+
+        // 1. Apply provisional suffix cancel BEFORE responses (Fetch §4.2a).
+        if let Some((tok, inclusive)) = self.pending_cancel_suffix.try_consume() {
+            let mut found = false;
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.entries[pos].token == tok
+                    && self.entries[pos].state != ProvLedgerState::Free
+                    && self.entries[pos].state != ProvLedgerState::Discarded
+                {
+                    found = true;
+                    if !inclusive {
+                        i = i.wrapping_add(1);
+                        continue;
+                    }
+                }
+                if found {
+                    match self.entries[pos].state {
+                        ProvLedgerState::Allocated => {
+                            // Sent entry stays Discarded until its single response drains (no txn_id reuse).
+                            self.entries[pos].state = ProvLedgerState::Discarded;
+                            self.entries[pos].confirmed = false;
+                        }
+                        ProvLedgerState::DataValid => {
+                            self.entries[pos] = PROV_LEDGER_ENTRY_EMPTY;
+                        }
+                        _ => {}
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 2. Override check: reuse bytes if window_base still matches.
+        if let Some((tok, new_wb)) = self.pending_override.try_consume() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].token == tok
+                    && (self.entries[i].state == ProvLedgerState::Allocated
+                        || self.entries[i].state == ProvLedgerState::DataValid)
+                {
+                    if self.entries[i].window_base == new_wb {
+                        probe!(self.perf_reused_bytes_on_override += 1);
+                    } else {
+                        self.entries[i].state = ProvLedgerState::Discarded;
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 3. Process replies (supports reversed replies; discarded fault drops silently).
+        for rep in self.pending_reply.drain() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].txn_id == rep.txn_id {
+                    match self.entries[i].state {
+                        ProvLedgerState::Allocated => {
+                            self.entries[i].state = ProvLedgerState::DataValid;
+                            self.entries[i].fault = rep.fault;
+                            self.entries[i].data_word = rep.data_word;
+                        }
+                        ProvLedgerState::Discarded => {
+                            if rep.fault {
+                                probe!(self.perf_stale_faults_dropped += 1);
+                            }
+                            // Single response drained -> free slot now!
+                            self.entries[i] = PROV_LEDGER_ENTRY_EMPTY;
+                        }
+                        _ => {}
+                    }
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 4. Bind confirmations.
+        for (tok, bb_idx) in self.pending_confirm.drain() {
+            let mut i = 0usize;
+            while i < DEPTH {
+                if self.entries[i].token == tok
+                    && (self.entries[i].state == ProvLedgerState::Allocated
+                        || self.entries[i].state == ProvLedgerState::DataValid)
+                {
+                    self.entries[i].confirmed = true;
+                    self.entries[i].bb_idx = Some(bb_idx);
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 5. Try assemble head prefix (strictly gated on confirmed && DataValid).
+        if self.pending_try_assemble.try_consume().unwrap_or(false) {
+            let mut assembled = 0usize;
+            while assembled < 2 && self.count > 0 {
+                let h = self.head;
+                let e = self.entries[h];
+                if e.state == ProvLedgerState::Free {
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    continue;
+                }
+                if e.state == ProvLedgerState::DataValid && e.confirmed {
+                    if e.fault {
+                        self.fault_surfaced = true;
+                        self.entries[h] = PROV_LEDGER_ENTRY_EMPTY;
+                        self.head = (h.wrapping_add(1)) % DEPTH;
+                        self.count = self.count.wrapping_sub(1);
+                        break;
+                    }
+                    if e.straddle_split {
+                        self.false_terminal_at_split = true;
+                    }
+                    self.entries[h] = PROV_LEDGER_ENTRY_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    assembled = assembled.wrapping_add(1);
+                } else {
+                    // Unconfirmed or still waiting for data -> STOP (no assembly before confirmation).
+                    break;
+                }
+            }
+            self.last_assembled_count = assembled;
+        }
+
+        // 6. Allocate new provisional lanes.
+        for req in self.pending_alloc.drain() {
+            let pos = (self.head.wrapping_add(self.count)) % DEPTH;
+            if self.entries[pos].state == ProvLedgerState::Free && self.count < DEPTH {
+                let tid = self.next_txn_id;
+                self.next_txn_id = if tid == u16::MAX { 1 } else { tid.wrapping_add(1) };
+                self.entries[pos] = ProvLedgerEntry {
+                    state: ProvLedgerState::Allocated,
+                    token: req.token,
+                    txn_id: tid,
+                    window_base: req.window_base,
+                    confirmed: false,
+                    bb_idx: None,
+                    fault: false,
+                    data_word: 0,
+                    straddle_split: req.straddle_split,
+                };
+                self.count = self.count.wrapping_add(1);
+            }
+        }
+    }
+}
+
+// ---- Phase 2C: Fetch Trace Arbitration & Check-Only Reissue (Fetch §§4.2a, 4.4a, 4.6) ----
+// Joins final FT stamps and ICache/TraceCache access results, picks one owner per
+// instruction (ordinary vs trace), gates new `check_only` reads ONLY after entering
+// trace mode, allows a definitive tag miss to request ordinary data before S5, and
+// reissues missing bytes on the existing ledger owner even with a parked cursor or
+// full ledger.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub enum FetchOwnerKind {
+    #[default]
+    None,
+    Ordinary,
+    Trace,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct FetchTraceSlot {
+    pub valid: bool,
+    pub token: crate::cl::types::FtToken,
+    pub check_only_sent: bool,
+    pub check_drained: bool,
+    pub data_ready: bool,
+    pub pending_data_reissue: bool,
+    pub fault: bool,
+    pub confirmed: bool,
+    pub trace_hit_ready: bool,
+    pub trace_definite_miss: bool,
+    pub owner: FetchOwnerKind,
+}
+
+pub const FETCH_TRACE_SLOT_EMPTY: FetchTraceSlot = FetchTraceSlot {
+    valid: false,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    check_only_sent: false,
+    check_drained: false,
+    data_ready: false,
+    pending_data_reissue: false,
+    fault: false,
+    confirmed: false,
+    trace_hit_ready: false,
+    trace_definite_miss: false,
+    owner: FetchOwnerKind::None,
+};
+
+#[cl_component]
+pub struct FetchTraceArbCL<const DEPTH: usize = 8> {
+    #[state(default = [FETCH_TRACE_SLOT_EMPTY; DEPTH])]
+    pub slots: [FetchTraceSlot; DEPTH],
+    #[state(default = 0)]
+    pub head: usize,
+    #[state(default = 0)]
+    pub count: usize,
+    /// Only new requests AFTER entering trace mode can set `icache_req_check_only`.
+    #[state(default = false)]
+    pub in_trace_mode: bool,
+    #[state(default = false)]
+    pub cursor_parked: bool,
+    #[state(default = false)]
+    pub last_reissue_fired: bool,
+    #[state(default = FetchOwnerKind::None)]
+    pub last_transfer_owner: FetchOwnerKind,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_check_only_issued: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_data_reissues: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_trace_transfers: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_ord_transfers: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_alloc: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_set_trace_mode: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_set_parked: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_access_event: ratchet::Pending<(crate::cl::types::FtToken, bool, bool, bool, bool, bool)>,
+    #[pending(vis = bypass)]
+    pending_confirm: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_step_arb: ratchet::Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl<const DEPTH: usize> FetchTraceArbCL<DEPTH> {
+    pub fn construct() -> Self {
+        assert!(DEPTH >= 2);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const DEPTH: usize> FetchTraceArbCL<DEPTH> {
+    #[callee(vis = bypass)]
+    pub fn alloc_entry(&mut self, token: crate::cl::types::FtToken) -> bool {
+        if self.count >= DEPTH {
+            return false;
+        }
+        self.pending_alloc.set(token);
+        true
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_trace_mode(&mut self, enabled: bool) {
+        self.pending_set_trace_mode.set(enabled);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_cursor_parked(&mut self, parked: bool) {
+        self.pending_set_parked.set(parked);
+    }
+
+    /// Report access/lookup progress for `token`:
+    /// `(check_drained, data_ready, fault, trace_hit_ready, trace_definite_miss)`.
+    #[callee(vis = bypass)]
+    pub fn report_access(
+        &mut self,
+        token: crate::cl::types::FtToken,
+        check_drained: bool,
+        data_ready: bool,
+        fault: bool,
+        trace_hit_ready: bool,
+        trace_definite_miss: bool,
+    ) {
+        self.pending_access_event
+            .set((token, check_drained, data_ready, fault, trace_hit_ready, trace_definite_miss));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn confirm_token(&mut self, token: crate::cl::types::FtToken) {
+        self.pending_confirm.set(token);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn step_arbiter(&mut self) {
+        self.pending_step_arb.set(true);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        self.last_reissue_fired = false;
+        self.last_transfer_owner = FetchOwnerKind::None;
+
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.slots = [FETCH_TRACE_SLOT_EMPTY; DEPTH];
+            self.head = 0;
+            self.count = 0;
+            self.in_trace_mode = false;
+            return;
+        }
+
+        if let Some(tm) = self.pending_set_trace_mode.try_consume() {
+            self.in_trace_mode = tm;
+        }
+        if let Some(pk) = self.pending_set_parked.try_consume() {
+            self.cursor_parked = pk;
+        }
+
+        // 1. Allocate new entry (gates check_only strictly on `in_trace_mode`).
+        if let Some(tok) = self.pending_alloc.try_consume() {
+            if self.count < DEPTH {
+                let pos = (self.head.wrapping_add(self.count)) % DEPTH;
+                self.slots[pos] = FetchTraceSlot {
+                    valid: true,
+                    token: tok,
+                    check_only_sent: self.in_trace_mode,
+                    check_drained: false,
+                    data_ready: false,
+                    pending_data_reissue: false,
+                    fault: false,
+                    confirmed: false,
+                    trace_hit_ready: false,
+                    trace_definite_miss: false,
+                    owner: FetchOwnerKind::None,
+                };
+                self.count = self.count.wrapping_add(1);
+                if self.in_trace_mode {
+                    probe!(self.perf_check_only_issued += 1);
+                }
+            }
+        }
+
+        // 2. Apply access/lookup progress.
+        if let Some((tok, chk_dr, data_rdy, fault, tr_hit, tr_miss)) =
+            self.pending_access_event.try_consume()
+        {
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.slots[pos].valid && self.slots[pos].token == tok {
+                    if chk_dr {
+                        self.slots[pos].check_drained = true;
+                    }
+                    if data_rdy {
+                        self.slots[pos].data_ready = true;
+                        self.slots[pos].pending_data_reissue = false;
+                    }
+                    if fault {
+                        self.slots[pos].fault = true;
+                        // Fault cancels pending data reissue bit and takes ordinary path.
+                        self.slots[pos].pending_data_reissue = false;
+                    }
+                    if tr_hit {
+                        self.slots[pos].trace_hit_ready = true;
+                    }
+                    if tr_miss {
+                        self.slots[pos].trace_definite_miss = true;
+                        // Definitive tag miss on a check-only slot sets pending_data_reissue even before S5!
+                        if self.slots[pos].check_only_sent && !self.slots[pos].data_ready && !self.slots[pos].fault {
+                            self.slots[pos].pending_data_reissue = true;
+                        }
+                    }
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 3. Apply confirmation.
+        if let Some(ctok) = self.pending_confirm.try_consume() {
+            let mut i = 0usize;
+            while i < self.count {
+                let pos = (self.head.wrapping_add(i)) % DEPTH;
+                if self.slots[pos].valid && self.slots[pos].token == ctok {
+                    self.slots[pos].confirmed = true;
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 4. Step arbiter: reissue missing bytes (works even with parked cursor & full ledger)
+        //    and transfer oldest confirmed ready owner (fault -> ordinary; else trace if hit; else ordinary).
+        if self.pending_step_arb.try_consume().unwrap_or(false) && self.count > 0 {
+            let h = self.head;
+            // Reissue check on existing owner (ignores `cursor_parked` and full ledger!).
+            if self.slots[h].pending_data_reissue && self.slots[h].check_drained && !self.slots[h].fault {
+                self.slots[h].pending_data_reissue = false;
+                self.slots[h].check_only_sent = false;
+                self.last_reissue_fired = true;
+                probe!(self.perf_data_reissues += 1);
+            } else if self.slots[h].confirmed {
+                if self.slots[h].fault {
+                    self.last_transfer_owner = FetchOwnerKind::Ordinary;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_ord_transfers += 1);
+                } else if self.slots[h].trace_hit_ready {
+                    self.last_transfer_owner = FetchOwnerKind::Trace;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_trace_transfers += 1);
+                } else if self.slots[h].data_ready {
+                    self.last_transfer_owner = FetchOwnerKind::Ordinary;
+                    self.slots[h] = FETCH_TRACE_SLOT_EMPTY;
+                    self.head = (h.wrapping_add(1)) % DEPTH;
+                    self.count = self.count.wrapping_sub(1);
+                    probe!(self.perf_ord_transfers += 1);
+                }
+            }
         }
     }
 }

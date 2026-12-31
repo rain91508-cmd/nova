@@ -11,17 +11,18 @@
 //! next request, and the insert action writes the reserved record.
 
 use crate::cl::bpred_unit_v2::transport::{
-    FinalizedWindow, Provisional, TerminalTriple, WindowRetry,
+    FinalizedWindow, Provisional, ProvisionalPair, TerminalTriple, WindowRetry,
 };
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::ftq::{FTQEarlyGrantResp, FTQEarlyInsertReq};
 use crate::cl::types::{
     BACBackwardCtrlBus, BPUPredictFTReq, BPUPredictFTResp, BPUSquashReq, BPUSquashResp,
-    BPUUpdateReq, BTBFlushReq, BranchResolve,
-    BranchTrainWork, BranchType, FTQInsertReq, FetchResteerReq, TermKind, BAC_STATUS_FTQ_FULL,
-    BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING, SQUASH_TYPE_BULK,
-    SQUASH_TYPE_CORRECTIVE,
+    BPUUpdateReq, BTBFlushReq, BranchResolve, BranchTrainWork, BranchType, FTQInsertReq,
+    FetchResteerReq, FtConfirmBundle, FtOverrideBundle, FtRetryBundle, FtToken, TermKind,
+    BAC_STATUS_FTQ_FULL, BAC_STATUS_IDLE, BAC_STATUS_RUNNING, BAC_STATUS_SQUASHING,
+    FT_TOKEN_EMPTY, SQUASH_TYPE_BULK, SQUASH_TYPE_CORRECTIVE, TCT_HINT_BUNDLE_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
 const SQ_SRC_COMMIT: u8 = 0;
 const SQ_SRC_DECODE: u8 = 1;
@@ -124,6 +125,9 @@ pub struct BACMultiState<const NT: usize> {
     pub lookahead_pc: [u64; NT],
     pub windows_in_flight: [usize; NT],
     pub replay_in_flight: [bool; NT],
+    pub in_flight_tokens: [[FtToken; 16]; NT],
+    pub in_flight_head: [usize; NT],
+    pub in_flight_tail: [usize; NT],
 }
 
 impl<const NT: usize> BACMultiState<NT> {
@@ -131,14 +135,17 @@ impl<const NT: usize> BACMultiState<NT> {
         lookahead_pc: [0; NT],
         windows_in_flight: [0; NT],
         replay_in_flight: [false; NT],
+        in_flight_tokens: [[FT_TOKEN_EMPTY; 16]; NT],
+        in_flight_head: [0; NT],
+        in_flight_tail: [0; NT],
     };
 }
 
 #[ratchet::cl_pure]
 pub mod pure {
-    use super::{BufferedTrain, FinalizedWindow, TerminalTriple, TRAIN_DEPTH};
+    use super::{BACWindow, BufferedTrain, FinalizedWindow, TerminalTriple, TRAIN_DEPTH};
     use crate::cl::params::FT_SIZE;
-    use crate::cl::types::{FTQInsertReq, TermKind};
+    use crate::cl::types::{FTQInsertReq, FtConfirmBundle, FtToken, TermKind};
 
     /// Fold a cycle-local training-census delta into the accumulated
     /// census (stateful-probe update RHS).
@@ -178,14 +185,54 @@ pub mod pure {
         pc & !mask
     }
 
-    pub(super) fn finalize_insert(record: FinalizedWindow) -> FTQInsertReq {
+    pub(super) fn empty_ftq_insert() -> FTQInsertReq {
+        FTQInsertReq {
+            tid: 0,
+            start_pc: 0,
+            end_pc: 0,
+            pred_target: 0,
+            pred_target_valid: false,
+            is_branch: false,
+            term_kind: TermKind::NoTerminal,
+            term_slot: None,
+            bb_idx: None,
+            window_base: 0,
+            slots_valid: 0,
+        }
+    }
+
+    pub(super) fn provisional_insert(window: BACWindow, prediction: TerminalTriple) -> FTQInsertReq {
+        let bytes = prediction.end_pc.wrapping_sub(window.window_base);
+        assert!(bytes >= 2 && bytes <= FT_SIZE as u64 && bytes & 1 == 0);
+        let taken = prediction.terminal_idx >= 0 && prediction.target.is_some();
+        let term_slot = bytes.wrapping_shr(1).wrapping_sub(1) as u8;
+        FTQInsertReq {
+            tid: window.tid,
+            start_pc: window.start_pc,
+            end_pc: prediction.end_pc,
+            pred_target: match prediction.target {
+                Some(target) => target,
+                None => 0,
+            },
+            pred_target_valid: prediction.target.is_some(),
+            is_branch: taken,
+            term_kind: if taken { TermKind::Taken } else { TermKind::NoTerminal },
+            term_slot: Some(term_slot),
+            bb_idx: None,
+            window_base: window.window_base,
+            slots_valid: if taken { 1u16.wrapping_shl(term_slot as u32) } else { 0 },
+        }
+    }
+
+    pub(super) fn finalize_confirm(record: FinalizedWindow, token: FtToken) -> FtConfirmBundle {
         let prediction = record.prediction;
         let bytes = prediction.end_pc.wrapping_sub(record.window_base);
         assert!(bytes >= 2 && bytes <= FT_SIZE as u64 && bytes & 1 == 0);
         let taken = prediction.terminal_idx >= 0 && prediction.target.is_some();
-        FTQInsertReq {
-            tid: record.tid,
-            start_pc: record.start_pc,
+        FtConfirmBundle {
+            valid: true,
+            token,
+            bb_idx: record.bb_idx as u16,
             end_pc: prediction.end_pc,
             pred_target: match prediction.target {
                 Some(target) => target,
@@ -195,8 +242,6 @@ pub mod pure {
             is_branch: record.is_branch,
             term_kind: if taken { TermKind::Taken } else { TermKind::NoTerminal },
             term_slot: Some(bytes.wrapping_shr(1).wrapping_sub(1) as u8),
-            bb_idx: Some(record.bb_idx),
-            window_base: record.window_base,
             slots_valid: record.slots_valid,
         }
     }
@@ -222,7 +267,11 @@ pub mod pure {
 }
 
 #[cl_component]
-pub struct BACV2<const NT: usize = MAX_THREADS> {
+pub struct BACV2<
+    const NT: usize = MAX_THREADS,
+    const PAIR_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = false,
+> {
     l2_enabled: bool,
     l2_in_flight_bound: usize,
     #[state(default = BACMultiState::<NT>::EMPTY)]
@@ -273,9 +322,11 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[pending(vis = bypass)]
     pending_provisional: Pending<(usize, Provisional)>,
     #[pending(vis = bypass)]
+    pending_provisional_pair: Pending<(usize, ProvisionalPair)>,
+    #[pending(vis = bypass)]
     pending_finalized: Pending<ReservedFinalizedWindow>,
     #[pending]
-    next_lookahead: Pending<(usize, u64, bool)>,
+    next_lookahead: Pending<(usize, u64, bool, FtToken, Option<FtToken>)>,
 
     #[pending]
     next_insert: Pending<BACInsertDelta>,
@@ -297,6 +348,8 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     pub bpu_predict_ft_accept: Vec<Caller<BPUPredictFTReq, ()>>,
     #[caller]
     pub bpu_finalized_record: Vec<Caller<usize, Option<FinalizedWindow>>>,
+    #[caller]
+    pub bpu_finalized_record_b: Vec<Caller<usize, Option<FinalizedWindow>>>,
     #[caller]
     pub bpu_consume_finalized: Vec<Caller<usize, ()>>,
     #[caller]
@@ -322,6 +375,14 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     #[caller]
     pub ftq_insert: Caller<FTQInsertReq, ()>,
     #[caller]
+    pub ftq_early_insert_pair: Vec<Caller<FTQEarlyInsertReq, FTQEarlyGrantResp>>,
+    #[caller]
+    pub ftq_confirm_ft: Vec<Caller<FtConfirmBundle, ()>>,
+    #[caller]
+    pub ftq_override_ft: Vec<Caller<FtOverrideBundle, ()>>,
+    #[caller]
+    pub ftq_retry_ft: Vec<Caller<FtRetryBundle, ()>>,
+    #[caller]
     pub ftq_squash: Caller<usize, ()>,
     #[caller]
     pub ftq_reset_state: Caller<usize, ()>,
@@ -337,7 +398,7 @@ pub struct BACV2<const NT: usize = MAX_THREADS> {
     pub ftq_bb_idx_covering: Caller<(usize, u64), Option<usize>>,
 }
 
-impl<const NT: usize> BACV2<NT> {
+impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<NT, PAIR_ENABLE, TRACE_ENABLE> {
     pub fn construct() -> Self {
         Self::construct_with_l2(false, 1)
     }
@@ -348,7 +409,8 @@ impl<const NT: usize> BACV2<NT> {
 
     pub fn construct_multi_cycle_with_latency(predict_latency: usize) -> Self {
         assert!(predict_latency >= 2 && predict_latency <= u8::MAX as usize);
-        Self::construct_with_l2(true, predict_latency + 1)
+        let mult = if PAIR_ENABLE { 2 } else { 1 };
+        Self::construct_with_l2(true, (predict_latency + 1) * mult)
     }
 
     fn construct_with_l2(l2_enabled: bool, l2_in_flight_bound: usize) -> Self {
@@ -358,18 +420,25 @@ impl<const NT: usize> BACV2<NT> {
         if l2_enabled {
             bac.bpu_predict_ft_accept = vec![Caller::unbound()];
             bac.bpu_finalized_record = vec![Caller::unbound()];
+            if PAIR_ENABLE {
+                bac.bpu_finalized_record_b = vec![Caller::unbound()];
+            }
             bac.bpu_consume_finalized = vec![Caller::unbound()];
             bac.bpu_retry_pending = vec![Caller::unbound()];
             bac.bpu_void_inflight = vec![Caller::unbound()];
             bac.bpu_notify_ftq_full = vec![Caller::unbound()];
             bac.ftq_window_capacity = vec![Caller::unbound()];
+            bac.ftq_early_insert_pair = vec![Caller::unbound()];
+            bac.ftq_confirm_ft = vec![Caller::unbound()];
+            bac.ftq_override_ft = vec![Caller::unbound()];
+            bac.ftq_retry_ft = vec![Caller::unbound()];
         }
         bac
     }
 }
 
 #[cl_impl]
-impl<const NT: usize> BACV2<NT> {
+impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<NT, PAIR_ENABLE, TRACE_ENABLE> {
     #[callee(rdy = !self.pending_tick_req.valid(), vis = bypass)]
     pub fn tick_req(&mut self, req: BACBackwardCtrlBus<NT>) {
         self.pending_tick_req.set(req);
@@ -394,6 +463,11 @@ impl<const NT: usize> BACV2<NT> {
     #[callee(vis = bypass)]
     pub fn predict_provisional_in(&mut self, resp: (usize, Provisional)) {
         self.pending_provisional.set(resp);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn predict_provisional_pair_in(&mut self, resp: (usize, ProvisionalPair)) {
+        self.pending_provisional_pair.set(resp);
     }
 
     /// Registered response from BPredUnitV2CL::squash_resp (breaks §5 cycle).
@@ -795,36 +869,61 @@ impl<const NT: usize> BACV2<NT> {
                 };
                 let voided = squashed_now || seeded;
                 let capacity = self.ftq_window_capacity[l2_port].call(tid);
-                let mut full = capacity == 0 || (capacity == 1 && inserted_l2);
+                let full = capacity == 0 || inserted_l2;
                 let mut held = false;
+                let mut retry_this_cycle = false;
                 if voided {
                     self.bpu_void_inflight[l2_port].call(tid);
+                    if seeded && !squashed_now && l2.windows_in_flight[tid] > 0 {
+                        let hd = l2.in_flight_head[tid];
+                        let tok = l2.in_flight_tokens[tid][hd];
+                        self.ftq_retry_ft[l2_port].call(FtRetryBundle {
+                            valid: true,
+                            token: tok,
+                            stage: 1,
+                            orig_start_pc: bac_pc[tid],
+                            suppress_start: false,
+                        });
+                    }
                     l2.lookahead_pc[tid] = bac_pc[tid];
                     l2.windows_in_flight[tid] = 0;
+                    l2.in_flight_head[tid] = 0;
+                    l2.in_flight_tail[tid] = 0;
                     l2.replay_in_flight[tid] = false;
                 } else if let Some(record) = self.bpu_finalized_record[l2_port].call(tid) {
-                    if status[tid] == BAC_STATUS_RUNNING && !full && !inserted_l2 {
+                    // Early FTQ: confirmation updates an already-allocated provisional slot,
+                    // so it proceeds even when FTQ is full (prevents deadlock).
+                    if status[tid] == BAC_STATUS_RUNNING || status[tid] == BAC_STATUS_FTQ_FULL {
                         assert!(
                             l2.windows_in_flight[tid] > 0,
                             "BAC finalized consume with zero windows_in_flight"
                         );
                         assert!(record.tid == tid && record.start_pc == bac_pc[tid]);
                         let next_pc = pure::next_window_pc(record.prediction);
-                        full = capacity == 1;
-                        self.pending_finalized.set(ReservedFinalizedWindow {
-                            entry: pure::finalize_insert(record),
-                            next_pc,
-                            fills_ftq: full,
-                        });
-                        self.bpu_consume_finalized[l2_port].call(tid);
-                        inserted_l2 = true;
+                        let hd = l2.in_flight_head[tid];
+                        let tok = l2.in_flight_tokens[tid][hd];
+                        l2.in_flight_head[tid] = (hd + 1) % 16;
+                        self.ftq_confirm_ft[l2_port].call(pure::finalize_confirm(record, tok));
                         bac_pc[tid] = next_pc;
                         l2.windows_in_flight[tid] = l2.windows_in_flight[tid].wrapping_sub(1);
+                        if PAIR_ENABLE {
+                            if let Some(rec_b) = self.bpu_finalized_record_b[l2_port].call(tid) {
+                                assert!(
+                                    l2.windows_in_flight[tid] > 0,
+                                    "BAC finalized B consume with zero windows_in_flight"
+                                );
+                                assert!(rec_b.tid == tid && rec_b.start_pc == bac_pc[tid]);
+                                let hd_b = l2.in_flight_head[tid];
+                                let tok_b = l2.in_flight_tokens[tid][hd_b];
+                                l2.in_flight_head[tid] = (hd_b + 1) % 16;
+                                self.ftq_confirm_ft[l2_port].call(pure::finalize_confirm(rec_b, tok_b));
+                                bac_pc[tid] = pure::next_window_pc(rec_b.prediction);
+                                l2.windows_in_flight[tid] = l2.windows_in_flight[tid].wrapping_sub(1);
+                            }
+                        }
+                        self.bpu_consume_finalized[l2_port].call(tid);
                         l2.replay_in_flight[tid] = false;
                         suppress_start[tid] = false;
-                        if full {
-                            status[tid] = BAC_STATUS_FTQ_FULL;
-                        }
                     } else {
                         held = true;
                     }
@@ -839,18 +938,35 @@ impl<const NT: usize> BACV2<NT> {
                                 retry.window_base == pure::align_down_ft(bac_pc[tid]),
                                 "BAC retry did not name the committed front window"
                             );
+                            if l2.windows_in_flight[tid] > 0 {
+                                let hd = l2.in_flight_head[tid];
+                                let tok = l2.in_flight_tokens[tid][hd];
+                                self.ftq_retry_ft[l2_port].call(FtRetryBundle {
+                                    valid: true,
+                                    token: tok,
+                                    stage: 4,
+                                    orig_start_pc: bac_pc[tid],
+                                    suppress_start: false,
+                                });
+                            }
                             l2.lookahead_pc[tid] = bac_pc[tid];
                             l2.windows_in_flight[tid] = 0;
+                            l2.in_flight_head[tid] = 0;
+                            l2.in_flight_tail[tid] = 0;
                             l2.replay_in_flight[tid] = false;
                             retry_consumed = retry_consumed.wrapping_add(1);
+                            retry_this_cycle = true;
                         }
                     }
                 }
-                self.bpu_notify_ftq_full[l2_port].call((tid, full));
-                if !voided && !held && status[tid] == BAC_STATUS_RUNNING
+                // Never gate BPU finalization on FTQ full in Early FTQ mode (slots allocated at S1).
+                self.bpu_notify_ftq_full[l2_port].call((tid, false));
+                if !voided && !held && !retry_this_cycle && status[tid] == BAC_STATUS_RUNNING
                     && !full && !l2.replay_in_flight[tid] && !self.pending_window.valid()
+                    && l2.windows_in_flight[tid].wrapping_add(if PAIR_ENABLE { 2 } else { 1 }) <= self.l2_in_flight_bound
                     && self.bpu_predict_ft_accept[l2_port].rdy()
                 {
+                    inserted_l2 = true;
                     if l2.windows_in_flight[tid] == 0 {
                         assert!(
                             l2.lookahead_pc[tid] == bac_pc[tid],
@@ -932,14 +1048,71 @@ impl<const NT: usize> BACV2<NT> {
             return;
         };
         if self.l2_enabled {
+            let l2_port = 0usize;
+            if PAIR_ENABLE {
+                let Some((tid, pair)) = self.pending_provisional_pair.try_consume() else {
+                    panic!("BAC provisional pair prediction did not answer in the issue cycle");
+                };
+                assert!(tid == window.tid && pair.a.window_base == window.window_base);
+                let prov_a = pure::provisional_insert(window, pair.a.prediction);
+                if pair.b_valid {
+                    let win_b = BACWindow {
+                        tid,
+                        start_pc: pair.b_start_pc,
+                        window_base: pair.b_window_base,
+                        suppress_start: false,
+                    };
+                    let prov_b = pure::provisional_insert(win_b, pair.b_prediction);
+                    let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
+                        tid,
+                        fts: [prov_a, prov_b],
+                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        count: 2,
+                    });
+                    assert!(grant.granted_count == 2, "BAC paired early FTQ insert refused");
+                    self.next_lookahead.set((
+                        tid,
+                        pure::next_window_pc(pair.b_prediction),
+                        window.suppress_start,
+                        grant.tokens[0],
+                        Some(grant.tokens[1]),
+                    ));
+                } else {
+                    let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
+                        tid,
+                        fts: [prov_a, pure::empty_ftq_insert()],
+                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        count: 1,
+                    });
+                    assert!(grant.granted_count == 1, "BAC early FTQ insert refused despite capacity");
+                    self.next_lookahead.set((
+                        tid,
+                        pure::next_window_pc(pair.a.prediction),
+                        window.suppress_start,
+                        grant.tokens[0],
+                        None,
+                    ));
+                }
+                return;
+            }
             let Some((tid, provisional)) = self.pending_provisional.try_consume() else {
                 panic!("BAC provisional prediction did not answer in the issue cycle");
             };
             assert!(tid == window.tid && provisional.window_base == window.window_base);
+            let prov_req = pure::provisional_insert(window, provisional.prediction);
+            let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
+                tid,
+                fts: [prov_req, pure::empty_ftq_insert()],
+                hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                count: 1,
+            });
+            assert!(grant.granted_count == 1, "BAC early FTQ insert refused despite capacity");
             self.next_lookahead.set((
                 tid,
                 pure::next_window_pc(provisional.prediction),
                 window.suppress_start,
+                grant.tokens[0],
+                None,
             ));
             return;
         }
@@ -1005,15 +1178,26 @@ impl<const NT: usize> BACV2<NT> {
             probe!(self.retry_superseded += d.retry_superseded);
             self.state_l2 = d.l2;
         }
-        if let Some((tid, pc, replay)) = self.next_lookahead.try_consume() {
+        if let Some((tid, pc, replay, tok_a, tok_b_opt)) = self.next_lookahead.try_consume() {
             self.state_l2.lookahead_pc[tid] = pc;
+            let mut tail = self.state_l2.in_flight_tail[tid];
+            self.state_l2.in_flight_tokens[tid][tail] = tok_a;
+            tail = (tail + 1) % 16;
+            let mut added = 1usize;
+            if let Some(tok_b) = tok_b_opt {
+                self.state_l2.in_flight_tokens[tid][tail] = tok_b;
+                tail = (tail + 1) % 16;
+                added = 2;
+            }
+            self.state_l2.in_flight_tail[tid] = tail;
             self.state_l2.windows_in_flight[tid] =
-                self.state_l2.windows_in_flight[tid].wrapping_add(1);
+                self.state_l2.windows_in_flight[tid].wrapping_add(added);
             assert!(
                 self.state_l2.windows_in_flight[tid] <= self.l2_in_flight_bound,
                 "BAC windows_in_flight exceeded in-flight bound"
             );
             self.state_l2.replay_in_flight[tid] = replay;
+            probe!(self.state_perf_fts_inserted += added as u64);
         }
         if let Some(insert) = self.next_insert.try_consume() {
             self.state_bac_pc[insert.tid] = insert.next_pc;
@@ -1029,5 +1213,527 @@ impl<const NT: usize> BACV2<NT> {
             probe!(self.state_perf_hist_full_rejects += 1);
         }
         let _ = self.pending_squash_resp.try_consume();
+    }
+}
+
+// ---- Phase 1A: Paired Early-Mode BAC Scheduler (BACv2 §§3, 6.2a, 7) ----
+// Grants the longest legal A/B prefix at S1, updates `lookahead_pc` from the
+// last admitted FT, retains rejected work, and arbitrates external squash >
+// oldest predictor override/retry (later stage wins for one token) >
+// confirmation (advances `bac_pc` even in `FTQFull`) > new S1 issue.
+// Enforces zero-target demotion, no orphan B, and boundary replay suppression
+// surviving retry.
+
+
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacLaneProposal {
+    pub valid: bool,
+    pub start_pc: u64,
+    pub end_pc: u64,
+    pub pred_taken: bool,
+    pub pred_target: u64,
+    pub pred_target_valid: bool,
+}
+
+impl BacLaneProposal {
+    /// Effective next PC with zero-target demotion guard (BACv2 §6.1).
+    pub fn effective_next_pc(&self) -> u64 {
+        if self.pred_taken && self.pred_target_valid && self.pred_target != 0 {
+            self.pred_target
+        } else {
+            self.end_pc
+        }
+    }
+}
+
+/// S1 admission offer from predictor/FTQ capacity check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacPairedOffer {
+    pub tid: usize,
+    pub ftq_has_slot: bool,
+    pub transport_free_windows: usize,
+    pub lane_a: BacLaneProposal,
+    pub lane_b: BacLaneProposal,
+    pub tokens: [FtToken; 2],
+}
+
+/// Synchronous S1 grant decision (0, 1, or 2 lanes).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacPairedGrant {
+    pub granted_count: usize,
+    pub next_lookahead_pc: u64,
+    pub tokens: [FtToken; 2],
+    pub suppress_start: bool,
+}
+
+/// External redirect / squash event (highest priority under BACv2 §5.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BacExternalSquash {
+    pub valid: bool,
+    pub tid: usize,
+    pub redirect_pc: u64,
+    pub is_boundary_replay: bool,
+}
+
+#[cl_component]
+pub struct BacPairedSchedCL<const NT: usize = MAX_THREADS> {
+    #[state(default = [0; NT])]
+    pub lookahead_pc: [u64; NT],
+    #[state(default = [0; NT])]
+    pub bac_pc: [u64; NT],
+    #[state(default = [false; NT])]
+    pub suppress_start: [bool; NT],
+    /// True while a boundary replay is in flight (blocks younger issue until confirm/cancel).
+    #[state(default = [false; NT])]
+    pub replay_blocking: [bool; NT],
+    #[state(default = [false; NT])]
+    pub ftq_full: [bool; NT],
+    /// Last granted count and tokens for standalone observability.
+    #[state(default = [0; NT])]
+    pub last_granted: [usize; NT],
+    #[state(default = [[FT_TOKEN_EMPTY; 2]; NT])]
+    pub last_tokens: [[FtToken; 2]; NT],
+    #[state(default = [0; NT])]
+    pub in_flight_count: [usize; NT],
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_pairs_granted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_singles_granted: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_refusals: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_overrides: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_retries: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_confirmations: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_init_pc: Pending<(usize, u64)>,
+    #[pending(vis = bypass)]
+    pending_ext_squash: Pending<BacExternalSquash>,
+    #[pending(vis = bypass)]
+    pending_override: PendingBatch<FtOverrideBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_retry: PendingBatch<FtRetryBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_confirm: PendingBatch<FtConfirmBundle, 2>,
+    #[pending(vis = bypass)]
+    pending_offer: Pending<BacPairedOffer>,
+}
+
+impl<const NT: usize> BacPairedSchedCL<NT> {
+    pub fn construct() -> Self {
+        assert!(NT >= 1 && NT.is_power_of_two());
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const NT: usize> BacPairedSchedCL<NT> {
+    fn eff_next(&self, p: BacLaneProposal) -> u64 {
+        if p.pred_taken && p.pred_target_valid && p.pred_target != 0 {
+            p.pred_target
+        } else {
+            p.end_pc
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_pc(&mut self, tid: usize, pc: u64) {
+        self.pending_init_pc.set((tid, pc));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn external_squash(&mut self, sq: BacExternalSquash) {
+        if sq.valid {
+            self.pending_ext_squash.set(sq);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_override(&mut self, ov: FtOverrideBundle) {
+        if ov.valid {
+            self.pending_override.push(ov);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_retry(&mut self, rt: FtRetryBundle) {
+        if rt.valid {
+            self.pending_retry.push(rt);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn submit_confirm(&mut self, cb: FtConfirmBundle) {
+        if cb.valid {
+            self.pending_confirm.push(cb);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn offer_s1(&mut self, offer: BacPairedOffer) {
+        self.pending_offer.set(offer);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if let Some((tid, pc)) = self.pending_init_pc.try_consume() {
+            let t = tid % NT;
+            self.lookahead_pc[t] = pc;
+            self.bac_pc[t] = pc;
+            self.suppress_start[t] = false;
+            self.replay_blocking[t] = false;
+            self.ftq_full[t] = false;
+            self.in_flight_count[t] = 0;
+        }
+
+        let mut t = 0usize;
+        while t < NT {
+            self.last_granted[t] = 0;
+            self.last_tokens[t] = [FT_TOKEN_EMPTY; 2];
+            t = t.wrapping_add(1);
+        }
+
+        // 1. External squash / boundary replay (highest priority).
+        let mut ext_squashed = [false; NT];
+        if let Some(sq) = self.pending_ext_squash.try_consume() {
+            let t = sq.tid % NT;
+            ext_squashed[t] = true;
+            self.lookahead_pc[t] = sq.redirect_pc;
+            self.bac_pc[t] = sq.redirect_pc;
+            self.suppress_start[t] = sq.is_boundary_replay;
+            self.replay_blocking[t] = false;
+            self.in_flight_count[t] = 0;
+        }
+
+        // 2. Predictor override / retry arbitration: for one token, later stage wins;
+        //    retry removes the FT and restores orig_start_pc (preserving suppression);
+        //    override updates lookahead_pc to corrected successor (guarding zero target).
+        let mut cut_seen = [false; NT];
+        let mut best_ov: [Option<FtOverrideBundle>; NT] = [None; NT];
+        for ov in self.pending_override.drain() {
+            let t = (ov.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let replace = match best_ov[t] {
+                None => true,
+                Some(prev) => {
+                    if prev.token == ov.token {
+                        ov.stage >= prev.stage
+                    } else {
+                        ov.token.offset < prev.token.offset
+                    }
+                }
+            };
+            if replace {
+                best_ov[t] = Some(ov);
+            }
+        }
+        let mut best_rt: [Option<FtRetryBundle>; NT] = [None; NT];
+        for rt in self.pending_retry.drain() {
+            let t = (rt.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let replace = match best_rt[t] {
+                None => true,
+                Some(prev) => {
+                    if prev.token == rt.token {
+                        rt.stage >= prev.stage
+                    } else {
+                        rt.token.offset < prev.token.offset
+                    }
+                }
+            };
+            if replace {
+                best_rt[t] = Some(rt);
+            }
+        }
+
+        let mut ti = 0usize;
+        while ti < NT {
+            if !ext_squashed[ti] {
+                match (best_ov[ti], best_rt[ti]) {
+                    (Some(ov), Some(rt)) => {
+                        cut_seen[ti] = true;
+                        let pick_rt = if ov.token == rt.token {
+                            rt.stage >= ov.stage
+                        } else {
+                            rt.token.offset < ov.token.offset
+                        };
+                        if pick_rt {
+                            self.lookahead_pc[ti] = rt.orig_start_pc;
+                            self.suppress_start[ti] = rt.suppress_start;
+                            self.replay_blocking[ti] = false;
+                            probe!(self.perf_retries += 1);
+                        } else {
+                            let next = if ov.pred_target_valid && ov.new_successor != 0 {
+                                ov.new_successor
+                            } else {
+                                ov.end_pc
+                            };
+                            self.lookahead_pc[ti] = next;
+                            probe!(self.perf_overrides += 1);
+                        }
+                    }
+                    (Some(ov), None) => {
+                        cut_seen[ti] = true;
+                        let next = if ov.pred_target_valid && ov.new_successor != 0 {
+                            ov.new_successor
+                        } else {
+                            ov.end_pc
+                        };
+                        self.lookahead_pc[ti] = next;
+                        probe!(self.perf_overrides += 1);
+                    }
+                    (None, Some(rt)) => {
+                        cut_seen[ti] = true;
+                        self.lookahead_pc[ti] = rt.orig_start_pc;
+                        self.suppress_start[ti] = rt.suppress_start;
+                        self.replay_blocking[ti] = false;
+                        probe!(self.perf_retries += 1);
+                    }
+                    (None, None) => {}
+                }
+            }
+            ti = ti.wrapping_add(1);
+        }
+
+        // 3. Confirmations advance `bac_pc` in lane order even in `FTQFull`,
+        //    and release boundary-replay blocking on confirm.
+        for cb in self.pending_confirm.drain() {
+            let t = (cb.token.tid as usize) % NT;
+            if ext_squashed[t] {
+                continue;
+            }
+            let succ = if cb.pred_target_valid && cb.pred_target != 0 {
+                cb.pred_target
+            } else {
+                cb.end_pc
+            };
+            self.bac_pc[t] = succ;
+            self.in_flight_count[t] = self.in_flight_count[t].saturating_sub(1);
+            if self.replay_blocking[t] {
+                self.replay_blocking[t] = false;
+                self.suppress_start[t] = false;
+            }
+            probe!(self.perf_confirmations += 1);
+        }
+
+        // 4. S1 longest legal A/B prefix grant (blocked on squash, cut, FTQ full, or replay_blocking).
+        if let Some(off) = self.pending_offer.try_consume() {
+            let t = off.tid % NT;
+            self.ftq_full[t] = !off.ftq_has_slot;
+            if ext_squashed[t] || cut_seen[t] || self.replay_blocking[t] {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+            if !off.ftq_has_slot || off.transport_free_windows == 0 || !off.lane_a.valid {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+            // No orphan B: A must start at lookahead_pc.
+            if off.lane_a.start_pc != self.lookahead_pc[t] {
+                probe!(self.perf_refusals += 1);
+                return;
+            }
+
+            let a_next = self.eff_next(off.lane_a);
+            let is_replay = self.suppress_start[t];
+
+            // Lane B legal iff NOT a boundary replay, transport has >= 2 windows,
+            // lane_b is valid, and lane_b.start_pc matches A's effective next PC.
+            let admit_b = !is_replay
+                && off.transport_free_windows >= 2
+                && off.lane_b.valid
+                && off.lane_b.start_pc == a_next
+                && off.tokens[1].valid;
+
+            if admit_b {
+                let b_next = self.eff_next(off.lane_b);
+                self.lookahead_pc[t] = b_next;
+                self.last_granted[t] = 2;
+                self.last_tokens[t] = off.tokens;
+                self.in_flight_count[t] = self.in_flight_count[t].wrapping_add(2);
+                probe!(self.perf_pairs_granted += 1);
+            } else {
+                self.lookahead_pc[t] = a_next;
+                self.last_granted[t] = 1;
+                self.last_tokens[t] = [off.tokens[0], FT_TOKEN_EMPTY];
+                self.in_flight_count[t] = self.in_flight_count[t].wrapping_add(1);
+                if is_replay {
+                    self.replay_blocking[t] = true;
+                }
+                probe!(self.perf_singles_granted += 1);
+            }
+        }
+    }
+}
+
+// ---- Phase 2B: BAC Preference Port & Token-Bound Hint Sidecar (BACv2 §6.2b) ----
+// Registers leader TCT hint on original FT token, optionally reads B, accepts
+// ordered delivery observations, and guarantees late/refused/conflicting/overridden
+// hints NEVER alter prediction progress or redirect feedback to another start.
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BacPrefRegisterReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub token: crate::cl::types::FtToken,
+    pub orig_start_pc: u64,
+    pub tct_index: u16,
+    pub prefer_trace: bool,
+    /// True if hint missed the registered FTQ append edge (must be discarded).
+    pub arrived_late: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct BacPrefEntry {
+    pub valid: bool,
+    pub token: crate::cl::types::FtToken,
+    pub orig_start_pc: u64,
+    pub tct_index: u16,
+    pub prefer_trace: bool,
+    pub hint_cleared_by_override: bool,
+}
+
+const BAC_TCT_FB_EMPTY: crate::cl::types::TctFeedbackBundle = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+pub const BAC_PREF_ENTRY_EMPTY: BacPrefEntry = BacPrefEntry {
+    valid: false,
+    token: crate::cl::types::FT_TOKEN_EMPTY,
+    orig_start_pc: 0,
+    tct_index: 0,
+    prefer_trace: false,
+    hint_cleared_by_override: false,
+};
+
+#[cl_component]
+pub struct BacPreferencePortCL<const SLOTS: usize = 16> {
+    #[state(default = [BAC_PREF_ENTRY_EMPTY; SLOTS])]
+    pub sidecar: [BacPrefEntry; SLOTS],
+    #[state(default = [BAC_TCT_FB_EMPTY; 4])]
+    pub feedback_out_q: [crate::cl::types::TctFeedbackBundle; 4],
+    #[state(default = 0)]
+    pub feedback_out_count: usize,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_late_hints_discarded: ratchet::ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_override_clears: ratchet::ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_reg: ratchet::PendingBatch<BacPrefRegisterReq, 2>,
+    #[pending(vis = bypass)]
+    pending_override_tok: ratchet::Pending<crate::cl::types::FtToken>,
+    #[pending(vis = bypass)]
+    pending_obs: ratchet::Pending<(crate::cl::types::FtToken, bool, bool)>,
+}
+
+impl<const SLOTS: usize> BacPreferencePortCL<SLOTS> {
+    pub fn construct() -> Self {
+        assert!(SLOTS >= 2);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SLOTS: usize> BacPreferencePortCL<SLOTS> {
+    #[callee(vis = bypass)]
+    pub fn register_hint(&mut self, req: BacPrefRegisterReq) {
+        if req.valid {
+            self.pending_reg.push(req);
+        }
+    }
+
+    /// Override clears the hint bit while preserving `orig_start_pc`/`tct_index` so
+    /// branch correction never silently redirects feedback to another start.
+    #[callee(vis = bypass)]
+    pub fn notify_override(&mut self, token: crate::cl::types::FtToken) {
+        if token.valid {
+            self.pending_override_tok.set(token);
+        }
+    }
+
+    /// Emit ordered delivery observation keyed by the original FT token's `tct_index`.
+    #[callee(vis = bypass)]
+    pub fn emit_observation(
+        &mut self,
+        token: crate::cl::types::FtToken,
+        reward: bool,
+        clear_retry: bool,
+    ) {
+        if token.valid {
+            self.pending_obs.set((token, reward, clear_retry));
+        }
+    }
+
+    #[callee]
+    pub fn lookup_hint(&self, token: crate::cl::types::FtToken) -> crate::cl::types::TctHintBundle {
+        let mut i = 0usize;
+        while i < SLOTS {
+            let e = self.sidecar[i];
+            if e.valid && e.token == token && !e.hint_cleared_by_override {
+                return crate::cl::types::TctHintBundle {
+                    valid: true,
+                    token: e.token,
+                    index: e.tct_index,
+                    prefer_trace: e.prefer_trace,
+                };
+            }
+            i = i.wrapping_add(1);
+        }
+        crate::cl::types::TCT_HINT_BUNDLE_EMPTY
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        // 1. Register hints (discard late arrivals).
+        for req in self.pending_reg.drain() {
+            if req.arrived_late {
+                probe!(self.perf_late_hints_discarded += 1);
+                continue;
+            }
+            let idx = (req.token.slot as usize) % SLOTS;
+            self.sidecar[idx] = BacPrefEntry {
+                valid: true,
+                token: req.token,
+                orig_start_pc: req.orig_start_pc,
+                tct_index: req.tct_index,
+                prefer_trace: req.prefer_trace,
+                hint_cleared_by_override: false,
+            };
+        }
+
+        // 2. Override clears hint without changing original feedback index.
+        if let Some(ov_tok) = self.pending_override_tok.try_consume() {
+            let idx = (ov_tok.slot as usize) % SLOTS;
+            if self.sidecar[idx].valid && self.sidecar[idx].token == ov_tok {
+                self.sidecar[idx].hint_cleared_by_override = true;
+                probe!(self.perf_override_clears += 1);
+            }
+        }
+
+        // 3. Emit ordered observation using original start's `tct_index`.
+        if let Some((tok, reward, clear_retry)) = self.pending_obs.try_consume() {
+            let idx = (tok.slot as usize) % SLOTS;
+            if self.sidecar[idx].valid && self.sidecar[idx].token == tok {
+                let fb = crate::cl::types::TctFeedbackBundle {
+                    valid: true,
+                    tid: tok.tid,
+                    index: self.sidecar[idx].tct_index,
+                    reward,
+                    clear_retry,
+                };
+                if self.feedback_out_count < 4 {
+                    self.feedback_out_q[self.feedback_out_count] = fb;
+                    self.feedback_out_count = self.feedback_out_count.wrapping_add(1);
+                }
+            }
+        }
     }
 }

@@ -2359,3 +2359,383 @@ impl<const NT: usize, const W: usize, const PB_CAP: usize, const DR_CAP: usize>
         }
     }
 }
+
+// ---- Phase 1N: Decode Static Template Split, Dynamic Checks & Live Vector Expansion ----
+// Decode_Block_Spec.md §§1–2.1:
+// - Separates static 112-bit `TraceTemplate` generation from dynamic checks
+//   (stream continuity before early mispredict, last-halfword keys, true no-op
+//   absorption, verified direct unconditional target check for Rename §2, and
+//   live `vtype`/`vl`/`vstart` vector expansion across stalls).
+// - Routes faults, fences, serializing ops, vsetvl, and unsupported forms through
+//   ordinary service (`trace_eligible = false`).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeDynInput {
+    pub valid: bool,
+    pub from_trace: bool,
+    pub pc: u64,
+    pub inst: u32,
+    pub is_32bit: bool,
+    pub delivered_next_pc: u64,
+    pub decoded_direct_target: u64,
+    pub is_direct_uncond: bool,
+    pub is_cond_branch: bool,
+    pub is_indirect: bool,
+    pub is_fp: bool,
+    pub is_vector: bool,
+    pub is_serializing_or_fence: bool,
+    pub is_vsetvl: bool,
+    pub fault: bool,
+    pub rd_is_x0_alu: bool,
+    pub vector_uops: u8,
+    pub template: crate::cl::types::TraceTemplate,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeDynOutput {
+    pub valid: bool,
+    pub trace_eligible: bool,
+    pub continuity_discontinuity: bool,
+    pub early_mispredict: bool,
+    pub direct_target_verified: bool,
+    pub absorbed_true_nop: bool,
+    pub last2_key: u64,
+    pub uop_count: u8,
+    pub template: crate::cl::types::TraceTemplate,
+}
+
+#[cl_component]
+pub struct DecodeTemplateSplitCL {
+    #[state(default = 0)]
+    pub expected_next_pc: u64,
+    #[state(default = false)]
+    pub expected_pc_valid: bool,
+    #[state(default = 0)]
+    pub live_vl: u16,
+    #[state(default = 0)]
+    pub live_vtype: u64,
+    #[state(default = false)]
+    pub vec_exp_active: bool,
+    #[state(default = 0)]
+    pub vec_exp_idx: u8,
+    #[state(default = 0)]
+    pub vec_exp_total: u8,
+    #[state(default = 0)]
+    pub vec_exp_pc: u64,
+
+    #[pending(vis = bypass)]
+    pending_set_expected_pc: ratchet::Pending<u64>,
+    #[pending(vis = bypass)]
+    pending_set_vec_state: ratchet::Pending<(u16, u64)>,
+    #[pending(vis = bypass)]
+    pending_start_vec: ratchet::Pending<(u64, u8)>,
+    #[pending(vis = bypass)]
+    pending_accept_vec_uops: ratchet::Pending<u8>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl DecodeTemplateSplitCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl DecodeTemplateSplitCL {
+    /// Evaluate dynamic checks identically for ordinary Decode and TraceCache sources (Decode §1.1).
+    /// Runs D16 stream continuity BEFORE early-mispredict detection!
+    #[callee(vis = bypass)]
+    pub fn check_dynamic(&mut self, inp: DecodeDynInput) -> DecodeDynOutput {
+        let mut out = DecodeDynOutput {
+            valid: inp.valid,
+            trace_eligible: false,
+            continuity_discontinuity: false,
+            early_mispredict: false,
+            direct_target_verified: false,
+            absorbed_true_nop: false,
+            last2_key: if inp.is_32bit {
+                inp.pc.wrapping_add(2)
+            } else {
+                inp.pc
+            },
+            uop_count: 1,
+            template: inp.template,
+        };
+        if !inp.valid {
+            return out;
+        }
+        // Static/dynamic trace eligibility (Decode §1).
+        out.trace_eligible = !inp.fault && !inp.is_serializing_or_fence && !inp.is_vsetvl;
+
+        // 1. Stream continuity check MUST precede early branch correction (Decode §1.1 / ADR-0052 D16).
+        if self.expected_pc_valid && inp.pc != self.expected_next_pc {
+            out.continuity_discontinuity = true;
+            return out;
+        }
+
+        // 2. True no-op absorption (rd == x0 ALU-class).
+        if inp.rd_is_x0_alu && !inp.fault {
+            out.absorbed_true_nop = true;
+            out.uop_count = 0;
+            return out;
+        }
+
+        // 3. Direct unconditional target verification (Decode §1.1 -> Rename §2).
+        if inp.is_direct_uncond {
+            if inp.delivered_next_pc == inp.decoded_direct_target {
+                out.direct_target_verified = true;
+            } else {
+                out.early_mispredict = true;
+            }
+        }
+
+        // 4. Live vector expansion count from current vl/vtype.
+        if inp.is_vector {
+            out.uop_count = if self.live_vl == 0 {
+                0
+            } else if inp.vector_uops > 0 {
+                inp.vector_uops
+            } else {
+                1
+            };
+        }
+
+        out
+    }
+
+    #[callee(vis = bypass)]
+    pub fn set_expected_pc(&mut self, pc: u64) {
+        self.pending_set_expected_pc.set(pc);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn update_vec_state(&mut self, vl: u16, vtype: u64) {
+        self.pending_set_vec_state.set((vl, vtype));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn start_vector_expansion(&mut self, pc: u64, total_uops: u8) {
+        self.pending_start_vec.set((pc, total_uops));
+    }
+
+    #[callee(vis = bypass)]
+    pub fn accept_vector_uops(&mut self, accepted: u8) {
+        self.pending_accept_vec_uops.set(accepted);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.vec_exp_active = false;
+            self.vec_exp_idx = 0;
+            self.vec_exp_total = 0;
+            self.expected_pc_valid = false;
+            let _ = self.pending_start_vec.try_consume();
+            let _ = self.pending_accept_vec_uops.try_consume();
+            return;
+        }
+        if let Some(pc) = self.pending_set_expected_pc.try_consume() {
+            self.expected_next_pc = pc;
+            self.expected_pc_valid = true;
+        }
+        if let Some((vl, vtype)) = self.pending_set_vec_state.try_consume() {
+            self.live_vl = vl;
+            self.live_vtype = vtype;
+        }
+        if let Some((pc, total)) = self.pending_start_vec.try_consume() {
+            self.vec_exp_active = total > 0;
+            self.vec_exp_idx = 0;
+            self.vec_exp_total = total;
+            self.vec_exp_pc = pc;
+        }
+        if let Some(acc) = self.pending_accept_vec_uops.try_consume() {
+            if self.vec_exp_active {
+                let next = self.vec_exp_idx.saturating_add(acc);
+                if next >= self.vec_exp_total {
+                    self.vec_exp_active = false;
+                    self.vec_exp_idx = self.vec_exp_total;
+                } else {
+                    self.vec_exp_idx = next;
+                }
+            }
+        }
+    }
+}
+
+// ---- Phase 2F: Decode Source Arbitration & Observation Emitter (Decode §§2–4) ----
+// Selects the oldest unserved source (ordinary vs trace), enforces single-source
+// append per cycle, allows switching without draining the delivery queue, preserves
+// active vector expansion across stalls, and emits TCT observations on accepted appends
+// (counting each original instruction once; later squash preserves earned updates).
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeArbOffer {
+    pub valid: bool,
+    pub ord_ready: bool,
+    pub ord_age: u32,
+    pub ord_count: u8,
+    pub trace_ready: bool,
+    pub trace_age: u32,
+    pub trace_count: u8,
+    pub trace_orig_last_uops: u8,
+    pub trace_tct_index: u16,
+    pub dq_free_credits: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ratchet::ClTrace)]
+pub struct DecodeArbResult {
+    pub valid: bool,
+    pub selected_trace: bool,
+    pub selected_ord: bool,
+    pub appended_count: u8,
+    pub emitted_feedback: crate::cl::types::TctFeedbackBundle,
+}
+
+const DECODE_ARB_RESULT_EMPTY: DecodeArbResult = DecodeArbResult {
+    valid: false,
+    selected_trace: false,
+    selected_ord: false,
+    appended_count: 0,
+    emitted_feedback: crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY,
+};
+
+#[cl_component]
+pub struct DecodeArbCL<const THRESHOLD: u8 = 8> {
+    #[state(default = false)]
+    pub in_trace_run: bool,
+    #[state(default = false)]
+    pub obs_active: bool,
+    #[state(default = 0)]
+    pub obs_tct_index: u16,
+    #[state(default = 0)]
+    pub obs_orig_count: u8,
+    #[state(default = DECODE_ARB_RESULT_EMPTY)]
+    pub last_result: DecodeArbResult,
+    #[state(default = 0)]
+    pub earned_rewards: u64,
+    #[state(default = 0)]
+    pub earned_penalties: u64,
+
+    #[pending(vis = bypass)]
+    pending_offer: ratchet::Pending<DecodeArbOffer>,
+    #[pending(vis = bypass)]
+    pending_squash: ratchet::Pending<bool>,
+}
+
+impl<const THRESHOLD: u8> DecodeArbCL<THRESHOLD> {
+    pub fn construct() -> Self {
+        assert!(THRESHOLD >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const THRESHOLD: u8> DecodeArbCL<THRESHOLD> {
+    #[callee(vis = bypass)]
+    pub fn offer_sources(&mut self, offer: DecodeArbOffer) {
+        if offer.valid {
+            self.pending_offer.set(offer);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn squash(&mut self) {
+        self.pending_squash.set(true);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        self.last_result = DecodeArbResult {
+            valid: false,
+            selected_trace: false,
+            selected_ord: false,
+            appended_count: 0,
+            emitted_feedback: crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY,
+        };
+
+        // Simultaneous cancellation wins without negative observation; preserves earlier earned updates.
+        if self.pending_squash.try_consume().unwrap_or(false) {
+            self.in_trace_run = false;
+            self.obs_active = false;
+            self.obs_orig_count = 0;
+            let _ = self.pending_offer.try_consume();
+            return;
+        }
+
+        if let Some(off) = self.pending_offer.try_consume() {
+            // Select strictly oldest ready source (older ordinary beats younger trace and vice versa).
+            let pick_trace = if off.trace_ready && off.ord_ready {
+                off.trace_age < off.ord_age
+            } else {
+                off.trace_ready
+            };
+            let pick_ord = if off.trace_ready && off.ord_ready {
+                off.ord_age <= off.trace_age
+            } else {
+                off.ord_ready
+            };
+
+            if pick_trace && off.trace_count > 0 && off.dq_free_credits >= off.trace_count {
+                if !self.in_trace_run {
+                    self.in_trace_run = true;
+                    self.obs_active = true;
+                    self.obs_tct_index = off.trace_tct_index;
+                    self.obs_orig_count = 0;
+                }
+                let mut fb = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+                if self.obs_active && off.trace_orig_last_uops > 0 {
+                    let sum = self.obs_orig_count.saturating_add(off.trace_orig_last_uops);
+                    self.obs_orig_count = if sum >= THRESHOLD { THRESHOLD } else { sum };
+                    if self.obs_orig_count >= THRESHOLD {
+                        fb = crate::cl::types::TctFeedbackBundle {
+                            valid: true,
+                            tid: 0,
+                            index: self.obs_tct_index,
+                            reward: true,
+                            clear_retry: true,
+                        };
+                        self.obs_active = false;
+                        self.earned_rewards = self.earned_rewards.wrapping_add(1);
+                    }
+                }
+                self.last_result = DecodeArbResult {
+                    valid: true,
+                    selected_trace: true,
+                    selected_ord: false,
+                    appended_count: off.trace_count,
+                    emitted_feedback: fb,
+                };
+            } else if pick_ord && off.ord_count > 0 && off.dq_free_credits >= off.ord_count {
+                let mut fb = crate::cl::types::TCT_FEEDBACK_BUNDLE_EMPTY;
+                if self.in_trace_run {
+                    self.in_trace_run = false;
+                    if self.obs_active {
+                        fb = crate::cl::types::TctFeedbackBundle {
+                            valid: true,
+                            tid: 0,
+                            index: self.obs_tct_index,
+                            reward: false,
+                            clear_retry: false,
+                        };
+                        self.obs_active = false;
+                        self.obs_orig_count = 0;
+                        self.earned_penalties = self.earned_penalties.wrapping_add(1);
+                    }
+                }
+                self.last_result = DecodeArbResult {
+                    valid: true,
+                    selected_trace: false,
+                    selected_ord: true,
+                    appended_count: off.ord_count,
+                    emitted_feedback: fb,
+                };
+            }
+        }
+    }
+}
