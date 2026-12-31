@@ -21,7 +21,7 @@ use crate::cl::types::{
     PredSide, SlotPrediction, TageCheckpoint, TageWindowResult, SLOT_PRED_EMPTY,
     TAGE_WINDOW_RESULT_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, Bits, ClTrace, Pending};
+use ratchet::{cl_component, cl_impl, Bits, ClTrace, Pending, PendingBatch};
 
 pub const TAGE_NUM_TABLES: usize = 8;
 pub const TAGE_HIST_LENGTHS: [usize; TAGE_NUM_TABLES] = [4, 8, 16, 32, 64, 128, 256, 400];
@@ -126,6 +126,12 @@ pub struct TageWindowReq {
     pub branch_keys: [u64; FT_SIZE_SLOTS],
     pub branch_count: usize,
     pub ghr: u64,
+    pub b_valid: bool,
+    pub b_keys: [u64; FT_SIZE_SLOTS],
+    pub b_count: usize,
+    pub b_branch_keys: [u64; FT_SIZE_SLOTS],
+    pub b_branch_count: usize,
+    pub b_ghr: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -549,6 +555,27 @@ pub struct TageV2CL<
     stage4_result: TageWindowResult,
     #[state(default = false)]
     stage4_valid: bool,
+    // Paired lane-B lockstep pipeline registers (active only when b_valid is true).
+    #[state(default = TAGE_STAGE1_EMPTY)]
+    stage1_req_b: TageStage1Req,
+    #[state(default = false)]
+    stage1_b_valid: bool,
+    #[state(default = TAGE_STAGE2_EMPTY)]
+    stage2_reads_b: TageStage2Reads,
+    #[state(default = false)]
+    stage2_b_valid: bool,
+    #[state(default = TAGE_WINDOW_RESULT_EMPTY)]
+    stage3_result_b: TageWindowResult,
+    #[state(default = [0; FT_SIZE_SLOTS])]
+    stage3_keys_b: [u64; FT_SIZE_SLOTS],
+    #[state(default = 0)]
+    stage3_ghr_b: u64,
+    #[state(default = false)]
+    stage3_b_valid: bool,
+    #[state(default = TAGE_WINDOW_RESULT_EMPTY)]
+    stage4_result_b: TageWindowResult,
+    #[state(default = false)]
+    stage4_b_valid: bool,
     #[state(default = 0)]
     accept_seq: u64,
 
@@ -573,7 +600,7 @@ pub struct TageV2CL<
     #[pending]
     pending_sc_train: Pending<ScTrainReq>,
     #[pending]
-    pending_finalize: Pending<TageFinalizePathReq>,
+    pending_finalize: PendingBatch<TageFinalizePathReq, 2>,
     #[pending]
     pending_retry_path: Pending<()>,
     #[pending]
@@ -847,14 +874,30 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
         }
     }
 
+    /// Read-only peek of paired lane-B result in lockstep with `window_result_req`.
+    #[callee]
+    pub fn window_result_b_req(&self) -> Option<TageWindowResult> {
+        if SC_ENABLE {
+            if self.stage4_valid && self.stage4_b_valid {
+                Some(self.stage4_result_b)
+            } else {
+                None
+            }
+        } else if self.stage3_valid && self.stage3_b_valid {
+            Some(self.stage3_result_b)
+        } else {
+            None
+        }
+    }
+
     #[callee]
     pub fn flush_pipeline_req(&mut self) {
         self.pending_flush.set(());
     }
 
-    #[callee(rdy = !self.pending_finalize.valid())]
+    #[callee(rdy = self.pending_finalize.len() < 2)]
     pub fn finalize_path_req(&mut self, req: TageFinalizePathReq) {
-        self.pending_finalize.set(req);
+        self.pending_finalize.push(req);
     }
 
     #[callee(rdy = !self.pending_retry_path.valid())]
@@ -935,7 +978,7 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
 
     #[commit]
     pub fn commit(&mut self) {
-        if let Some(fin) = self.pending_finalize.try_consume() {
+        for fin in self.pending_finalize.drain() {
             let n = if fin.count > FT_SIZE_SLOTS {
                 FT_SIZE_SLOTS
             } else {
@@ -1126,11 +1169,40 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
                 }
                 self.stage4_result = res;
                 self.stage4_valid = true;
+                if self.stage3_b_valid {
+                    let mut res_b = self.stage3_result_b;
+                    let mut ib = 0usize;
+                    while ib < res_b.count && ib < FT_SIZE_SLOTS {
+                        let key = self.stage3_keys_b[ib];
+                        let ghr = self.stage3_ghr_b;
+                        let i0 = pure::sc_index(key, ghr, 0);
+                        let i1 = pure::sc_index(key, ghr, 1);
+                        let i2 = pure::sc_index(key, ghr, 2);
+                        let c0 = self.read_sc_merged(0, i0);
+                        let c1 = self.read_sc_merged(1, i1);
+                        let c2 = self.read_sc_merged(2, i2);
+                        let scr = pure::eval_sc_slot(res_b.slots[ib].value, c0, c1, c2, [i0 as u16, i1 as u16, i2 as u16]);
+                        res_b.slots[ib].sc_participated = scr.sc_participated;
+                        res_b.slots[ib].sc_low_margin = scr.low_margin;
+                        if scr.flipped {
+                            res_b.slots[ib].value = if scr.final_taken { 2 } else { 1 };
+                            res_b.slots[ib].sat = false;
+                        }
+                        ib = ib.wrapping_add(1);
+                    }
+                    self.stage4_result_b = res_b;
+                    self.stage4_b_valid = true;
+                } else {
+                    self.stage4_result_b = TAGE_WINDOW_RESULT_EMPTY;
+                    self.stage4_b_valid = false;
+                }
             } else if s4_v && !consumed {
                 // hold stage4
             } else {
                 self.stage4_result = TAGE_WINDOW_RESULT_EMPTY;
                 self.stage4_valid = false;
+                self.stage4_result_b = TAGE_WINDOW_RESULT_EMPTY;
+                self.stage4_b_valid = false;
             }
         }
 
@@ -1150,6 +1222,28 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
             self.stage3_keys = self.stage2_reads.keys;
             self.stage3_ghr = self.stage2_reads.ghr;
             self.stage3_valid = true;
+            if self.stage2_b_valid {
+                let mut slots_b = [SLOT_PRED_EMPTY; FT_SIZE_SLOTS];
+                let mut ib = 0usize;
+                while ib < self.stage2_reads_b.count {
+                    slots_b[ib] = pure::select_slot_reads(self.stage2_reads_b.slots[ib]);
+                    ib += 1;
+                }
+                self.stage3_result_b = TageWindowResult {
+                    in_flight_id: self.stage2_reads_b.id,
+                    count: self.stage2_reads_b.count,
+                    slots: slots_b,
+                    h_i: self.stage2_reads_b.h_i,
+                };
+                self.stage3_keys_b = self.stage2_reads_b.keys;
+                self.stage3_ghr_b = self.stage2_reads_b.ghr;
+                self.stage3_b_valid = true;
+            } else {
+                self.stage3_result_b = TAGE_WINDOW_RESULT_EMPTY;
+                self.stage3_keys_b = [0; FT_SIZE_SLOTS];
+                self.stage3_ghr_b = 0;
+                self.stage3_b_valid = false;
+            }
         } else if s3_v && !s3_consumed {
             // hold stage3
         } else {
@@ -1157,6 +1251,10 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
             self.stage3_keys = [0; FT_SIZE_SLOTS];
             self.stage3_ghr = 0;
             self.stage3_valid = false;
+            self.stage3_result_b = TAGE_WINDOW_RESULT_EMPTY;
+            self.stage3_keys_b = [0; FT_SIZE_SLOTS];
+            self.stage3_ghr_b = 0;
+            self.stage3_b_valid = false;
         }
 
         let s2_free = !s2_v || s3_accept;
@@ -1189,11 +1287,46 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
                 id: self.stage1_req.id,
             };
             self.stage2_valid = true;
+            if self.stage1_b_valid {
+                let mut reads_b = [TAGE_SLOT_READS_EMPTY; FT_SIZE_SLOTS];
+                let mut sb = 0usize;
+                while sb < self.stage1_req_b.count {
+                    let mut entries_b = [TAGE_ENTRY_INVALID; TAGE_NUM_TABLES];
+                    let mut tb = 0usize;
+                    while tb < TAGE_NUM_TABLES {
+                        entries_b[tb] = self.read_tagged_merged(tb, self.stage1_req_b.indices[sb][tb]);
+                        tb += 1;
+                    }
+                    let bidx_b = self.stage1_req_b.base_indices[sb];
+                    reads_b[sb] = TageSlotReads {
+                        table_indices: self.stage1_req_b.indices[sb],
+                        table_tags: self.stage1_req_b.tags[sb],
+                        table_entries: entries_b,
+                        base_index: bidx_b,
+                        base_counter: self.read_base_merged(bidx_b),
+                    };
+                    sb += 1;
+                }
+                self.stage2_reads_b = TageStage2Reads {
+                    count: self.stage1_req_b.count,
+                    keys: self.stage1_req_b.keys,
+                    ghr: self.stage1_req_b.ghr,
+                    slots: reads_b,
+                    h_i: self.stage1_req_b.h_i,
+                    id: self.stage1_req_b.id,
+                };
+                self.stage2_b_valid = true;
+            } else {
+                self.stage2_reads_b = TAGE_STAGE2_EMPTY;
+                self.stage2_b_valid = false;
+            }
         } else if s2_v && !s3_accept {
             // hold stage2
         } else {
             self.stage2_reads = TAGE_STAGE2_EMPTY;
             self.stage2_valid = false;
+            self.stage2_reads_b = TAGE_STAGE2_EMPTY;
+            self.stage2_b_valid = false;
         }
 
         let s1_free = !s1_v || s2_free;
@@ -1252,9 +1385,67 @@ impl<const TABLE_SIZE: usize, const BANKS: usize, const BUF_DEPTH: usize, const 
                     }
                     self.state_path_lookahead = p;
                 }
+                if wreq.b_valid {
+                    let h_i_b = if wreq.path_mode {
+                        pure::path_folds(self.state_path_lookahead)
+                    } else {
+                        wreq.h_i
+                    };
+                    let count_b = if wreq.b_count > FT_SIZE_SLOTS {
+                        FT_SIZE_SLOTS
+                    } else {
+                        wreq.b_count
+                    };
+                    let mut indices_b = [[0usize; TAGE_NUM_TABLES]; FT_SIZE_SLOTS];
+                    let mut tags_b = [[0u16; TAGE_NUM_TABLES]; FT_SIZE_SLOTS];
+                    let mut base_indices_b = [0usize; FT_SIZE_SLOTS];
+                    let mut sb = 0usize;
+                    while sb < count_b {
+                        let key = wreq.b_keys[sb];
+                        let mut tb = 0usize;
+                        while tb < TAGE_NUM_TABLES {
+                            let h = h_i_b[tb];
+                            indices_b[sb][tb] = pure::tage_index(key, h) % TABLE_SIZE;
+                            tags_b[sb][tb] = pure::tage_tag(key, pure::rotl10(h, tb));
+                            tb += 1;
+                        }
+                        base_indices_b[sb] = pure::tage_base_index(key) % TABLE_SIZE;
+                        sb += 1;
+                    }
+                    self.stage1_req_b = TageStage1Req {
+                        count: count_b,
+                        keys: wreq.b_keys,
+                        ghr: wreq.b_ghr,
+                        indices: indices_b,
+                        tags: tags_b,
+                        base_indices: base_indices_b,
+                        h_i: h_i_b,
+                        id: self.accept_seq,
+                    };
+                    self.stage1_b_valid = true;
+                    if wreq.path_mode {
+                        let bcnt_b = if wreq.b_branch_count > FT_SIZE_SLOTS {
+                            FT_SIZE_SLOTS
+                        } else {
+                            wreq.b_branch_count
+                        };
+                        let mut p = self.state_path_lookahead;
+                        let mut j = 0usize;
+                        while j < bcnt_b {
+                            p = pure::path_push(p, wreq.b_branch_keys[j]);
+                            j += 1;
+                        }
+                        self.state_path_lookahead = p;
+                    }
+                } else {
+                    self.stage1_req_b = TAGE_STAGE1_EMPTY;
+                    self.stage1_b_valid = false;
+                }
             } else {
                 self.stage1_req = TAGE_STAGE1_EMPTY;
                 self.stage1_valid = false;
+                self.stage1_req_b = TAGE_STAGE1_EMPTY;
+                self.stage1_b_valid = false;
             }
         }
 

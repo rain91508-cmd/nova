@@ -11,7 +11,7 @@
 //! next request, and the insert action writes the reserved record.
 
 use crate::cl::bpred_unit_v2::transport::{
-    FinalizedWindow, Provisional, TerminalTriple, WindowRetry,
+    FinalizedWindow, Provisional, ProvisionalPair, TerminalTriple, WindowRetry,
 };
 use crate::cl::params::{FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::ftq::{FTQEarlyGrantResp, FTQEarlyInsertReq};
@@ -125,7 +125,7 @@ pub struct BACMultiState<const NT: usize> {
     pub lookahead_pc: [u64; NT],
     pub windows_in_flight: [usize; NT],
     pub replay_in_flight: [bool; NT],
-    pub in_flight_tokens: [[FtToken; 8]; NT],
+    pub in_flight_tokens: [[FtToken; 16]; NT],
     pub in_flight_head: [usize; NT],
     pub in_flight_tail: [usize; NT],
 }
@@ -135,7 +135,7 @@ impl<const NT: usize> BACMultiState<NT> {
         lookahead_pc: [0; NT],
         windows_in_flight: [0; NT],
         replay_in_flight: [false; NT],
-        in_flight_tokens: [[FT_TOKEN_EMPTY; 8]; NT],
+        in_flight_tokens: [[FT_TOKEN_EMPTY; 16]; NT],
         in_flight_head: [0; NT],
         in_flight_tail: [0; NT],
     };
@@ -322,9 +322,11 @@ pub struct BACV2<
     #[pending(vis = bypass)]
     pending_provisional: Pending<(usize, Provisional)>,
     #[pending(vis = bypass)]
+    pending_provisional_pair: Pending<(usize, ProvisionalPair)>,
+    #[pending(vis = bypass)]
     pending_finalized: Pending<ReservedFinalizedWindow>,
     #[pending]
-    next_lookahead: Pending<(usize, u64, bool, FtToken)>,
+    next_lookahead: Pending<(usize, u64, bool, FtToken, Option<FtToken>)>,
 
     #[pending]
     next_insert: Pending<BACInsertDelta>,
@@ -346,6 +348,8 @@ pub struct BACV2<
     pub bpu_predict_ft_accept: Vec<Caller<BPUPredictFTReq, ()>>,
     #[caller]
     pub bpu_finalized_record: Vec<Caller<usize, Option<FinalizedWindow>>>,
+    #[caller]
+    pub bpu_finalized_record_b: Vec<Caller<usize, Option<FinalizedWindow>>>,
     #[caller]
     pub bpu_consume_finalized: Vec<Caller<usize, ()>>,
     #[caller]
@@ -405,7 +409,8 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
 
     pub fn construct_multi_cycle_with_latency(predict_latency: usize) -> Self {
         assert!(predict_latency >= 2 && predict_latency <= u8::MAX as usize);
-        Self::construct_with_l2(true, predict_latency + 1)
+        let mult = if PAIR_ENABLE { 2 } else { 1 };
+        Self::construct_with_l2(true, (predict_latency + 1) * mult)
     }
 
     fn construct_with_l2(l2_enabled: bool, l2_in_flight_bound: usize) -> Self {
@@ -415,6 +420,9 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
         if l2_enabled {
             bac.bpu_predict_ft_accept = vec![Caller::unbound()];
             bac.bpu_finalized_record = vec![Caller::unbound()];
+            if PAIR_ENABLE {
+                bac.bpu_finalized_record_b = vec![Caller::unbound()];
+            }
             bac.bpu_consume_finalized = vec![Caller::unbound()];
             bac.bpu_retry_pending = vec![Caller::unbound()];
             bac.bpu_void_inflight = vec![Caller::unbound()];
@@ -455,6 +463,11 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
     #[callee(vis = bypass)]
     pub fn predict_provisional_in(&mut self, resp: (usize, Provisional)) {
         self.pending_provisional.set(resp);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn predict_provisional_pair_in(&mut self, resp: (usize, ProvisionalPair)) {
+        self.pending_provisional_pair.set(resp);
     }
 
     /// Registered response from BPredUnitV2CL::squash_resp (breaks §5 cycle).
@@ -889,11 +902,26 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
                         let next_pc = pure::next_window_pc(record.prediction);
                         let hd = l2.in_flight_head[tid];
                         let tok = l2.in_flight_tokens[tid][hd];
-                        l2.in_flight_head[tid] = (hd + 1) % 8;
+                        l2.in_flight_head[tid] = (hd + 1) % 16;
                         self.ftq_confirm_ft[l2_port].call(pure::finalize_confirm(record, tok));
-                        self.bpu_consume_finalized[l2_port].call(tid);
                         bac_pc[tid] = next_pc;
                         l2.windows_in_flight[tid] = l2.windows_in_flight[tid].wrapping_sub(1);
+                        if PAIR_ENABLE {
+                            if let Some(rec_b) = self.bpu_finalized_record_b[l2_port].call(tid) {
+                                assert!(
+                                    l2.windows_in_flight[tid] > 0,
+                                    "BAC finalized B consume with zero windows_in_flight"
+                                );
+                                assert!(rec_b.tid == tid && rec_b.start_pc == bac_pc[tid]);
+                                let hd_b = l2.in_flight_head[tid];
+                                let tok_b = l2.in_flight_tokens[tid][hd_b];
+                                l2.in_flight_head[tid] = (hd_b + 1) % 16;
+                                self.ftq_confirm_ft[l2_port].call(pure::finalize_confirm(rec_b, tok_b));
+                                bac_pc[tid] = pure::next_window_pc(rec_b.prediction);
+                                l2.windows_in_flight[tid] = l2.windows_in_flight[tid].wrapping_sub(1);
+                            }
+                        }
+                        self.bpu_consume_finalized[l2_port].call(tid);
                         l2.replay_in_flight[tid] = false;
                         suppress_start[tid] = false;
                     } else {
@@ -935,7 +963,7 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
                 self.bpu_notify_ftq_full[l2_port].call((tid, false));
                 if !voided && !held && !retry_this_cycle && status[tid] == BAC_STATUS_RUNNING
                     && !full && !l2.replay_in_flight[tid] && !self.pending_window.valid()
-                    && l2.windows_in_flight[tid] < self.l2_in_flight_bound
+                    && l2.windows_in_flight[tid].wrapping_add(if PAIR_ENABLE { 2 } else { 1 }) <= self.l2_in_flight_bound
                     && self.bpu_predict_ft_accept[l2_port].rdy()
                 {
                     inserted_l2 = true;
@@ -1020,12 +1048,58 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
             return;
         };
         if self.l2_enabled {
+            let l2_port = 0usize;
+            if PAIR_ENABLE {
+                let Some((tid, pair)) = self.pending_provisional_pair.try_consume() else {
+                    panic!("BAC provisional pair prediction did not answer in the issue cycle");
+                };
+                assert!(tid == window.tid && pair.a.window_base == window.window_base);
+                let prov_a = pure::provisional_insert(window, pair.a.prediction);
+                if pair.b_valid {
+                    let win_b = BACWindow {
+                        tid,
+                        start_pc: pair.b_start_pc,
+                        window_base: pair.b_window_base,
+                        suppress_start: false,
+                    };
+                    let prov_b = pure::provisional_insert(win_b, pair.b_prediction);
+                    let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
+                        tid,
+                        fts: [prov_a, prov_b],
+                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        count: 2,
+                    });
+                    assert!(grant.granted_count == 2, "BAC paired early FTQ insert refused");
+                    self.next_lookahead.set((
+                        tid,
+                        pure::next_window_pc(pair.b_prediction),
+                        window.suppress_start,
+                        grant.tokens[0],
+                        Some(grant.tokens[1]),
+                    ));
+                } else {
+                    let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
+                        tid,
+                        fts: [prov_a, pure::empty_ftq_insert()],
+                        hints: [TCT_HINT_BUNDLE_EMPTY; 2],
+                        count: 1,
+                    });
+                    assert!(grant.granted_count == 1, "BAC early FTQ insert refused despite capacity");
+                    self.next_lookahead.set((
+                        tid,
+                        pure::next_window_pc(pair.a.prediction),
+                        window.suppress_start,
+                        grant.tokens[0],
+                        None,
+                    ));
+                }
+                return;
+            }
             let Some((tid, provisional)) = self.pending_provisional.try_consume() else {
                 panic!("BAC provisional prediction did not answer in the issue cycle");
             };
             assert!(tid == window.tid && provisional.window_base == window.window_base);
             let prov_req = pure::provisional_insert(window, provisional.prediction);
-            let l2_port = 0usize;
             let grant = self.ftq_early_insert_pair[l2_port].call(FTQEarlyInsertReq {
                 tid,
                 fts: [prov_req, pure::empty_ftq_insert()],
@@ -1038,6 +1112,7 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
                 pure::next_window_pc(provisional.prediction),
                 window.suppress_start,
                 grant.tokens[0],
+                None,
             ));
             return;
         }
@@ -1103,19 +1178,26 @@ impl<const NT: usize, const PAIR_ENABLE: bool, const TRACE_ENABLE: bool> BACV2<N
             probe!(self.retry_superseded += d.retry_superseded);
             self.state_l2 = d.l2;
         }
-        if let Some((tid, pc, replay, tok)) = self.next_lookahead.try_consume() {
+        if let Some((tid, pc, replay, tok_a, tok_b_opt)) = self.next_lookahead.try_consume() {
             self.state_l2.lookahead_pc[tid] = pc;
-            let tail = self.state_l2.in_flight_tail[tid];
-            self.state_l2.in_flight_tokens[tid][tail] = tok;
-            self.state_l2.in_flight_tail[tid] = (tail + 1) % 8;
+            let mut tail = self.state_l2.in_flight_tail[tid];
+            self.state_l2.in_flight_tokens[tid][tail] = tok_a;
+            tail = (tail + 1) % 16;
+            let mut added = 1usize;
+            if let Some(tok_b) = tok_b_opt {
+                self.state_l2.in_flight_tokens[tid][tail] = tok_b;
+                tail = (tail + 1) % 16;
+                added = 2;
+            }
+            self.state_l2.in_flight_tail[tid] = tail;
             self.state_l2.windows_in_flight[tid] =
-                self.state_l2.windows_in_flight[tid].wrapping_add(1);
+                self.state_l2.windows_in_flight[tid].wrapping_add(added);
             assert!(
                 self.state_l2.windows_in_flight[tid] <= self.l2_in_flight_bound,
                 "BAC windows_in_flight exceeded in-flight bound"
             );
             self.state_l2.replay_in_flight[tid] = replay;
-            probe!(self.state_perf_fts_inserted += 1);
+            probe!(self.state_perf_fts_inserted += added as u64);
         }
         if let Some(insert) = self.next_insert.try_consume() {
             self.state_bac_pc[insert.tid] = insert.next_pc;

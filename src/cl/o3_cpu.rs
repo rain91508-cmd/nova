@@ -2723,8 +2723,9 @@ pub struct O3Cpu<
     const IC_RESP: usize = 36,
     const IC_BANKS: usize = 1,
     const IC_BANK_SETS: usize = 8,
+    const PAIR_ENABLE: bool = false,
 > {
-    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>,
+    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>>,
     pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, NT, LANES>>,
     pub l1d:
@@ -2784,7 +2785,8 @@ impl<
         const IC_RESP: usize,
         const IC_BANKS: usize,
         const IC_BANK_SETS: usize,
-    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS>
+        const PAIR_ENABLE: bool,
+    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT<const TWB: usize, const RD: usize, const L: usize, const B: usize, const BS: usize> =
@@ -2797,7 +2799,7 @@ impl<
         type BrT<const L: usize> = O3CpuBridgeCL<L>;
 
         let core =
-            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>::build(
+            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::build(
                 sim,
                 &format!("{prefix}_core"),
                 trap_latency,
@@ -3172,7 +3174,7 @@ impl<
             bind(
                 &mut dp.bp_flush_out,
                 &core.frontend.bpu,
-                BPredUnitV2CL::<MAX_BPU_HISTORY_DEPTH, NT, BPU_GHR_WIDTH>::btb_flush_req_ref(),
+                BPredUnitV2CL::<MAX_BPU_HISTORY_DEPTH, NT, BPU_GHR_WIDTH, PAIR_ENABLE>::btb_flush_req_ref(),
             );
         }
         bind(

@@ -42,6 +42,7 @@ pub struct O3Core<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const PAIR_ENABLE: bool = false,
 > {
     pub frontend: FrontendV2<
         NT,
@@ -59,6 +60,7 @@ pub struct O3Core<
         L1_CPRED,
         L2_CPRED,
         LANES,
+        PAIR_ENABLE,
     >,
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
@@ -77,7 +79,8 @@ impl<
         const L1_CPRED: u8,
         const L2_CPRED: u8,
         const LANES: usize,
-    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>
+        const PAIR_ENABLE: bool,
+    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type FeT<
@@ -87,6 +90,7 @@ impl<
             const C1: u8,
             const C2: u8,
             const L: usize,
+            const P: bool,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -103,12 +107,13 @@ impl<
             C1,
             C2,
             L,
+            P,
         >;
         Self::build_with_config(
             sim,
             prefix,
             trap_latency,
-            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>::default_bpred_config(ipred_enabled),
+            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::default_bpred_config(ipred_enabled),
         )
     }
 
@@ -143,6 +148,7 @@ impl<
             const C1: u8,
             const C2: u8,
             const L: usize,
+            const P: bool,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -159,6 +165,7 @@ impl<
             C1,
             C2,
             L,
+            P,
         >;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
         type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
@@ -169,7 +176,7 @@ impl<
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>::build_with_preset(
+        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>::build_with_preset(
             sim,
             &format!("{prefix}_fe"),
             bpred_cfg,

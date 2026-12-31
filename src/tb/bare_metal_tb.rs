@@ -283,9 +283,10 @@ pub struct O3CoreBareMetalTb<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = 1,
+    const PAIR_ENABLE: bool = false,
 > {
     pub sim: Sim,
-    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>,
+    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>,
     pub agent: CompHandle<BareMetalAgentCL>,
     pub cfg: BareMetalConfig,
 
@@ -330,13 +331,14 @@ impl<
         const L1_CPRED: u8,
         const L2_CPRED: u8,
         const LANES: usize,
-    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES>
+        const PAIR_ENABLE: bool,
+    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE>
 {
     pub fn new_configured(cfg: BareMetalConfig) -> Self {
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES> =
+        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE> =
             O3Core::build(&mut sim, "tb_core", cfg.trap_latency, cfg.ipred_enabled);
         let agent = sim.add_named("tb_agent", BareMetalAgentCL::construct());
 
@@ -384,7 +386,7 @@ impl<
         let mut call_dcache_load_resp: Caller<LoadDCacheResp, ()> = Caller::unbound();
         let mut call_sq_store_complete: Caller<SQStoreCompleteReq, ()> = Caller::unbound();
 
-        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1>::set_pc_ref());
+        bind(&mut call_set_pc, &core.frontend.bac, BACV2::<1, PAIR_ENABLE>::set_pc_ref());
         bind(
             &mut call_icache_resp,
             &core.frontend.bridge,

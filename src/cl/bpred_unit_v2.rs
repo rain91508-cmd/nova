@@ -14,7 +14,7 @@
 //!   allocation, front history advance, L2 vetting, and mandatory L1 BTB + CPred repairs.
 
 use crate::cl::bpred_unit_v2::transport::{
-    DueWindow, Provisional, StageOneWindow, TerminalTriple,
+    DueWindow, Provisional, ProvisionalPair, StageOneWindow, TerminalTriple,
 };
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
 use crate::cl::tage_v2::{
@@ -74,6 +74,8 @@ pub enum BpuMode {
     L2TageSc,
     L2TageDual,
     L2TageScDual,
+    L2TagePaired,
+    L2TageScPaired,
 }
 
 impl BpuMode {
@@ -87,6 +89,8 @@ impl BpuMode {
             "l2-tage-sc" | "tage-sc" | "e5" => Ok(Self::L2TageSc),
             "l2-tage-dual" | "d" => Ok(Self::L2TageDual),
             "l2-tage-sc-dual" | "e5-dual" => Ok(Self::L2TageScDual),
+            "l2-tage-paired" | "paired" | "s" => Ok(Self::L2TagePaired),
+            "l2-tage-sc-paired" | "paired-sc" | "s5" => Ok(Self::L2TageScPaired),
             other => Err(format!(
                 "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, or l2-tage-sc)"
             )),
@@ -103,6 +107,8 @@ impl BpuMode {
             Self::L2TageSc => "l2-tage-sc",
             Self::L2TageDual => "l2-tage-dual",
             Self::L2TageScDual => "l2-tage-sc-dual",
+            Self::L2TagePaired => "l2-tage-paired",
+            Self::L2TageScPaired => "l2-tage-sc-paired",
         }
     }
 }
@@ -366,7 +372,55 @@ pub mod pure {
         (ft_bitmap & mask).count_ones()
     }
 
+    pub fn align_down_ft(pc: u64) -> u64 {
+        let mask = (FT_SIZE as u64).wrapping_sub(1);
+        pc & !mask
+    }
+
+    pub fn next_window_pc(prediction: super::TerminalTriple) -> u64 {
+        if prediction.terminal_idx >= 0 {
+            if let Some(target) = prediction.target {
+                return target;
+            }
+        }
+        prediction.end_pc
+    }
+
+    pub fn advance_ghr(mut ghr: u64, conditional_mask: u16, taken_mask: u16, ghr_mask: u64) -> u64 {
+        let mut cond = conditional_mask;
+        while cond != 0 {
+            let slot = cond.trailing_zeros();
+            let bit: u64 = if taken_mask.wrapping_shr(slot) & 1 != 0 { 1 } else { 0 };
+            ghr = ((ghr.wrapping_shl(1)) | bit) & ghr_mask;
+            cond &= cond.wrapping_sub(1);
+        }
+        ghr
+    }
+
+    pub fn path_advance_cond(mut p: ratchet::Bits<400>, window_base: u64, conditional_mask: u16) -> ratchet::Bits<400> {
+        let mut mask = conditional_mask;
+        while mask != 0 {
+            let s = mask.trailing_zeros() as u64;
+            let key = window_base.wrapping_add(s.wrapping_mul(2));
+            p = crate::cl::tage_v2::pure::path_push(p, key);
+            mask &= mask.wrapping_sub(1);
+        }
+        p
+    }
+
     pub fn build_tage_window_req(window_base: u64, conditional_mask: u16, ghr: u64) -> TageWindowReq {
+        build_tage_window_req_pair(window_base, conditional_mask, ghr, false, 0, 0, 0)
+    }
+
+    pub fn build_tage_window_req_pair(
+        window_base: u64,
+        conditional_mask: u16,
+        ghr: u64,
+        b_valid: bool,
+        b_window_base: u64,
+        b_conditional_mask: u16,
+        b_ghr: u64,
+    ) -> TageWindowReq {
         let mut keys = [0u64; FT_SIZE_SLOTS];
         let mut slot = 0;
         while slot < FT_SIZE_SLOTS {
@@ -382,6 +436,23 @@ pub mod pure {
             branch_count += 1;
             mask &= mask.wrapping_sub(1);
         }
+        let mut b_keys = [0u64; FT_SIZE_SLOTS];
+        let mut b_branch_keys = [0u64; FT_SIZE_SLOTS];
+        let mut b_branch_count = 0usize;
+        if b_valid {
+            let mut sb = 0;
+            while sb < FT_SIZE_SLOTS {
+                b_keys[sb] = b_window_base.wrapping_add((sb as u64).wrapping_mul(2));
+                sb += 1;
+            }
+            let mut mb = b_conditional_mask;
+            while mb != 0 && b_branch_count < FT_SIZE_SLOTS {
+                let s = mb.trailing_zeros() as usize;
+                b_branch_keys[b_branch_count] = b_keys[s];
+                b_branch_count += 1;
+                mb &= mb.wrapping_sub(1);
+            }
+        }
         TageWindowReq {
             keys,
             count: FT_SIZE_SLOTS,
@@ -390,6 +461,12 @@ pub mod pure {
             branch_keys,
             branch_count,
             ghr,
+            b_valid,
+            b_keys,
+            b_count: if b_valid { FT_SIZE_SLOTS } else { 0 },
+            b_branch_keys,
+            b_branch_count,
+            b_ghr,
         }
     }
 
@@ -451,6 +528,7 @@ pub struct BPredUnitV2CL<
     const HIST_DEPTH: usize = 32,
     const NT: usize = MAX_THREADS,
     const GHR_WIDTH: u32 = 20,
+    const PAIR_ENABLE: bool = false,
 > {
     // ANB history buffer arena + per-thread linked-list head/tail/count.
     #[state(default = [ANB_ROW_EMPTY; HIST_DEPTH])]
@@ -640,6 +718,26 @@ pub struct BPredUnitV2CL<
     #[caller]
     pub ipred_peek_lookup: Vec<Caller<IPredLookupReq, IPredLookupResp>>,
 
+    // Optional paired-mode (PAIR_ENABLE == true) Caller ports (length 1 when l2_enabled && PAIR_ENABLE).
+    #[caller]
+    pub predict_provisional_pair: Vec<Caller<(usize, ProvisionalPair), ()>>,
+    #[caller]
+    pub l2_transport_accept_pair: Vec<Caller<(StageOneWindow, Option<StageOneWindow>), ProvisionalPair>>,
+    #[caller]
+    pub l2_transport_due_b: Vec<Caller<usize, Option<StageOneWindow>>>,
+    #[caller]
+    pub l2_transport_finalize_pair: Vec<Caller<(usize, usize, usize, Option<TerminalTriple>, usize, Option<TerminalTriple>), ()>>,
+    #[caller]
+    pub l2_transport_finalize_a_retry_b: Vec<Caller<(usize, usize, usize, Option<TerminalTriple>, TerminalTriple), ()>>,
+    #[caller]
+    pub btb_window_peek: Vec<Caller<BTBFixedWindowReq, BTBFixedWindowResp<FT_SIZE_SLOTS>>>,
+    #[caller]
+    pub btb_l2_window_peek: Vec<Caller<u64, BTBWindowResp<FT_SIZE_SLOTS>>>,
+    #[caller]
+    pub cpred_batch_lookup_at_ghr: Vec<Caller<(CPredBatchLookupReq, u64), CPredBatchLookupResp>>,
+    #[caller]
+    pub tage_window_result_b: Vec<Caller<(), Option<TageWindowResult>>>,
+
     pub ipred_enabled: bool,
     pub cfg_update_btb_at_resolve: bool,
     pub l2_enabled: bool,
@@ -649,8 +747,8 @@ pub struct BPredUnitV2CL<
     pub ghr_mask: u64,
 }
 
-impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
-    BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
+impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_ENABLE: bool>
+    BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>
 {
     pub fn construct(ipred_enabled: bool) -> Self {
         Self::construct_with_config(BPredConfig {
@@ -714,14 +812,27 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
             }
             predictor.ras_peek_tos = vec![Caller::unbound()];
             predictor.ipred_peek_lookup = vec![Caller::unbound()];
+            if PAIR_ENABLE {
+                predictor.predict_provisional_pair = vec![Caller::unbound()];
+                predictor.l2_transport_accept_pair = vec![Caller::unbound()];
+                predictor.l2_transport_due_b = vec![Caller::unbound()];
+                predictor.l2_transport_finalize_pair = vec![Caller::unbound()];
+                predictor.l2_transport_finalize_a_retry_b = vec![Caller::unbound()];
+                predictor.btb_window_peek = vec![Caller::unbound()];
+                predictor.btb_l2_window_peek = vec![Caller::unbound()];
+                predictor.cpred_batch_lookup_at_ghr = vec![Caller::unbound()];
+                if cfg.cpred_l2_type == CPredEngine::Tage {
+                    predictor.tage_window_result_b = vec![Caller::unbound()];
+                }
+            }
         }
         predictor
     }
 }
 
 #[cl_impl]
-impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
-    BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>
+impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_ENABLE: bool>
+    BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>
 {
     fn l2_accept_has_room(&self) -> bool {
         let mut tid = 0;
@@ -1224,6 +1335,331 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                     l2_stalled[tid] = true;
                     continue;
                 }
+                let wb_opt = if PAIR_ENABLE {
+                    self.l2_transport_due_b[l2_port].call(tid)
+                } else {
+                    None
+                };
+                if PAIR_ENABLE && wb_opt.is_some() {
+                    let wb = wb_opt.unwrap();
+                    let need_alloc_a = anb_armed[tid] || cur_bb[tid].is_none();
+                    let need_alloc_b = w.slots_valid != 0;
+                    let rows_needed = (need_alloc_a as usize) + (need_alloc_b as usize);
+                    let mut free_a = None;
+                    let mut free_b = None;
+                    if rows_needed > 0 && total_used + rows_needed <= HIST_DEPTH {
+                        let mut i = 0;
+                        while i < HIST_DEPTH {
+                            if !rows[i].valid {
+                                if free_a.is_none() {
+                                    free_a = Some(i);
+                                    if rows_needed == 1 {
+                                        break;
+                                    }
+                                } else {
+                                    free_b = Some(i);
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                    }
+                    let pool_ready_p = (rows_needed == 0 || (rows_needed == 1 && free_a.is_some()) || (rows_needed == 2 && free_b.is_some()))
+                        && (rows_needed == 0 || (self.cpred_chkpt_alloc.rdy()
+                            && (if tage_enabled {
+                                self.cpred_chkpt_write[l2_port].rdy()
+                            } else {
+                                self.cpred_l2_chkpt_alloc[l2_port].rdy()
+                            })));
+                    if !pool_ready_p
+                        || !self.btb_fill[l2_port].rdy()
+                        || !self.cpred_fill[l2_port].rdy()
+                        || (tage_enabled && !self.tage_window_result[l2_port].rdy())
+                        || (!tage_enabled && !self.cpred_l2_window_at[l2_port].rdy())
+                    {
+                        l2_stalled[tid] = true;
+                        continue;
+                    }
+                    let (tage_res_a, tage_res_b) = if tage_enabled {
+                        let rb = match self.tage_window_result_b[l2_port].call(()) {
+                            Some(r) => r,
+                            None => TAGE_WINDOW_RESULT_EMPTY,
+                        };
+                        let ra = match self.tage_window_result[l2_port].call(()) {
+                            Some(r) => r,
+                            None => TAGE_WINDOW_RESULT_EMPTY,
+                        };
+                        (ra, rb)
+                    } else {
+                        (TAGE_WINDOW_RESULT_EMPTY, TAGE_WINDOW_RESULT_EMPTY)
+                    };
+                    // Vet lane A
+                    let (l2_counters_a, vet_a_opt) = if w.l2_window.count == 0 {
+                        (CPredWindowResp { counters: [0; FT_SIZE_SLOTS] }, None)
+                    } else {
+                        let ca = if tage_enabled {
+                            pure::tage_result_to_window_resp(&tage_res_a)
+                        } else {
+                            self.cpred_l2_window_at[l2_port].call(pure::build_cpred_window_req(
+                                w.window_base,
+                                w.history_image,
+                            ))
+                        };
+                        let va = transport::pure::vet_l2(&w, &ca, self.ipred_enabled)
+                            .expect("nonempty L2 window A must vet");
+                        (ca, Some(va))
+                    };
+                    let a_mismatch = match vet_a_opt {
+                        Some(va) => va.triple != w.provisional,
+                        None => false,
+                    };
+                    if a_mismatch {
+                        let va = vet_a_opt.unwrap();
+                        self.btb_fill[l2_port].call(w.l2_window);
+                        let mut fill_mask = va.counter_fill_slots;
+                        while fill_mask != 0 {
+                            let slot = fill_mask.trailing_zeros() as usize;
+                            let key = w.window_base.wrapping_add((slot as u64).wrapping_mul(2));
+                            if self.cpred_fill[l2_port].rdy() {
+                                self.cpred_fill[l2_port].call(CPredFillReqV2 {
+                                    key,
+                                    value: l2_counters_a.counters[slot],
+                                    ghr: w.history_image,
+                                });
+                            }
+                            fill_mask &= fill_mask.wrapping_sub(1);
+                        }
+                        self.cpred_retry_restore[l2_port].call(());
+                        if tage_enabled {
+                            if self.tage_flush_pipeline[l2_port].rdy() {
+                                self.tage_flush_pipeline[l2_port].call(());
+                            }
+                            if self.tage_retry_path[l2_port].rdy() {
+                                self.tage_retry_path[l2_port].call(());
+                            }
+                        }
+                        self.l2_transport_retry[l2_port].call((tid, due.in_flight_id, va.triple));
+                        l2_inflight[tid] = 0;
+                        l2_stalled[tid] = false;
+                        retried[tid] = true;
+                        continue;
+                    }
+                    // Vet lane B before optional A capacity refill (btb_fill is 1/cycle).
+                    let (l2_counters_b, vet_b_opt) = if wb.l2_window.count == 0 {
+                        (CPredWindowResp { counters: [0; FT_SIZE_SLOTS] }, None)
+                    } else {
+                        let cb = if tage_enabled {
+                            pure::tage_result_to_window_resp(&tage_res_b)
+                        } else {
+                            self.cpred_l2_window_at[l2_port].call(pure::build_cpred_window_req(
+                                wb.window_base,
+                                wb.history_image,
+                            ))
+                        };
+                        let vb = transport::pure::vet_l2(&wb, &cb, self.ipred_enabled)
+                            .expect("nonempty L2 window B must vet");
+                        (cb, Some(vb))
+                    };
+                    let b_mismatch = match vet_b_opt {
+                        Some(vb) => vb.triple != wb.provisional,
+                        None => false,
+                    };
+                    // Finalize lane A
+                    if !b_mismatch && vet_a_opt.is_some() && !w.l1_hit && self.btb_fill[l2_port].rdy() {
+                        self.btb_fill[l2_port].call(w.l2_window);
+                        l2_capacity_refills = l2_capacity_refills.wrapping_add(1);
+                    }
+                    let (p_before_a, _) = if tage_enabled {
+                        self.tage_checkpoint_image[l2_port].call(())
+                    } else {
+                        (ratchet::Bits::<400>::ZERO, [0; TAGE_NUM_TABLES])
+                    };
+                    let p_after_a = if tage_enabled {
+                        pure::path_advance_cond(p_before_a, w.window_base, w.conditional_mask)
+                    } else {
+                        ratchet::Bits::<400>::ZERO
+                    };
+                    let sat_a = match vet_a_opt {
+                        Some(va) => va.merged_sat_bitmap,
+                        None => w.sat_bitmap,
+                    };
+                    let row_idx_a = if need_alloc_a { free_a.unwrap() } else { cur_bb[tid].unwrap() };
+                    let row_a = if need_alloc_a {
+                        let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: w.history_image }));
+                        let l2_ckpt_idx = if tage_enabled {
+                            let mut tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(p_before_a, w.history_image as u32);
+                            if vet_a_opt.is_some() && w.provisional.terminal_idx >= 0 {
+                                let tslot = w.provisional.terminal_idx as usize;
+                                if tslot < FT_SIZE_SLOTS {
+                                    tckpt = crate::cl::tage_v2::pure::checkpoint_terminal(tckpt, tage_res_a.slots[tslot]);
+                                }
+                            }
+                            self.cpred_chkpt_write[l2_port].call((ckpt_idx.unwrap(), w.history_image, Some(tckpt)));
+                            None
+                        } else {
+                            Some(self.cpred_l2_chkpt_alloc[l2_port].call(CPredChkptAllocReq { ghr: w.history_image }))
+                        };
+                        ANBRow {
+                            valid: true, tid, ckpt_idx, l2_ckpt_idx, ras_ck: None, ind_ck: None,
+                            ft_wbase: w.window_base, ft_bitmap: w.member_prefix, sat_bitmap: sat_a, next: None,
+                        }
+                    } else {
+                        let mut r = rows[row_idx_a];
+                        r.ft_wbase = w.window_base;
+                        r.ft_bitmap = w.member_prefix;
+                        r.sat_bitmap = sat_a;
+                        r
+                    };
+                    let mut cond_a = w.conditional_mask;
+                    while cond_a != 0 {
+                        let slot = cond_a.trailing_zeros();
+                        if self.cpred_advance_front[l2_port].rdy() {
+                            self.cpred_advance_front[l2_port].call(CPredUpdateHistReqV2 {
+                                taken_bit: w.taken_mask.wrapping_shr(slot) & 1 != 0,
+                            });
+                        }
+                        cond_a &= cond_a.wrapping_sub(1);
+                    }
+                    if need_alloc_a {
+                        rows[row_idx_a] = row_a;
+                        if let Some(old_tail) = tail[tid] {
+                            rows[old_tail].next = Some(row_idx_a);
+                        } else {
+                            head[tid] = Some(row_idx_a);
+                        }
+                        tail[tid] = Some(row_idx_a);
+                        count[tid] = count[tid].wrapping_add(1);
+                        total_used = total_used.wrapping_add(1);
+                    } else {
+                        let old_next = rows[row_idx_a].next;
+                        let mut ra2 = row_a;
+                        ra2.next = old_next;
+                        rows[row_idx_a] = ra2;
+                    }
+                    cur_bb[tid] = Some(row_idx_a);
+                    anb_armed[tid] = w.slots_valid != 0;
+                    perf_pred = perf_pred.wrapping_add(1);
+                    if tage_enabled && self.tage_finalize_path[l2_port].rdy() {
+                        self.tage_finalize_path[l2_port].call(pure::build_tage_finalize_path(
+                            w.window_base,
+                            w.conditional_mask,
+                        ));
+                    }
+                    let l2_a_triple = vet_a_opt.map(|v| v.triple);
+                    if b_mismatch {
+                        let vb = vet_b_opt.unwrap();
+                        self.btb_fill[l2_port].call(wb.l2_window);
+                        let mut fill_mask = vb.counter_fill_slots;
+                        while fill_mask != 0 {
+                            let slot = fill_mask.trailing_zeros() as usize;
+                            let key = wb.window_base.wrapping_add((slot as u64).wrapping_mul(2));
+                            if self.cpred_fill[l2_port].rdy() {
+                                self.cpred_fill[l2_port].call(CPredFillReqV2 {
+                                    key,
+                                    value: l2_counters_b.counters[slot],
+                                    ghr: wb.history_image,
+                                });
+                            }
+                            fill_mask &= fill_mask.wrapping_sub(1);
+                        }
+                        self.cpred_retry_restore[l2_port].call(());
+                        if tage_enabled {
+                            if self.tage_flush_pipeline[l2_port].rdy() {
+                                self.tage_flush_pipeline[l2_port].call(());
+                            }
+                            if self.tage_retry_path[l2_port].rdy() {
+                                self.tage_retry_path[l2_port].call(());
+                            }
+                        }
+                        self.l2_transport_finalize_a_retry_b[l2_port]
+                            .call((tid, due.in_flight_id, row_idx_a, l2_a_triple, vb.triple));
+                        l2_inflight[tid] = 0;
+                        l2_stalled[tid] = false;
+                        retried[tid] = true;
+                    } else {
+                        // Finalize lane B
+                        if vet_b_opt.is_some() && !wb.l1_hit && self.btb_fill[l2_port].rdy() {
+                            self.btb_fill[l2_port].call(wb.l2_window);
+                            l2_capacity_refills = l2_capacity_refills.wrapping_add(1);
+                        }
+                        let sat_b = match vet_b_opt {
+                            Some(vb) => vb.merged_sat_bitmap,
+                            None => wb.sat_bitmap,
+                        };
+                        let row_idx_b = if need_alloc_b {
+                            if need_alloc_a { free_b.unwrap() } else { free_a.unwrap() }
+                        } else {
+                            row_idx_a
+                        };
+                        let row_b = if need_alloc_b {
+                            let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: wb.history_image }));
+                            let l2_ckpt_idx = if tage_enabled {
+                                let mut tckpt = crate::cl::tage_v2::pure::checkpoint_alloc(p_after_a, wb.history_image as u32);
+                                if vet_b_opt.is_some() && wb.provisional.terminal_idx >= 0 {
+                                    let tslot = wb.provisional.terminal_idx as usize;
+                                    if tslot < FT_SIZE_SLOTS {
+                                        tckpt = crate::cl::tage_v2::pure::checkpoint_terminal(tckpt, tage_res_b.slots[tslot]);
+                                    }
+                                }
+                                self.cpred_chkpt_write[l2_port].call((ckpt_idx.unwrap(), wb.history_image, Some(tckpt)));
+                                None
+                            } else {
+                                Some(self.cpred_l2_chkpt_alloc[l2_port].call(CPredChkptAllocReq { ghr: wb.history_image }))
+                            };
+                            ANBRow {
+                                valid: true, tid, ckpt_idx, l2_ckpt_idx, ras_ck: None, ind_ck: None,
+                                ft_wbase: wb.window_base, ft_bitmap: wb.member_prefix, sat_bitmap: sat_b, next: None,
+                            }
+                        } else {
+                            let mut r = rows[row_idx_b];
+                            r.ft_wbase = wb.window_base;
+                            r.ft_bitmap = wb.member_prefix;
+                            r.sat_bitmap = sat_b;
+                            r
+                        };
+                        let mut cond_b = wb.conditional_mask;
+                        while cond_b != 0 {
+                            let slot = cond_b.trailing_zeros();
+                            if self.cpred_advance_front[l2_port].rdy() {
+                                self.cpred_advance_front[l2_port].call(CPredUpdateHistReqV2 {
+                                    taken_bit: wb.taken_mask.wrapping_shr(slot) & 1 != 0,
+                                });
+                            }
+                            cond_b &= cond_b.wrapping_sub(1);
+                        }
+                        if need_alloc_b {
+                            rows[row_idx_b] = row_b;
+                            if let Some(old_tail) = tail[tid] {
+                                rows[old_tail].next = Some(row_idx_b);
+                            } else {
+                                head[tid] = Some(row_idx_b);
+                            }
+                            tail[tid] = Some(row_idx_b);
+                            count[tid] = count[tid].wrapping_add(1);
+                            total_used = total_used.wrapping_add(1);
+                        } else {
+                            let old_next = rows[row_idx_b].next;
+                            let mut rb2 = row_b;
+                            rb2.next = old_next;
+                            rows[row_idx_b] = rb2;
+                        }
+                        cur_bb[tid] = Some(row_idx_b);
+                        anb_armed[tid] = wb.slots_valid != 0;
+                        perf_pred = perf_pred.wrapping_add(1);
+                        if tage_enabled && self.tage_finalize_path[l2_port].rdy() {
+                            self.tage_finalize_path[l2_port].call(pure::build_tage_finalize_path(
+                                wb.window_base,
+                                wb.conditional_mask,
+                            ));
+                        }
+                        let l2_b_triple = vet_b_opt.map(|v| v.triple);
+                        self.l2_transport_finalize_pair[l2_port]
+                            .call((tid, due.in_flight_id, row_idx_a, l2_a_triple, row_idx_b, l2_b_triple));
+                        l2_inflight[tid] = l2_inflight[tid].wrapping_sub(1);
+                        l2_stalled[tid] = false;
+                    }
+                    continue;
+                }
 
                 let need_alloc = anb_armed[tid] || cur_bb[tid].is_none();
                 let mut free_row = None;
@@ -1723,20 +2159,136 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32>
                         terminal_br_type,
                         l2_window,
                     };
-                    if tage_enabled && !voided[tid] && !retried[tid]
-                        && self.tage_window_at[l2_port].rdy()
-                    {
-                        self.tage_window_at[l2_port].call(pure::build_tage_window_req(
-                            req.window_base,
-                            selection.conditional_mask,
+                    if PAIR_ENABLE {
+                        let ghr_after_a = pure::advance_ghr(
                             history_image,
-                        ));
+                            selection.conditional_mask,
+                            selection.taken_mask,
+                            self.ghr_mask,
+                        );
+                        let can_pair_b = !req.suppress_start
+                            && !terminal_is_return
+                            && !selected_indirect
+                            && !terminal_is_call;
+                        let mut stage1_b_opt: Option<StageOneWindow> = None;
+                        if can_pair_b {
+                            let start_pc_b = pure::next_window_pc(provisional);
+                            let wbase_b = pure::align_down_ft(start_pc_b);
+                            let l1_win_b = self.btb_window_peek[l2_port].call(BTBFixedWindowReq {
+                                start_pc: start_pc_b,
+                                suppress_start: false,
+                            });
+                            let l2_win_b = self.btb_l2_window_peek[l2_port].call(start_pc_b);
+                            let lookup_resp_b = self.cpred_batch_lookup_at_ghr[l2_port]
+                                .call((pure::build_cpred_lookup(wbase_b), ghr_after_a));
+                            let selection_b = pure::select_slots(&l1_win_b, lookup_resp_b);
+                            let term_b = selection_b.terminal_idx;
+                            let mut prov_b = TerminalTriple {
+                                terminal_idx: -1,
+                                end_pc: wbase_b.wrapping_add(FT_SIZE as u64),
+                                target: None,
+                            };
+                            let mut b_needs_scalar = false;
+                            let mut b_br_type = BranchType::NoBranch;
+                            if term_b >= 0 {
+                                let slot_b = term_b as usize;
+                                let rec_b = l1_win_b.records[slot_b];
+                                let key_b = wbase_b.wrapping_add((slot_b as u64).wrapping_mul(2));
+                                let is_ret_b = rec_b.is_return || rec_b.br_type == BranchType::Return;
+                                let is_ind_b = rec_b.is_indirect || pure::is_indirect_class(rec_b.br_type);
+                                let is_call_b = rec_b.is_call
+                                    || rec_b.br_type == BranchType::CallDirect
+                                    || rec_b.br_type == BranchType::CallIndirect;
+                                if is_ret_b || is_ind_b || is_call_b {
+                                    b_needs_scalar = true;
+                                } else if crate::cl::btb_bank_v2::pure::wants_slot(
+                                    rec_b.br_type,
+                                    rec_b.is_call,
+                                    rec_b.is_return,
+                                    rec_b.is_indirect,
+                                ) {
+                                    prov_b = TerminalTriple {
+                                        terminal_idx: term_b,
+                                        end_pc: key_b.wrapping_add(2),
+                                        target: Some(rec_b.target),
+                                    };
+                                    b_br_type = rec_b.br_type;
+                                }
+                            }
+                            if !b_needs_scalar {
+                                if !voided[tid] && !retried[tid] {
+                                    let mut cond_b = selection_b.conditional_mask;
+                                    while cond_b != 0 {
+                                        let slot = cond_b.trailing_zeros();
+                                        if self.cpred_update_hist.rdy() {
+                                            self.cpred_update_hist.call(CPredUpdateHistReqV2 {
+                                                taken_bit: selection_b.taken_mask.wrapping_shr(slot) & 1 != 0,
+                                            });
+                                        }
+                                        cond_b &= cond_b.wrapping_sub(1);
+                                    }
+                                }
+                                stage1_b_opt = Some(StageOneWindow {
+                                    tid,
+                                    start_pc: start_pc_b,
+                                    window_base: wbase_b,
+                                    suppress_start: false,
+                                    history_image: ghr_after_a,
+                                    saved_tos,
+                                    selected_slot: prov_b.terminal_idx,
+                                    selected_indirect: false,
+                                    provisional: prov_b,
+                                    l1_hit: l1_win_b.hit,
+                                    slots_valid: l1_win_b.slots_valid,
+                                    member_prefix: selection_b.member_prefix,
+                                    conditional_mask: selection_b.conditional_mask,
+                                    taken_mask: selection_b.taken_mask,
+                                    sat_bitmap: selection_b.sat_bitmap,
+                                    terminal_is_call: false,
+                                    terminal_is_return: false,
+                                    terminal_br_type: b_br_type,
+                                    l2_window: l2_win_b,
+                                });
+                            }
+                        }
+                        if tage_enabled && !voided[tid] && !retried[tid]
+                            && self.tage_window_at[l2_port].rdy()
+                        {
+                            let (bv, bw, bcm, bghr) = match stage1_b_opt {
+                                Some(sb) => (true, sb.window_base, sb.conditional_mask, sb.history_image),
+                                None => (false, 0, 0, 0),
+                            };
+                            self.tage_window_at[l2_port].call(pure::build_tage_window_req_pair(
+                                req.window_base,
+                                selection.conditional_mask,
+                                history_image,
+                                bv,
+                                bw,
+                                bcm,
+                                bghr,
+                            ));
+                        }
+                        let prov_pair = self.l2_transport_accept_pair[l2_port].call((stage1, stage1_b_opt));
+                        if !voided[tid] && !retried[tid] {
+                            l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
+                        }
+                        self.predict_provisional_pair[l2_port].call((tid, prov_pair));
+                    } else {
+                        if tage_enabled && !voided[tid] && !retried[tid]
+                            && self.tage_window_at[l2_port].rdy()
+                        {
+                            self.tage_window_at[l2_port].call(pure::build_tage_window_req(
+                                req.window_base,
+                                selection.conditional_mask,
+                                history_image,
+                            ));
+                        }
+                        let prov = self.l2_transport_accept[l2_port].call(stage1);
+                        if !voided[tid] && !retried[tid] {
+                            l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
+                        }
+                        self.predict_provisional[l2_port].call((tid, prov));
                     }
-                    let prov = self.l2_transport_accept[l2_port].call(stage1);
-                    if !voided[tid] && !retried[tid] {
-                        l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
-                    }
-                    self.predict_provisional[l2_port].call((tid, prov));
                 }
             }
         } else if let Some(req) = self.pending_predict_req.try_consume() {

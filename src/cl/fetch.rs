@@ -574,7 +574,7 @@ pub struct FetchCL<
     #[caller]
     pub ftq_peek_confirmed_head: Caller<usize, FTQConfirmedHeadView>,
     #[caller]
-    pub ftq_removed_tokens: Caller<(), ([FtToken; 8], usize)>,
+    pub ftq_removed_tokens: Caller<(), ([FtToken; 16], usize)>,
     #[caller]
     pub ftq_peek_valid: Caller<usize, bool>,
     #[caller]

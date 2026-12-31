@@ -68,6 +68,15 @@ pub struct Provisional {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct ProvisionalPair {
+    pub a: Provisional,
+    pub b_valid: bool,
+    pub b_start_pc: u64,
+    pub b_window_base: u64,
+    pub b_prediction: TerminalTriple,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WindowRetry {
     pub in_flight_id: usize,
     pub window_base: u64,
@@ -185,16 +194,26 @@ pub mod pure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct Finalize {
     entry: FinalizedWindow,
+    entry_b: Option<FinalizedWindow>,
     abstained: bool,
+    abstained_b: bool,
+    retry_b: Option<WindowRetry>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct Slot {
     age: u8,
     window: StageOneWindow,
+    window_b: StageOneWindow,
+    has_b: bool,
 }
 
-const EMPTY_SLOT: Slot = Slot { age: 0, window: EMPTY_WINDOW };
+const EMPTY_SLOT: Slot = Slot {
+    age: 0,
+    window: EMPTY_WINDOW,
+    window_b: EMPTY_WINDOW,
+    has_b: false,
+};
 
 /// The BPU supplies pool and FTQ readiness before retiring a due head.
 /// The held finalized record is independent of the provisional ring.
@@ -209,6 +228,8 @@ pub struct WindowTransport<const NT: usize, const LATENCY: usize> {
     #[state(default = [None; NT])]
     finalized: [Option<FinalizedWindow>; NT],
     #[state(default = [None; NT])]
+    finalized_b: [Option<FinalizedWindow>; NT],
+    #[state(default = [None; NT])]
     retry: [Option<WindowRetry>; NT],
     #[probe(state, layer = "perf", default = 0)]
     pub finalize_count: ProbeState<u64>,
@@ -221,6 +242,8 @@ pub struct WindowTransport<const NT: usize, const LATENCY: usize> {
 
     #[pending]
     issue: Pending<StageOneWindow>,
+    #[pending]
+    issue_b: Pending<StageOneWindow>,
     #[pending]
     finish: Pending<Finalize>,
     #[pending]
@@ -280,12 +303,59 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         }
     }
 
+    #[callee(rdy = !self.issue.valid()
+        && self.has_slot_room()
+        && self.taken_retry.len() >= self.retry_count())]
+    pub fn accept_pair(&mut self, req: (StageOneWindow, Option<StageOneWindow>)) -> ProvisionalPair {
+        let (window, window_b) = req;
+        let tid = window.tid;
+        let in_flight_id = self.head[tid].wrapping_add(self.count[tid]) % LATENCY;
+        self.issue.set(window);
+        if let Some(wb) = window_b {
+            self.issue_b.set(wb);
+            ProvisionalPair {
+                a: Provisional {
+                    in_flight_id,
+                    window_base: window.window_base,
+                    prediction: window.provisional,
+                },
+                b_valid: true,
+                b_start_pc: wb.start_pc,
+                b_window_base: wb.window_base,
+                b_prediction: wb.provisional,
+            }
+        } else {
+            ProvisionalPair {
+                a: Provisional {
+                    in_flight_id,
+                    window_base: window.window_base,
+                    prediction: window.provisional,
+                },
+                b_valid: false,
+                b_start_pc: 0,
+                b_window_base: 0,
+                b_prediction: TerminalTriple { terminal_idx: -1, end_pc: 0, target: None },
+            }
+        }
+    }
+
     #[callee]
     pub fn due_head(&self, tid: usize) -> Option<DueWindow> {
         let in_flight_id = self.head[tid];
         let slot = self.slots[tid][in_flight_id];
         if self.count[tid] > 0 && (slot.age as usize).wrapping_add(1) >= LATENCY {
             Some(DueWindow { in_flight_id, window: slot.window })
+        } else {
+            None
+        }
+    }
+
+    #[callee]
+    pub fn due_head_b(&self, tid: usize) -> Option<StageOneWindow> {
+        let in_flight_id = self.head[tid];
+        let slot = self.slots[tid][in_flight_id];
+        if self.count[tid] > 0 && (slot.age as usize).wrapping_add(1) >= LATENCY && slot.has_b {
+            Some(slot.window_b)
         } else {
             None
         }
@@ -325,7 +395,92 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
             slots_valid: slot.window.slots_valid,
             is_branch: slot.window.slots_valid != 0,
         };
-        self.finish.set(Finalize { entry, abstained: l2.is_none() });
+        self.finish.set(Finalize {
+            entry,
+            entry_b: None,
+            abstained: l2.is_none(),
+            abstained_b: false,
+            retry_b: None,
+        });
+    }
+
+    /// Finalize both A and B lanes of a paired group in one cycle.
+    #[callee]
+    pub fn finalize_pair(
+        &mut self,
+        req: (usize, usize, usize, Option<TerminalTriple>, usize, Option<TerminalTriple>),
+    ) {
+        let (tid, in_flight_id, bb_idx_a, l2_a, bb_idx_b, l2_b) = req;
+        assert!(self.count[tid] > 0 && self.head[tid] == in_flight_id);
+        let slot = self.slots[tid][in_flight_id];
+        assert!(slot.has_b && (slot.age as usize).wrapping_add(1) >= LATENCY);
+        let replacing = self.taken_finalized.valid() && self.taken_finalized.peek() == tid;
+        assert!(self.finalized[tid].is_none() || replacing);
+        if let Some(triple) = l2_a {
+            assert!(triple == slot.window.provisional);
+        }
+        if let Some(triple) = l2_b {
+            assert!(triple == slot.window_b.provisional);
+        }
+        let entry = FinalizedWindow {
+            tid,
+            bb_idx: bb_idx_a,
+            start_pc: slot.window.start_pc,
+            window_base: slot.window.window_base,
+            prediction: slot.window.provisional,
+            slots_valid: slot.window.slots_valid,
+            is_branch: slot.window.slots_valid != 0,
+        };
+        let entry_b = FinalizedWindow {
+            tid,
+            bb_idx: bb_idx_b,
+            start_pc: slot.window_b.start_pc,
+            window_base: slot.window_b.window_base,
+            prediction: slot.window_b.provisional,
+            slots_valid: slot.window_b.slots_valid,
+            is_branch: slot.window_b.slots_valid != 0,
+        };
+        self.finish.set(Finalize {
+            entry,
+            entry_b: Some(entry_b),
+            abstained: l2_a.is_none(),
+            abstained_b: l2_b.is_none(),
+            retry_b: None,
+        });
+    }
+
+    /// Finalize lane A and trigger a retry starting at lane B (after B L1 repairs).
+    #[callee]
+    pub fn finalize_a_retry_b(
+        &mut self,
+        req: (usize, usize, usize, Option<TerminalTriple>, TerminalTriple),
+    ) {
+        let (tid, in_flight_id, bb_idx_a, l2_a, l2_b) = req;
+        assert!(self.count[tid] > 0 && self.head[tid] == in_flight_id);
+        let slot = self.slots[tid][in_flight_id];
+        assert!(slot.has_b && (slot.age as usize).wrapping_add(1) >= LATENCY);
+        let replacing = self.taken_finalized.valid() && self.taken_finalized.peek() == tid;
+        assert!(self.finalized[tid].is_none() || replacing);
+        assert!(slot.window_b.l2_window.count != 0 && slot.window_b.provisional != l2_b);
+        let entry = FinalizedWindow {
+            tid,
+            bb_idx: bb_idx_a,
+            start_pc: slot.window.start_pc,
+            window_base: slot.window.window_base,
+            prediction: slot.window.provisional,
+            slots_valid: slot.window.slots_valid,
+            is_branch: slot.window.slots_valid != 0,
+        };
+        self.finish.set(Finalize {
+            entry,
+            entry_b: None,
+            abstained: l2_a.is_none(),
+            abstained_b: false,
+            retry_b: Some(WindowRetry {
+                in_flight_id,
+                window_base: slot.window_b.window_base,
+            }),
+        });
     }
 
     /// The caller offers this transition after accepting both repair writes.
@@ -341,6 +496,11 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
     #[callee]
     pub fn finalized_record(&self, tid: usize) -> Option<FinalizedWindow> {
         self.finalized[tid]
+    }
+
+    #[callee]
+    pub fn finalized_record_b(&self, tid: usize) -> Option<FinalizedWindow> {
+        self.finalized_b[tid]
     }
 
     #[callee(rdy = !self.taken_finalized.valid())]
@@ -371,6 +531,7 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         }
         if let Some(tid) = self.taken_finalized.try_consume() {
             self.finalized[tid] = None;
+            self.finalized_b[tid] = None;
         }
         for rtid in self.taken_retry.drain() {
             self.retry[rtid] = None;
@@ -381,6 +542,7 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
             if void[tid] {
                 self.count[tid] = 0;
                 self.finalized[tid] = None;
+                self.finalized_b[tid] = None;
                 // BAC still accounts for a superseded retry notice.
             } else {
                 let mut offset = 0;
@@ -396,11 +558,16 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
             tid += 1;
         }
 
+        let issued_b = self.issue_b.try_consume();
         if let Some(window) = self.issue.try_consume() {
             let tid = window.tid;
             if !void[tid] {
                 let index = self.head[tid].wrapping_add(self.count[tid]) % LATENCY;
-                self.slots[tid][index] = Slot { age: 1, window };
+                let (window_b, has_b) = match issued_b {
+                    Some(wb) => (wb, true),
+                    None => (EMPTY_WINDOW, false),
+                };
+                self.slots[tid][index] = Slot { age: 1, window, window_b, has_b };
                 self.count[tid] = self.count[tid].wrapping_add(1);
             }
         }
@@ -411,14 +578,30 @@ impl<const NT: usize, const LATENCY: usize> WindowTransport<NT, LATENCY> {
         if let Some(fin) = self.finish.try_consume() {
             let tid = fin.entry.tid;
             if !void[tid] {
-                self.head[tid] = self.head[tid].wrapping_add(1) % LATENCY;
-                self.count[tid] = self.count[tid].wrapping_sub(1);
                 self.finalized[tid] = Some(fin.entry);
+                self.finalized_b[tid] = fin.entry_b;
                 probe!(self.finalize_count += 1);
                 if fin.abstained {
                     probe!(self.l2_abstain_fallback += 1);
                 } else {
                     probe!(self.triple_compared += 1);
+                }
+                if fin.entry_b.is_some() {
+                    probe!(self.finalize_count += 1);
+                    if fin.abstained_b {
+                        probe!(self.l2_abstain_fallback += 1);
+                    } else {
+                        probe!(self.triple_compared += 1);
+                    }
+                }
+                if let Some(rb) = fin.retry_b {
+                    self.retry[tid] = Some(rb);
+                    self.count[tid] = 0;
+                    probe!(self.triple_compared += 1);
+                    probe!(self.retry_total += 1);
+                } else {
+                    self.head[tid] = self.head[tid].wrapping_add(1) % LATENCY;
+                    self.count[tid] = self.count[tid].wrapping_sub(1);
                 }
             }
         }

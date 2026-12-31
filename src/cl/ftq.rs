@@ -341,8 +341,8 @@ pub struct FTQ<
     pub sq_flush_seq: [u64; NUM_THREADS],
 
     // Phase 1H: tokens removed by the most recent provisional cut (Fetch notification).
-    #[state(default = [FT_TOKEN_EMPTY; 8])]
-    pub last_removed_tokens: [FtToken; 8],
+    #[state(default = [FT_TOKEN_EMPTY; 16])]
+    pub last_removed_tokens: [FtToken; 16],
     #[state(default = 0)]
     pub last_removed_count: usize,
 
@@ -590,7 +590,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
 
     /// Tokens removed by `override_ft` or `retry_ft` on the previous commit edge.
     #[callee]
-    pub fn get_removed_tokens(&self) -> ([FtToken; 8], usize) {
+    pub fn get_removed_tokens(&self) -> ([FtToken; 16], usize) {
         (self.last_removed_tokens, self.last_removed_count)
     }
 
@@ -818,12 +818,12 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
             }
             self.free_head = Some(0);
             self.free_count = ENTRIES;
-            self.last_removed_tokens = [FT_TOKEN_EMPTY; 8];
+            self.last_removed_tokens = [FT_TOKEN_EMPTY; 16];
             self.last_removed_count = 0;
             self.boot = false;
         }
 
-        self.last_removed_tokens = [FT_TOKEN_EMPTY; 8];
+        self.last_removed_tokens = [FT_TOKEN_EMPTY; 16];
         self.last_removed_count = 0;
 
         // 1. Control signals: squash & reset_state.
@@ -963,7 +963,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
                     let mut ch = start_h;
                     while ch < e_cnt {
                         if pure::lane_live(&self.entries[slot_idx], ch) {
-                            if self.last_removed_count < 8 {
+                            if self.last_removed_count < 16 {
                                 self.last_removed_tokens[self.last_removed_count] =
                                     self.entries[slot_idx].tokens[ch];
                                 self.last_removed_count = self.last_removed_count.wrapping_add(1);
@@ -984,7 +984,7 @@ impl<const ENTRIES: usize, const NUM_THREADS: usize, const LANES: usize>
                         let ye = self.entries[yi];
                         let mut yh = 0usize;
                         while yh < ye.count {
-                            if pure::lane_live(&ye, yh) && self.last_removed_count < 8 {
+                            if pure::lane_live(&ye, yh) && self.last_removed_count < 16 {
                                 self.last_removed_tokens[self.last_removed_count] = ye.tokens[yh];
                                 self.last_removed_count = self.last_removed_count.wrapping_add(1);
                             }

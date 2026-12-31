@@ -576,6 +576,12 @@ fn test_tage_v2_train_d6_uroom_and_atomic_refusal() {
             branch_keys: [0; FT_SIZE_SLOTS],
             branch_count: 0,
             ghr: 0,
+            b_valid: false,
+            b_keys: [0; FT_SIZE_SLOTS],
+            b_count: 0,
+            b_branch_keys: [0; FT_SIZE_SLOTS],
+            b_branch_count: 0,
+            b_ghr: 0,
         });
     });
     sim.tick(); // stage1_valid = true (stage-2 will read on next commit)
@@ -685,6 +691,12 @@ fn test_tage_v2_4stage_pipeline_and_path_ownership() {
             branch_keys: bkeys,
             branch_count: 2,
             ghr: 0,
+            b_valid: false,
+            b_keys: [0; FT_SIZE_SLOTS],
+            b_count: 0,
+            b_branch_keys: [0; FT_SIZE_SLOTS],
+            b_branch_count: 0,
+            b_ghr: 0,
         });
     });
     // Cycle 1 commit: stage1 accepts + lookahead advances; front untouched!
@@ -824,6 +836,12 @@ fn tage_v2_sc_5stage_flips_weak_provider_and_trains_sc_tables() {
             branch_keys: [0; FT_SIZE_SLOTS],
             branch_count: 0,
             ghr,
+            b_valid: false,
+            b_keys: [0; FT_SIZE_SLOTS],
+            b_count: 0,
+            b_branch_keys: [0; FT_SIZE_SLOTS],
+            b_branch_count: 0,
+            b_ghr: 0,
         });
     });
     // After S1, S2, S3 (3 ticks), stage4 is not ready yet; after 4th tick (S4), result is ready!
