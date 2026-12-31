@@ -25,12 +25,10 @@
 //!   (`dr_valid = false`).
 
 use crate::cl::params::{MAX_THREADS, MAX_WIDTH, NUM_ARCH_INT_REGS};
-use crate::cl::trace_cache::{DecodedTraceEntry, DecodedTraceLookupResp};
 use crate::cl::types::{
     BranchType, DecodeBackwardCtrl, DecodeBPUCorrectionReq, DecodeDrainSelReq,
     DecodeRenamePopReq, DecodeRenamePopResp, DecodeSquashToFetchReq, DecodeToRenameReq,
     DynInstDecodeRename, DynInstFetchDecode, FetchToDecodeReq, DYN_INST_DR_EMPTY,
-    OPCLASS_SIMD_ADD, OPCLASS_VECTOR_CONFIG,
     DYN_INST_FD_EMPTY,
 };
 use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, ProbeState, ProbeVal};
@@ -1397,10 +1395,7 @@ pub struct DecodeCL<
     pub fetch_tid_not_empty: Caller<usize, bool>,
     #[caller]
     pub csr_read: Caller<(usize, u32), u64>,
-    #[caller]
-    pub decoded_trace_lookup: Vec<Caller<(u64, u32), DecodedTraceLookupResp>>,
-    #[caller]
-    pub decoded_trace_install: Vec<Caller<DecodedTraceEntry, ()>>,
+
 
     // Construct-time config.
     pub num_arch_int_regs: usize,
@@ -1418,12 +1413,7 @@ impl<
     pub fn construct(num_arch_int_regs: usize) -> Self {
         assert!(NT >= 1 && W >= 1 && ORD_DECODE_W >= 1 && ORD_DECODE_W <= W && PB_CAP >= W && DR_CAP >= W);
         assert!(num_arch_int_regs == 16 || num_arch_int_regs == 32);
-        let mut d = Self::cl_new(num_arch_int_regs);
-        if TRACE_ENABLE {
-            d.decoded_trace_lookup = vec![Caller::unbound()];
-            d.decoded_trace_install = vec![Caller::unbound()];
-        }
-        d
+        Self::cl_new(num_arch_int_regs)
     }
 
     pub fn construct_default() -> Self {
@@ -1606,140 +1596,13 @@ impl<
             let mut count = 0usize;
             let mut ord_decoded = 0usize;
             let mut step = 0;
-            let tc_port = 0usize;
             while step < W && count < W && dr_count[sel] < DR_CAP {
-                // FE-8: Decoded trace bypass (skips ordinary populate_d_fields AND ORD_DECODE_W cap).
-                if TRACE_ENABLE && !next_split_active[sel] && pb_count[sel] > 0 {
-                    let peek_idx = pb_head[sel];
-                    let raw_peek = pb_data[sel][peek_idx];
-                    if raw_peek.fault == 0 {
-                        let lk = self.decoded_trace_lookup[tc_port]
-                            .call((raw_peek.pc, raw_peek.static_opcode));
-                        if lk.hit {
-                            pb_head[sel] = pb_head[sel].wrapping_add(1) % PB_CAP;
-                            pb_count[sel] = pb_count[sel].wrapping_sub(1);
-                            step += 1;
-                            let te = lk.entry;
-                            let mut dr_inst = te.dr_template;
-                            dr_inst.seqnum = raw_peek.seqnum.wrapping_add(next_uop_seq_offset[sel]);
-                            dr_inst.tid = raw_peek.tid;
-                            dr_inst.pred_pc = raw_peek.pred_pc;
-                            dr_inst.pred_taken = raw_peek.pred_taken;
-                            dr_inst.bb_idx = raw_peek.bb_idx;
-                            dr_inst.fetch_tick = raw_peek.fetch_tick;
-
-                            // ADR-0052 D16 continuity check on bypassed template.
-                            if next_cont_valid[sel] {
-                                let expected_next = if next_cont_pred_taken[sel] {
-                                    next_cont_pred_pc[sel]
-                                } else {
-                                    next_cont_pc[sel].wrapping_add(next_cont_size[sel] as u64)
-                                };
-                                if dr_inst.pc != expected_next {
-                                    squash_req = DecodeSquashToFetchReq {
-                                        valid: true,
-                                        next_pc: expected_next,
-                                        seqnum: raw_peek.seqnum,
-                                        tid: sel,
-                                    };
-                                    bpu_req = DecodeBPUCorrectionReq {
-                                        squash: true,
-                                        branch_mispredict: false,
-                                        branch_taken: dr_inst.pred_taken || dr_inst.is_uncond,
-                                        tid: sel,
-                                        bb_idx: dr_inst.bb_idx,
-                                        next_pc: expected_next,
-                                        pc: dr_inst.pc,
-                                        branch_type: dr_inst.branch_type,
-                                        is_uncond: dr_inst.is_uncond,
-                                        inst_size: if dr_inst.inst_size == 2 { 0 } else { 1 },
-                                    };
-                                    next_status[sel] = DECODE_SQUASHING;
-                                    pb_head[sel] = 0;
-                                    pb_count[sel] = 0;
-                                    add_continuity_squashes = add_continuity_squashes.wrapping_add(1);
-                                    break;
-                                }
-                            }
-                            // Early mispredict check on cached control metadata.
-                            let mut early_misp_t = false;
-                            if dr_inst.pred_taken && !te.is_ctrl {
-                                let corr = dr_inst.pc.wrapping_add(dr_inst.inst_size as u64);
-                                squash_req = DecodeSquashToFetchReq {
-                                    valid: true,
-                                    next_pc: corr,
-                                    seqnum: raw_peek.seqnum,
-                                    tid: sel,
-                                };
-                                bpu_req = DecodeBPUCorrectionReq {
-                                    squash: true,
-                                    branch_mispredict: false,
-                                    branch_taken: dr_inst.pred_taken || dr_inst.is_uncond,
-                                    tid: sel,
-                                    bb_idx: dr_inst.bb_idx,
-                                    next_pc: corr,
-                                    pc: dr_inst.pc,
-                                    branch_type: dr_inst.branch_type,
-                                    is_uncond: dr_inst.is_uncond,
-                                    inst_size: if dr_inst.inst_size == 2 { 0 } else { 1 },
-                                };
-                                next_status[sel] = DECODE_SQUASHING;
-                                pb_head[sel] = 0;
-                                pb_count[sel] = 0;
-                                early_misp_t = true;
-                            } else if te.is_direct_control
-                                && (te.is_uncond_control || dr_inst.pred_taken)
-                                && te.direct_target_valid
-                            {
-                                let uncond_flush = te.is_uncond_control && !dr_inst.pred_taken;
-                                if te.direct_target != dr_inst.pred_pc || uncond_flush {
-                                    squash_req = DecodeSquashToFetchReq {
-                                        valid: true,
-                                        next_pc: te.direct_target,
-                                        seqnum: raw_peek.seqnum,
-                                        tid: sel,
-                                    };
-                                    bpu_req = DecodeBPUCorrectionReq {
-                                        squash: true,
-                                        branch_mispredict: true,
-                                        branch_taken: dr_inst.pred_taken || dr_inst.is_uncond,
-                                        tid: sel,
-                                        bb_idx: dr_inst.bb_idx,
-                                        next_pc: te.direct_target,
-                                        pc: dr_inst.pc,
-                                        branch_type: dr_inst.branch_type,
-                                        is_uncond: dr_inst.is_uncond,
-                                        inst_size: if dr_inst.inst_size == 2 { 0 } else { 1 },
-                                    };
-                                    next_status[sel] = DECODE_SQUASHING;
-                                    pb_head[sel] = 0;
-                                    pb_count[sel] = 0;
-                                    early_misp_t = true;
-                                }
-                            }
-                            let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
-                            dr_data[sel][tail] = dr_inst;
-                            dr_count[sel] = dr_count[sel].wrapping_add(1);
-                            count = count.wrapping_add(1);
-                            if early_misp_t {
-                                break;
-                            }
-                            if te.is_true_nop {
-                                next_cont_valid[sel] = false;
-                            } else {
-                                next_cont_pc[sel] = dr_inst.pc;
-                                next_cont_size[sel] = dr_inst.inst_size;
-                                next_cont_pred_taken[sel] = dr_inst.pred_taken;
-                                next_cont_pred_pc[sel] = dr_inst.pred_pc;
-                                next_cont_valid[sel] = true;
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // Ordinary decode width limit (W8/T8 = 8, W4/T4 = 4).
-                if ord_decoded >= ORD_DECODE_W {
+                // FE-8: trace-delivered instructions bypass the ORD_DECODE_W cap (up to W=8/cycle in T4/T8).
+                let next_from_trace = TRACE_ENABLE
+                    && !next_split_active[sel]
+                    && pb_count[sel] > 0
+                    && pb_data[sel][pb_head[sel]].from_trace;
+                if !next_from_trace && ord_decoded >= ORD_DECODE_W {
                     break;
                 }
                 let (raw_inst, cur_uop_idx_init, cur_uop_count_init, cur_split_mode_init) =
@@ -1761,7 +1624,9 @@ impl<
                         (r, 0u8, 1u8, 0u8)
                     };
                 step += 1;
-                ord_decoded = ord_decoded.wrapping_add(1);
+                if !next_from_trace {
+                    ord_decoded = ord_decoded.wrapping_add(1);
+                }
 
                 let mach = raw_inst.static_opcode;
                 let (inst, flags_opt) = pure::populate_d_fields(raw_inst, self.num_arch_int_regs);
@@ -2312,44 +2177,6 @@ impl<
                     dr_inst.is_nop = true;
                 }
                 if dr_count[sel] < DR_CAP {
-                    if TRACE_ENABLE
-                        && cur_uop_count == 1
-                        && !next_split_active[sel]
-                        && inst.fault == 0
-                        && dr_inst.op_class != OPCLASS_SIMD_ADD
-                        && dr_inst.op_class != OPCLASS_VECTOR_CONFIG
-                        && !dr_inst.vec_uop.isvec
-                        && self.decoded_trace_install[tc_port].rdy()
-                    {
-                        let (is_ctrl, is_direct_control, is_uncond_control, direct_target, direct_target_valid) =
-                            match flags_opt {
-                                Some(fl) => {
-                                    let ic = fl.is_cond_control || fl.is_uncond_control || fl.is_branch;
-                                    let (dt, dtv) = if fl.is_direct_control {
-                                        match pure::compute_branch_target(inst.pc, &fl, mach) {
-                                            Some(t) => (t, true),
-                                            None => (0, false),
-                                        }
-                                    } else {
-                                        (0, false)
-                                    };
-                                    (ic, fl.is_direct_control, fl.is_uncond_control, dt, dtv)
-                                }
-                                None => (false, false, false, 0, false),
-                            };
-                        self.decoded_trace_install[tc_port].call(DecodedTraceEntry {
-                            valid: true,
-                            pc: inst.pc,
-                            mach,
-                            is_true_nop,
-                            is_ctrl,
-                            is_direct_control,
-                            is_uncond_control,
-                            direct_target,
-                            direct_target_valid,
-                            dr_template: dr_inst,
-                        });
-                    }
                     let tail = dr_head[sel].wrapping_add(dr_count[sel]) % DR_CAP;
                     dr_data[sel][tail] = dr_inst;
                     dr_count[sel] = dr_count[sel].wrapping_add(1);

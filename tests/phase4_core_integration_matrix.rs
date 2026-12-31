@@ -420,7 +420,8 @@ fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
         );
         assert_eq!(core.trace_cfg, FrontendTraceConfig::preset(preset));
         assert_eq!(core.frontend.trace_cfg, FrontendTraceConfig::preset(preset));
-        assert!(core.frontend.live_trace.is_none());
+        assert!(core.frontend.trace_dir.is_none());
+        assert!(core.frontend.trace_buf.is_none());
     }
 
     // Verify full live T8 core elaborates with paired frontend, 16-entry FTQ, and live trace cache.
@@ -437,7 +438,10 @@ fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
         bpred_t8,
         FrontendBuildPreset::T8,
     );
-    assert!(core_t8.frontend.live_trace.is_some());
+    assert!(core_t8.frontend.trace_dir.is_some());
+    assert!(core_t8.frontend.trace_buf.is_some());
+    assert!(core_t8.frontend.trace_cache.is_some());
+    assert!(core_t8.frontend.delivery_q.is_some());
     assert!(core_t8.control.trace_builder.is_some(), "T8 O3Core must wire live TraceBuilderCL");
     assert_eq!(core_t8.trace_cfg, FrontendTraceConfig::preset(FrontendBuildPreset::T8));
 }

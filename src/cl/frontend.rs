@@ -41,7 +41,7 @@ use crate::cl::params::{
 use crate::cl::ras::RAS;
 use crate::cl::tage_v2::{TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
 use crate::cl::trace_buffer::TraceBufferCL;
-use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL, TraceCacheCL};
+use crate::cl::trace_cache::TraceCacheCL;
 use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::trace_confidence::TraceConfidenceCL;
 use crate::cl::types::{
@@ -365,8 +365,6 @@ pub struct FrontendV2<
     pub ipred: CompHandle<SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, NT, HIST_DEPTH>>,
     pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
     pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>>,
-    pub live_trace: Option<CompHandle<LiveTraceCacheCL<32, 4>>>,
-    pub decoded_trace: Option<CompHandle<DecodedTraceCacheCL<64, 4>>>,
     pub trace_dir: Option<CompHandle<TraceDirectoryCL<128, 4, 4, 2>>>,
     pub trace_buf: Option<CompHandle<TraceBufferCL<128, 4, NT>>>,
     pub trace_cache: Option<CompHandle<TraceCacheCL<NT>>>,
@@ -602,9 +600,7 @@ impl<
             &format!("{prefix}_fetch"),
             FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::construct(),
         );
-        let (live_trace, decoded_trace, trace_dir, trace_buf, trace_cache, decode_split, decode_arb, delivery_q, tct) = if TRACE_ENABLE {
-            let lt = sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct());
-            let dt = sim.add_named(&format!("{prefix}_decoded_trace"), DecodedTraceCacheCL::<64, 4>::construct());
+        let (trace_dir, trace_buf, trace_cache, decode_split, decode_arb, delivery_q, tct) = if TRACE_ENABLE {
             let tdir = sim.add_named(&format!("{prefix}_trace_dir"), TraceDirectoryCL::<128, 4, 4, 2>::construct());
             let tbuf = sim.add_named(&format!("{prefix}_trace_buf"), TraceBufferCL::<128, 4, NT>::construct());
             let tcache = sim.add_named(&format!("{prefix}_trace_cache"), TraceCacheCL::<NT>::construct());
@@ -612,9 +608,9 @@ impl<
             let darb = sim.add_named(&format!("{prefix}_decode_arb"), DecodeArbCL::<8>::construct());
             let dq = sim.add_named(&format!("{prefix}_delivery_q"), DeliveryQueueCL::<24, W, 2, NT, 8>::construct());
             let tc = sim.add_named(&format!("{prefix}_tct"), TraceConfidenceCL::<512, NT, 2, 16, 4>::construct(true));
-            (Some(lt), Some(dt), Some(tdir), Some(tbuf), Some(tcache), Some(dsplit), Some(darb), Some(dq), Some(tc))
+            (Some(tdir), Some(tbuf), Some(tcache), Some(dsplit), Some(darb), Some(dq), Some(tc))
         } else {
-            (None, None, None, None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
@@ -838,18 +834,13 @@ impl<
             bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_valid_ref());
             bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_advance_count_ref());
             bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_reset_ref());
-            if let Some(ref lt) = live_trace {
-                bind(&mut f.trace_lookup[0], lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
-                bind(&mut f.trace_install[0], lt, LiveTraceCacheCL::<32, 4>::install_ref());
-                bind(&mut f.trace_revoke[0], lt, LiveTraceCacheCL::<32, 4>::revoke_line_ref_ref());
-                bind(&mut f.trace_flush[0], lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
-            }
-            if let Some(ref dt) = decoded_trace {
-                bind(&mut f.decoded_trace_flush[0], dt, DecodedTraceCacheCL::<64, 4>::flush_all_ref());
-            }
             if let Some(ref tdir) = trace_dir {
+                bind(&mut f.trace_dir_lookup[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::lookup_dual_ref());
                 bind(&mut f.trace_dir_inv_all[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
                 bind(&mut f.trace_dir_inv_line[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref());
+            }
+            if let Some(ref tbuf) = trace_buf {
+                bind(&mut f.trace_buf_read[0], tbuf, TraceBufferCL::<128, 4, NT>::read_entry_window_ref());
             }
             if let Some(ref tcache) = trace_cache {
                 bind(&mut f.trace_cache_inv_line[0], tcache, TraceCacheCL::<NT>::invalidate_line_ref());
@@ -868,10 +859,6 @@ impl<
             bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT, LANES>::decode_bpu_correction_ref());
             bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::decode_drain_sel_ref());
             bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::get_fd_tid_not_empty_ref());
-            if let Some(ref dt) = decoded_trace {
-                bind(&mut d.decoded_trace_lookup[0], dt, DecodedTraceCacheCL::<64, 4>::lookup_ref());
-                bind(&mut d.decoded_trace_install[0], dt, DecodedTraceCacheCL::<64, 4>::install_ref());
-            }
         }
 
         Self {
@@ -890,8 +877,6 @@ impl<
             ipred,
             ftq,
             fetch,
-            live_trace,
-            decoded_trace,
             trace_dir,
             trace_buf,
             trace_cache,

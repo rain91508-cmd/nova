@@ -624,7 +624,7 @@ pub struct ICacheV2CL<
     /// PL2 back-invalidation acknowledgment.
     #[caller]
     pub ic_inv_ack: Caller<IcInvAck, ()>,
-    /// FE-7: optional line_ref revocation port to LiveTraceCacheCL (bound when TRACE_ENABLE).
+    /// FE-7: optional line_ref revocation port to TraceDirectoryCL (bound when TRACE_ENABLE).
     #[caller]
     pub trace_revoke_out: Vec<Caller<ICacheLineRef, ()>>,
 }

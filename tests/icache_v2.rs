@@ -950,7 +950,7 @@ fn fe7_check_only_miss_no_mshr_and_check_hit_line_ref_gen() {
 
 #[test]
 fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
-    use nova::cl::trace_cache::{LiveTraceCacheCL, LiveTraceEntry};
+    use nova::cl::trace_directory::{TraceDirectoryCL, TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
     use nova::cl::types::IcInvReq;
 
     type IC = ICacheV2CL<4, 2, 64, 4, 8, 4, 36>;
@@ -963,7 +963,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     let flush_sink = sim.add_named("flush_sink", FlushAckSink::construct());
     let itlb_sink = sim.add_named("itlb_sink", ITLBReqSink::construct());
     let fence_receiver = sim.add_named("fence_rx", FenceReceiver::cl_new());
-    let lt = sim.add_named("lt", LiveTraceCacheCL::<32, 4>::construct());
+    let tdir = sim.add_named("tdir", TraceDirectoryCL::<128, 4, 4, 2>::construct());
     let inv_ack = sim.add_named("inv_ack", IcInvAckSinkCL::construct());
     bind_ic_inv_ack_sink(&dut, &inv_ack);
     {
@@ -977,8 +977,8 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
         bind(&mut d.itlb_req2, &itlb_sink, ITLBReqSink::recv_ref());
         bind(
             &mut d.trace_revoke_out[0],
-            &lt,
-            LiveTraceCacheCL::<32, 4>::revoke_line_ref_ic_ref(),
+            &tdir,
+            TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref(),
         );
     }
 
@@ -994,7 +994,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     sim.declare_external(&itlb_in);
     sim.declare_external(&call_set_mask);
     sim.declare_external(&call_ic_inv);
-    sim.elaborate().expect("elaborate FE-7 ICache + LiveTraceCacheCL");
+    sim.elaborate().expect("elaborate FE-7 ICache + TraceDirectoryCL");
 
     // Preload line at 0x2000 into way 0 (both halves for 64B line, 1 bank).
     let line = distinct_line();
@@ -1040,22 +1040,21 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     assert!(resp_h.line_ref.valid);
     let lref = resp_h.line_ref;
 
-    // Seed matching entry in LiveTraceCacheCL and register trace_mask in ICache.
-    let lt_set = ((0x2000u64 >> 5) as usize) & 31;
-    lt.borrow_mut().entries[lt_set][0] = LiveTraceEntry {
-        valid: true,
-        vaddr: 0x2000,
-        ctx_sig: 0,
-        data: line,
-        line_ref: lref,
-    };
+    // Seed matching entry in TraceDirectoryCL and register trace_mask in ICache.
+    let mut dreq: TraceDirInstallReq = TRACE_DIR_INSTALL_REQ_EMPTY;
+    dreq.start_pc = 0x2000;
+    dreq.tid = 0;
+    dreq.bank0_count = 1;
+    dreq.path.ft_count = 1;
+    dreq.path.line_refs[0] = lref;
+    let (eidx, _ver) = tdir.borrow_mut().install_alloc(dreq);
     sim.tick_with(|| {
         call_set_mask.call(lref);
     });
     sim.tick();
-    assert!(lt.borrow().entries[lt_set][0].valid);
+    assert!(tdir.borrow().entries[eidx].valid);
 
-    // Back-invalidate physical line 0x2000 -> ICache bumps gen and emits trace_revoke_out -> revokes lt entry.
+    // Back-invalidate physical line 0x2000 -> ICache bumps gen and emits trace_revoke_out -> revokes TraceDirectoryCL entry.
     sim.tick_with(|| {
         call_ic_inv.call(IcInvReq {
             line_addr: 0x2000,
@@ -1066,7 +1065,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
         sim.tick();
     }
     assert!(
-        !lt.borrow().entries[lt_set][0].valid,
-        "back-invalidation must revoke matching line_ref entry in LiveTraceCacheCL"
+        !tdir.borrow().entries[eidx].valid,
+        "back-invalidation must revoke matching line_ref entry in TraceDirectoryCL"
     );
 }

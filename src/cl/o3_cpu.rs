@@ -74,7 +74,6 @@ use crate::cl::pl2_cache::{
     IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
     PF_DEST_ICACHE,
 };
-use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
 use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
@@ -460,10 +459,7 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     pub l1d_snoop_inv_req_out: Caller<SnoopInvReq, ()>,
     #[caller]
     pub ic_inv_req_out: Caller<IcInvReq, ()>,
-    #[caller]
-    pub trace_flush_inv_out: Vec<Caller<(), ()>>,
-    #[caller]
-    pub decoded_trace_flush_inv_out: Vec<Caller<(), ()>>,
+
     #[caller]
     pub trace_dir_flush_inv_out: Vec<Caller<(), ()>>,
     #[caller]
@@ -479,8 +475,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
     pub fn construct() -> Self {
         let mut b = Self::cl_new();
         if TRACE_ENABLE {
-            b.trace_flush_inv_out = vec![Caller::unbound()];
-            b.decoded_trace_flush_inv_out = vec![Caller::unbound()];
+
             b.trace_dir_flush_inv_out = vec![Caller::unbound()];
         }
         b
@@ -876,12 +871,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
                 self.ic_inv_req_out.call(self.st_ic_inv[idx]);
                 if TRACE_ENABLE {
                     let tc_port = 0usize;
-                    if self.trace_flush_inv_out[tc_port].rdy() {
-                        self.trace_flush_inv_out[tc_port].call(());
-                    }
-                    if self.decoded_trace_flush_inv_out[tc_port].rdy() {
-                        self.decoded_trace_flush_inv_out[tc_port].call(());
-                    }
+
                     if self.trace_dir_flush_inv_out[tc_port].rdy() {
                         self.trace_dir_flush_inv_out[tc_port].call(());
                     }
@@ -3421,7 +3411,7 @@ impl<
         {
             let mut f = core.frontend.fetch.borrow_mut();
             bind(&mut f.icache_req, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::icache_from_fetch_ref());
-            if core.frontend.live_trace.is_some() {
+            if core.frontend.trace_dir.is_some() {
                 bind(
                     &mut f.icache_set_trace_mask[0],
                     &icache,
@@ -3470,11 +3460,11 @@ impl<
                 &bridge,
                 BrT::<LANES, TRACE_ENABLE>::ic_inv_ack_in_ref(),
             );
-            if let Some(ref lt) = core.frontend.live_trace {
+            if let Some(ref tdir) = core.frontend.trace_dir {
                 bind(
                     &mut ic.trace_revoke_out[0],
-                    lt,
-                    LiveTraceCacheCL::<32, 4>::revoke_line_ref_ic_ref(),
+                    tdir,
+                    TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref(),
                 );
             }
         }
@@ -4056,12 +4046,6 @@ impl<
                 L1dT::snoop_inv_req_ref(),
             );
             bind(&mut br.ic_inv_req_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::ic_inv_req_ref());
-            if let Some(ref lt) = core.frontend.live_trace {
-                bind(&mut br.trace_flush_inv_out[0], lt, LiveTraceCacheCL::<32, 4>::flush_inv_ref());
-            }
-            if let Some(ref dt) = core.frontend.decoded_trace {
-                bind(&mut br.decoded_trace_flush_inv_out[0], dt, DecodedTraceCacheCL::<64, 4>::flush_inv_ref());
-            }
             if let Some(ref tdir) = core.frontend.trace_dir {
                 bind(&mut br.trace_dir_flush_inv_out[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
             }

@@ -16,7 +16,7 @@
 
 use crate::cl::params::{MAX_THREADS, RENAME_WIDTH, TRACE_BUFFER_ROWS, TRACE_ENTRIES};
 use crate::cl::types::{FtToken, TraceTemplate, FT_TOKEN_EMPTY, TRACE_TEMPLATE_EMPTY};
-use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
+use ratchet::{cl_component, cl_impl, probe, Bits, ClTrace, Pending, PendingBatch, ProbeState};
 
 /// Packed 896-bit trace bank (`W` × 112-bit templates, stored as `u128` words).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -261,6 +261,40 @@ pub mod pure {
     }
 
     /// Build drain view from head row and at most one successor row (third row waits).
+    use ratchet::Bits;
+
+    pub fn reconstruct_entry_window<const W: usize>(
+        e: &super::TracePayloadEntry<W>,
+        start_pc: u64,
+    ) -> ratchet::Bits<512> {
+        let mut out = Bits::<512>::ZERO;
+        let mut granule = ((start_pc & 31) >> 1) as usize;
+        let mut bi = 0usize;
+        while bi < 2 {
+            let cnt = e.banks[bi].count as usize;
+            let lim = if cnt < W { cnt } else { W };
+            let mut k = 0usize;
+            while k < lim && granule < 16 {
+                let tpl = unpack_template_112(e.banks[bi].packed[k]);
+                let lo = (tpl.inst & 0xFFFF) as u64;
+                let mut v0 = Bits::<512>::from_u64(lo);
+                v0 = v0 << (granule * 16);
+                out = out | v0;
+                granule = granule.wrapping_add(1);
+                if tpl.is_32bit && granule < 16 {
+                    let hi = ((tpl.inst >> 16) & 0xFFFF) as u64;
+                    let mut v1 = Bits::<512>::from_u64(hi);
+                    v1 = v1 << (granule * 16);
+                    out = out | v1;
+                    granule = granule.wrapping_add(1);
+                }
+                k = k.wrapping_add(1);
+            }
+            bi = bi.wrapping_add(1);
+        }
+        out
+    }
+
     pub fn drain_view<const ROWS: usize, const W: usize>(
         rows: &[TraceBufferRow<W>; ROWS],
         head: usize,
@@ -389,6 +423,16 @@ impl<const ENTRIES: usize, const ROWS: usize, const NUM_THREADS: usize>
         }
         let e = self.payload[entry_idx];
         e.valid && e.version == expected_version
+    }
+
+    /// Reconstruct 32-byte parcel window from stored templates for live `FetchCL` check-only hit (C13c).
+    #[callee]
+    pub fn read_entry_window(&self, key: (usize, u64)) -> ratchet::Bits<512> {
+        let (entry_idx, start_pc) = key;
+        if entry_idx >= ENTRIES || !self.payload[entry_idx].valid {
+            return Bits::<512>::ZERO;
+        }
+        pure::reconstruct_entry_window(&self.payload[entry_idx], start_pc)
     }
 
     #[callee(vis = bypass)]

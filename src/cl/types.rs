@@ -3629,6 +3629,7 @@ pub struct DynInstFetchDecode {
     pub fault_inst: u64,
     pub fetch_tick: u64,
     pub inst_size: u8,
+    pub from_trace: bool,
 }
 
 pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
@@ -3664,6 +3665,7 @@ pub const DYN_INST_FD_EMPTY: DynInstFetchDecode = DynInstFetchDecode {
     fault_inst: 0,
     fetch_tick: 0,
     inst_size: 4,
+    from_trace: false,
 };
 
 impl Default for DynInstFetchDecode {

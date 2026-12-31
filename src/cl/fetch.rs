@@ -20,7 +20,7 @@
 //!   assigning monotonically increasing global `seqnum` (starting at 1).
 
 use crate::cl::ftq::{FTQConfirmedHeadView, FTQPresentation, FTQTokenPresentation, PopHeadCountReq};
-use crate::cl::trace_cache::{LiveTraceInstallReq, LiveTraceLookupReq, LiveTraceLookupResp};
+use crate::cl::trace_directory::{TraceContextId, TraceDualLookupReq, TraceDualLookupResp, TraceLookupLaneReq, TRACE_DUAL_LOOKUP_REQ_EMPTY};
 use crate::cl::trace_confidence::TctRetryIncReq;
 use crate::cl::types::TctFeedbackBundle;
 use crate::cl::icache_v2::FetchReqLanes;
@@ -69,6 +69,7 @@ pub struct PdbEntry {
     pub stamp: FetchTargetStamp,
     pub token: FtToken,
     pub trace_hit: bool,
+    pub from_trace: bool,
     pub trace_line_ref: ICacheLineRef,
     pub tct_hint: TctHintBundle,
 }
@@ -87,6 +88,7 @@ pub const PDB_ENTRY_EMPTY: PdbEntry = PdbEntry {
     stamp: FETCH_TARGET_STAMP_EMPTY,
     token: FT_TOKEN_EMPTY,
     trace_hit: false,
+    from_trace: false,
     trace_line_ref: ICACHE_LINE_REF_EMPTY,
     tct_hint: TCT_HINT_BUNDLE_EMPTY,
 };
@@ -638,15 +640,9 @@ pub struct FetchCL<
     #[caller]
     pub csr_vm_read: Caller<usize, VMContext>,
     #[caller]
-    pub trace_lookup: Vec<Caller<LiveTraceLookupReq, LiveTraceLookupResp>>,
+    pub trace_dir_lookup: Vec<Caller<TraceDualLookupReq, TraceDualLookupResp>>,
     #[caller]
-    pub trace_install: Vec<Caller<LiveTraceInstallReq, ()>>,
-    #[caller]
-    pub trace_revoke: Vec<Caller<ICacheLineRef, ()>>,
-    #[caller]
-    pub trace_flush: Vec<Caller<(), ()>>,
-    #[caller]
-    pub decoded_trace_flush: Vec<Caller<(), ()>>,
+    pub trace_buf_read: Vec<Caller<(usize, u64), Bits<512>>>,
     #[caller]
     pub trace_dir_inv_all: Vec<Caller<(), ()>>,
     #[caller]
@@ -694,11 +690,8 @@ impl<
         );
         let mut f = Self::cl_new();
         if TRACE_ENABLE {
-            f.trace_lookup = vec![Caller::unbound()];
-            f.trace_install = vec![Caller::unbound()];
-            f.trace_revoke = vec![Caller::unbound()];
-            f.trace_flush = vec![Caller::unbound()];
-            f.decoded_trace_flush = vec![Caller::unbound()];
+            f.trace_dir_lookup = vec![Caller::unbound()];
+            f.trace_buf_read = vec![Caller::unbound()];
             f.trace_dir_inv_all = vec![Caller::unbound()];
             f.trace_dir_inv_line = vec![Caller::unbound()];
             f.trace_cache_inv_line = vec![Caller::unbound()];
@@ -822,12 +815,6 @@ impl<
                 if ci.icache_flush && TRACE_ENABLE {
                     in_trace_mode[t] = false;
                     let tc_port = 0usize;
-                    if self.trace_flush[tc_port].rdy() {
-                        self.trace_flush[tc_port].call(());
-                    }
-                    if self.decoded_trace_flush[tc_port].rdy() {
-                        self.decoded_trace_flush[tc_port].call(());
-                    }
                     if self.trace_dir_inv_all[tc_port].rdy() {
                         self.trace_dir_inv_all[tc_port].call(());
                     }
@@ -982,15 +969,13 @@ impl<
                         }
                         pdb[rtid][slot].state = PDB_DATA_VALID;
                         pdb[rtid][slot].trace_hit = false;
+                        pdb[rtid][slot].from_trace = true;
                         pdb[rtid][slot].fault = 0;
                         if slot == pdb_head[rtid] && status[rtid] == FETCH_STATUS_RUNNING {
                             status[rtid] = FETCH_STATUS_ICACHE_ACCESS_COMPLETE;
                         }
                     } else {
                         perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
-                        if self.trace_revoke[tc_port].rdy() {
-                            self.trace_revoke[tc_port].call(staged_lref);
-                        }
                         if self.trace_dir_inv_line[tc_port].rdy() {
                             self.trace_dir_inv_line[tc_port].call(staged_lref);
                         }
@@ -1014,12 +999,9 @@ impl<
                     let tc_port = 0usize;
                     perf_check_misses = perf_check_misses.wrapping_add(1);
                     let staged_lref = pdb[rtid][slot].trace_line_ref;
-                    if staged_lref.valid && self.trace_revoke[tc_port].rdy() {
-                        self.trace_revoke[tc_port].call(staged_lref);
-                        perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
-                    }
                     if staged_lref.valid && self.trace_dir_inv_line[tc_port].rdy() {
                         self.trace_dir_inv_line[tc_port].call(staged_lref);
+                        perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
                     }
                     if staged_lref.valid && self.trace_cache_inv_line[tc_port].rdy() {
                         self.trace_cache_inv_line[tc_port].call(staged_lref);
@@ -1039,15 +1021,6 @@ impl<
                     pdb[rtid][slot].trace_hit = false;
                 } else {
                     if TRACE_ENABLE {
-                        let tc_port = 0usize;
-                        if self.trace_install[tc_port].rdy() {
-                            self.trace_install[tc_port].call(LiveTraceInstallReq {
-                                vaddr: pdb[rtid][slot].vaddr,
-                                ctx_sig: pdb[rtid][slot].vctx_sig,
-                                data: resp.data,
-                                line_ref: resp.line_ref,
-                            });
-                        }
                         if resp.line_ref.valid && !self.icache_set_trace_mask.is_empty() {
                             let mask_port = 0usize;
                             if self.icache_set_trace_mask[mask_port].rdy() {
@@ -1250,6 +1223,14 @@ impl<
                             inst.is_branch = c.branch_type != crate::cl::types::BranchType::NoBranch;
                             inst.is_call = c.is_call;
                             inst.is_return = c.is_return;
+                            let pdb_slot = if stage_idx == 0 {
+                                pdb_head[tid]
+                            } else if pdb_head[tid] < PDB_CAP {
+                                pdb[tid][pdb_head[tid]].next
+                            } else {
+                                PDB_CAP
+                            };
+                            inst.from_trace = pdb_slot < PDB_CAP && pdb[tid][pdb_slot].from_trace;
                             inst.is_uncond = inst.is_branch
                                 && c.branch_type != crate::cl::types::BranchType::DirectCond;
                             if c.addend.is_some() {
@@ -1552,14 +1533,34 @@ impl<
                     tct_hints[li] = hint;
                     let overridden_hint = !hint.valid && hint.token.valid;
                     if !overridden_hint && (!hint.valid || hint.prefer_trace) {
-                        let tr = self.trace_lookup[tc_port].call(LiveTraceLookupReq { vaddr, ctx_sig });
+                        let tctx = TraceContextId {
+                            priv_mode: vctx.cur_priv,
+                            virt: vctx.v,
+                            satp: vctx.satp,
+                            vsatp: vctx.vsatp,
+                            hgatp: vctx.hgatp,
+                            perm_bits: 0,
+                        };
+                        let mut dreq = TRACE_DUAL_LOOKUP_REQ_EMPTY;
+                        dreq.lanes[0] = TraceLookupLaneReq {
+                            valid: true,
+                            tid: tid as u8,
+                            start_pc: stamp.start_pc,
+                            ctx: tctx,
+                            ft_token: presentation.tokens[li],
+                            known_ft_count: 1,
+                            known_successors: [0; 4],
+                        };
+                        let dresp = self.trace_dir_lookup[tc_port].call(dreq);
+                        let tr = dresp.lanes[0];
                         if tr.hit {
                             if in_trace_mode[tid] {
-                                // FE-7: established trace mode issues access-only check_only probe.
+                                // FE-7/FE-8: established trace mode reads TraceBufferCL payload & issues check_only.
                                 req.check_only = true;
                                 trace_hit[li] = true;
-                                trace_data[li] = tr.data;
-                                trace_lref[li] = tr.line_ref;
+                                trace_data[li] = self.trace_buf_read[tc_port]
+                                    .call((tr.entry_idx as usize, stamp.start_pc));
+                                trace_lref[li] = tr.line_ref0;
                             } else {
                                 // C12 (Fetch §4.4a): cold entry into trace mode keeps check_only=false
                                 // on the entering request and enables check_only for subsequent hits.
@@ -1635,6 +1636,7 @@ impl<
                     stamp: stamps[li],
                     token: presentation.tokens[li],
                     trace_hit: trace_hit[li],
+                    from_trace: false,
                     trace_line_ref: trace_lref[li],
                     tct_hint: tct_hints[li],
                 };

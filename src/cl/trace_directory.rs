@@ -106,6 +106,27 @@ pub struct TraceDualLookupReq {
     pub lanes: [TraceLookupLaneReq; 2],
 }
 
+pub const TRACE_LOOKUP_LANE_REQ_EMPTY: TraceLookupLaneReq = TraceLookupLaneReq {
+    valid: false,
+    tid: 0,
+    start_pc: 0,
+    ctx: TraceContextId {
+        priv_mode: 0,
+        virt: false,
+        satp: 0,
+        vsatp: 0,
+        hgatp: 0,
+        perm_bits: 0,
+    },
+    ft_token: FT_TOKEN_EMPTY,
+    known_ft_count: 0,
+    known_successors: [0; TRACE_MAX_FTS_TOTAL],
+};
+
+pub const TRACE_DUAL_LOOKUP_REQ_EMPTY: TraceDualLookupReq = TraceDualLookupReq {
+    lanes: [TRACE_LOOKUP_LANE_REQ_EMPTY; 2],
+};
+
 /// Lookup result for one lane.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TraceLookupLaneResp {
@@ -125,6 +146,7 @@ pub struct TraceLookupLaneResp {
     pub cont_window_base: u64,
     pub cont_resume_granule: u8,
     pub ft_token: FtToken,
+    pub line_ref0: ICacheLineRef,
 }
 
 pub const TRACE_LOOKUP_LANE_RESP_EMPTY: TraceLookupLaneResp = TraceLookupLaneResp {
@@ -144,6 +166,7 @@ pub const TRACE_LOOKUP_LANE_RESP_EMPTY: TraceLookupLaneResp = TraceLookupLaneRes
     cont_window_base: 0,
     cont_resume_granule: 0,
     ft_token: FT_TOKEN_EMPTY,
+    line_ref0: ICACHE_LINE_REF_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -363,6 +386,7 @@ pub mod pure {
             out.cont_valid = e.cont_valid;
             out.cont_window_base = e.cont_window_base;
             out.cont_resume_granule = e.cont_resume_granule;
+            out.line_ref0 = e.path.line_refs[0];
         } else {
             out.definite_miss = !any_pending;
             out.pending_path = any_pending;
@@ -521,6 +545,7 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
             out.cont_valid = e.cont_valid;
             out.cont_window_base = e.cont_window_base;
             out.cont_resume_granule = e.cont_resume_granule;
+            out.line_ref0 = e.path.line_refs[0];
         } else {
             out.definite_miss = !any_pending;
             out.pending_path = any_pending;

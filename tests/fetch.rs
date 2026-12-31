@@ -1063,18 +1063,19 @@ impl LineRefSink {
 
 #[test]
 fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
-    use nova::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL, TraceCacheCL};
+    use nova::cl::trace_buffer::{TraceBufferCL, PAYLOAD_INSTALL_REQ_EMPTY};
+    use nova::cl::trace_cache::TraceCacheCL;
     use nova::cl::trace_confidence::TraceConfidenceCL;
-    use nova::cl::trace_directory::TraceDirectoryCL;
+    use nova::cl::trace_directory::{TraceContextId, TraceDirectoryCL, TRACE_DIR_INSTALL_REQ_EMPTY};
+    use nova::cl::types::TRACE_TEMPLATE_EMPTY;
     use nova::cl::types::{ICacheCheckStatus, ICacheLineRef};
 
     type TraceFetchDUT = FetchCL<1, 4, 16, 4, 1, true>;
     let mut sim = Sim::new();
     let ftq = sim.add_named("ftq", FtqDUT::<1>::construct());
     let dut = sim.add_named("fetch", TraceFetchDUT::construct());
-    let lt = sim.add_named("lt", LiveTraceCacheCL::<32, 4>::construct());
-    let dt = sim.add_named("dt", DecodedTraceCacheCL::<64, 4>::construct());
     let tdir = sim.add_named("tdir", TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let tbuf = sim.add_named("tbuf", TraceBufferCL::<128, 4, 1>::construct());
     let tcache = sim.add_named("tcache", TraceCacheCL::<1>::construct());
     let tct = sim.add_named("tct", TraceConfidenceCL::<512, 1, 2, 16, 4>::construct(true));
     let dec_sink = sim.add_named("dec", DecodeSink::<1>::construct());
@@ -1101,11 +1102,8 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         bind(&mut f.ftq_peek_reset, &ftq, FtqDUT::<1>::ftq_peek_reset_ref());
         bind(&mut f.csr_read, &csr_mock, CsrStub::read_ref());
         bind(&mut f.csr_vm_read, &csr_mock, CsrStub::vm_read_ref());
-        bind(&mut f.trace_lookup[0], &lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
-        bind(&mut f.trace_install[0], &lt, LiveTraceCacheCL::<32, 4>::install_ref());
-        bind(&mut f.trace_revoke[0], &lt, LiveTraceCacheCL::<32, 4>::revoke_line_ref_ref());
-        bind(&mut f.trace_flush[0], &lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
-        bind(&mut f.decoded_trace_flush[0], &dt, DecodedTraceCacheCL::<64, 4>::flush_all_ref());
+        bind(&mut f.trace_dir_lookup[0], &tdir, TraceDirectoryCL::<128, 4, 4, 2>::lookup_dual_ref());
+        bind(&mut f.trace_buf_read[0], &tbuf, TraceBufferCL::<128, 4, 1>::read_entry_window_ref());
         bind(&mut f.trace_dir_inv_all[0], &tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
         bind(&mut f.trace_dir_inv_line[0], &tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref());
         bind(&mut f.trace_cache_inv_line[0], &tcache, TraceCacheCL::<1>::invalidate_line_ref());
@@ -1126,18 +1124,33 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     sim.declare_external(&drain_in);
     sim.elaborate().expect("elaborate");
 
-    // Pre-populate LiveTraceCacheCL at 0x1000 with a 32-bit ADDI x1, x0, 1 (0x0010_0093) and line_ref.
+    // Pre-populate TraceDirectoryCL + TraceBufferCL at 0x1000 with 32-bit ADDI x1, x0, 1 (0x0010_0093) and line_ref.
     let lref = ICacheLineRef { valid: true, set: 0, way: 1, gen: 2 };
     let win_data = pack_hws(&[(0, 0x0093), (1, 0x0010)]);
-    let ctx_sig = nova::cl::fetch::pure::vm_ctx_sig(&VM_CONTEXT_M_BARE);
-    let lt_set = ((0x1000u64 >> 5) as usize) & 31;
-    lt.borrow_mut().entries[lt_set][0] = nova::cl::trace_cache::LiveTraceEntry {
-        valid: true,
-        vaddr: 0x1000,
-        ctx_sig,
-        data: win_data,
-        line_ref: lref,
+    let mut dreq = TRACE_DIR_INSTALL_REQ_EMPTY;
+    dreq.start_pc = 0x1000;
+    dreq.tid = 0;
+    dreq.ctx = TraceContextId {
+        priv_mode: VM_CONTEXT_M_BARE.cur_priv,
+        virt: VM_CONTEXT_M_BARE.v,
+        satp: VM_CONTEXT_M_BARE.satp,
+        vsatp: VM_CONTEXT_M_BARE.vsatp,
+        hgatp: VM_CONTEXT_M_BARE.hgatp,
+        perm_bits: 0,
     };
+    dreq.bank0_count = 1;
+    dreq.path.ft_count = 1;
+    dreq.path.line_refs[0] = lref;
+    let (eidx, ver) = tdir.borrow_mut().install_alloc(dreq);
+    let mut breq = PAYLOAD_INSTALL_REQ_EMPTY;
+    breq.entry_idx = eidx;
+    breq.version = ver;
+    breq.bank0_count = 1;
+    breq.bank0[0] = TRACE_TEMPLATE_EMPTY;
+    breq.bank0[0].inst = 0x0010_0093;
+    breq.bank0[0].is_32bit = true;
+    tbuf.borrow_mut().install_payload(breq);
+    sim.tick();
 
     // 1. Cold entry into trace mode (C12): first trace hit issues check_only == false and enters trace mode.
     let ft_req = FTQInsertReq {
@@ -1184,7 +1197,7 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     }
     assert_eq!(ic_sink.borrow().len, 2);
     let req0 = ic_sink.borrow().items[1];
-    assert!(req0.check_only, "established trace mode must issue check_only=true on LiveTraceCacheCL hit");
+    assert!(req0.check_only, "established trace mode must issue check_only=true on TraceDirectoryCL hit");
 
     let mut r_hit = ICACHE_TO_FETCH_RESP_EMPTY;
     r_hit.valid = true;
@@ -1221,8 +1234,8 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
 
     assert!(!dut.borrow().state_in_trace_mode[0], "CheckMiss must exit trace mode");
     assert!(
-        !lt.borrow().entries[lt_set][0].valid,
-        "CheckMiss must revoke stale line_ref in LiveTraceCacheCL"
+        !tdir.borrow().entries[eidx].valid,
+        "CheckMiss must revoke stale line_ref in TraceDirectoryCL"
     );
     assert_eq!(ic_sink.borrow().len, 4, "CheckMiss must trigger ordinary data reissue");
     let req2 = ic_sink.borrow().items[3];
