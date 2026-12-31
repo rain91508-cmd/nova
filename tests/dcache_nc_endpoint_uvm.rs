@@ -57,7 +57,7 @@ fn range(base: u64, limit: u64, home_node: u16, order_domain: u16, max_width: u8
 
 // NUM_NC = 16 so endpoint-record exhaustion (8 records)
 // backpressures intake, not the slot table.
-type Dut = PL2CacheCL<8, 2, 16, 8, 4, 16, 8, 2, 4, 64>;
+type Dut = PL2CacheCL<8, 2, 16, 8, 4, 16, 8, 2, 4, 64, 2, 4, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $ty:ty, $empty:expr) => {

@@ -13,7 +13,7 @@ use nova::cl::types::{
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
 
 // Small 4-set x 2-way PL2 with 4 MSHRs, 4 waiters, 4 WBs, 2 NC, 4 push depth, 2 rd ports, L2_LAT=4.
-type DUT = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16>;
+type DUT = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>;
 
 #[cl_component]
 struct LoadRespSink {
@@ -371,8 +371,8 @@ fn test_adr0045_drain_writes_full_overwrite_dirty_flush_and_wb() {
     h.sim.tick();
     assert_eq!(h.mem_req.borrow().len, 0); // zero-fetch overwrite!
     assert_eq!(h.store_resp.borrow().len, 0); // fire-and-forget!
-    assert!(h.dut.borrow().state_valid[0][0]);
-    assert!(h.dut.borrow().state_dirty[0][0]);
+    assert!(h.dut.borrow().peek_way_valid(0, 0));
+    assert!(h.dut.borrow().peek_way_dirty(0, 0));
 
     // CacheCtrl FLUSH on dirty 0x2000 -> captures writeback, issues WB to
     // memory, and acks only after the writeback completes.
@@ -404,7 +404,7 @@ fn test_adr0045_drain_writes_full_overwrite_dirty_flush_and_wb() {
     h.sim.tick();
     assert_eq!(h.ack.borrow().len, 1);
     assert_eq!(h.ack.borrow().items[0].tag, 0x55);
-    assert!(!h.dut.borrow().state_valid[0][0]);
+    assert!(!h.dut.borrow().peek_way_valid(0, 0));
 }
 
 #[test]
@@ -518,7 +518,7 @@ fn find_way(h: &Harness, addr: u64) -> Option<usize> {
     let index = ((addr >> 6) as usize) & 3;
     let tag = addr >> 8;
     let d = h.dut.borrow();
-    (0..2).find(|&w| d.state_valid[index][w] && d.state_tag[index][w] == tag)
+    (0..2).find(|&w| d.peek_way_valid(index, w) && d.peek_way_tag(index, w) == tag)
 }
 
 #[test]
@@ -756,7 +756,7 @@ fn test_waiter_full_backpressures_no_second_mshr_load_and_store() {
     assert_eq!(h.mem_req.borrow().len, 1);
     let way = find_way(&h, 0x2000).expect("line installed");
     let index = ((0x2000u64 >> 6) as usize) & 3;
-    let data = h.dut.borrow().state_data[index][way];
+    let data = h.dut.borrow().peek_way_line(index, way);
     assert_eq!(&data[0..5], &[0x50, 0x51, 0x52, 0x53, 0x54]);
     assert_eq!(data[5], 0x15);
 }
@@ -837,7 +837,7 @@ fn test_zero_mask_store_no_wedge_scalar_zero_and_illegal() {
     assert_eq!(h.store_resp.borrow().items[0].fault, 0);
     let way = find_way(&h, 0x4000).expect("line installed");
     let index = ((0x4000u64 >> 6) as usize) & 3;
-    let data = h.dut.borrow().state_data[index][way];
+    let data = h.dut.borrow().peek_way_line(index, way);
     assert_eq!(&data[4..8], &[0xEF, 0xBE, 0xAD, 0xDE]);
     assert_eq!(data[0], 0x20);
 
@@ -853,7 +853,7 @@ fn test_zero_mask_store_no_wedge_scalar_zero_and_illegal() {
     }
     assert_eq!(h.store_resp.borrow().items[1].idx, 8);
     assert_eq!(h.mem_req.borrow().len, 1);
-    let data = h.dut.borrow().state_data[index][way];
+    let data = h.dut.borrow().peek_way_line(index, way);
     assert_eq!(&data[8..10], &[0x34, 0x12]);
 
     // CBO.ZERO miss, line_mask=0: zero overwrite, no fetch, respond.
@@ -871,8 +871,8 @@ fn test_zero_mask_store_no_wedge_scalar_zero_and_illegal() {
     assert_eq!(h.mem_req.borrow().len, 1, "CBO.ZERO must not fetch");
     let way = find_way(&h, 0x5000).expect("zero line installed");
     let index = ((0x5000u64 >> 6) as usize) & 3;
-    assert_eq!(h.dut.borrow().state_data[index][way], CACHE_LINE_ZERO);
-    assert!(h.dut.borrow().state_dirty[index][way]);
+    assert_eq!(h.dut.borrow().peek_way_line(index, way), CACHE_LINE_ZERO);
+    assert!(h.dut.borrow().peek_way_dirty(index, way));
 
     // Zero-size store completes; crossing scalar faults. Neither wedges.
     h.sim.tick_with(|| {

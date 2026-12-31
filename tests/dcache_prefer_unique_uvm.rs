@@ -304,7 +304,7 @@ fn prefer_unique_decision_table() {
 
 // ------------------------------------------------------------- PL2 seam
 
-type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32>;
+type Dut = PL2CacheCL<8, 2, 16, 8, 4, 4, 8, 2, 4, 32, 2, 4, 1, 1, 1>;
 
 macro_rules! sink {
     ($name:ident, $ty:ty, $empty:expr) => {
@@ -587,7 +587,7 @@ impl Hier {
         let index = ((line >> 6) as usize) & 7;
         let tag = line >> 9;
         (0..2).any(|w| {
-            d.state_valid[index][w] && d.state_tag[index][w] == tag && d.state_pres_d[index][w]
+            d.peek_way_valid(index, w) && d.peek_way_tag(index, w) == tag && d.peek_way_pres_d(index, w)
         })
     }
     fn counters(&self) -> (u64, u64) {
