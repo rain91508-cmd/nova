@@ -805,3 +805,35 @@ fn test_mideleg_and_senvcfg_legalization() {
     assert_eq!(legalize_mideleg_storage(0x3666, MISA_DEFAULT), 0x0222);
     assert_eq!(legalize_senvcfg_storage(0xF0, MISA_DEFAULT), 0xF0);
 }
+
+/// PBMTE carriage (MMU spec section 4.8): reset clears both
+/// enable bits in the presented context; a menvcfg or
+/// henvcfg write of bit 62 presents set on the next context
+/// read, and clearing the register presents clear again.
+#[test]
+fn test_pbmte_bits_ride_vm_context() {
+    let mut dut = make_csr();
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(!ctx.menvcfg_pbmt, "reset menvcfg.PBMTE clear");
+        assert!(!ctx.henvcfg_pbmt, "reset henvcfg.PBMTE clear");
+        io.write.call((0, 0x30A, 1u64 << 62));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.menvcfg_pbmt, "menvcfg bit 62 presents set");
+        assert!(!ctx.henvcfg_pbmt, "henvcfg still clear");
+        assert_eq!(io.read.call((0, 0x30A)), 1u64 << 62, "menvcfg readback");
+        io.write.call((0, 0x60A, 1u64 << 62));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(ctx.menvcfg_pbmt && ctx.henvcfg_pbmt, "both bits present set");
+        io.write.call((0, 0x30A, 0));
+    });
+    dut.cycle(|io| {
+        let ctx = io.read_vm_context.call(0);
+        assert!(!ctx.menvcfg_pbmt, "cleared menvcfg presents clear");
+        assert!(ctx.henvcfg_pbmt, "henvcfg bit stands raw");
+    });
+}

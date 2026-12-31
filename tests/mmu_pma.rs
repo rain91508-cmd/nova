@@ -20,8 +20,9 @@ use nova::cl::lsq_v2::types::{pure as lsq_pure, PmaRegion, PmaTable};
 use nova::cl::mmu::MMUCL;
 use nova::cl::tlbi_controller::TidSinkCL;
 use nova::cl::types::{
-    ITLBResp, MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, TranslateReq, TranslateResult,
-    ITLB_RESP_EMPTY, MMU_CMD_LD, TRANSLATE_REQ_EMPTY, TRANSLATE_RESULT_EMPTY,
+    ITLBReq, ITLBResp, MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, TranslateReq,
+    TranslateResult, ITLB_REQ_EMPTY, ITLB_RESP_EMPTY, MMU_CMD_LD, TRANSLATE_REQ_EMPTY,
+    TRANSLATE_RESULT_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
@@ -143,14 +144,20 @@ type DUT = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
 struct Harness {
     sim: Sim,
     d_resp: ratchet::CompHandle<DRespSink>,
+    i_resp: ratchet::CompHandle<IRespSink>,
     pl2_req: ratchet::CompHandle<Pl2ReqSink>,
     ad_wr: ratchet::CompHandle<AdWriteSink>,
     d_in: Caller<TranslateReq, ()>,
+    i_in: Caller<ITLBReq, ()>,
     pl2_resp_in: Caller<MMUPL2Resp, ()>,
     ad_resp_in: Caller<MMUADResp, ()>,
     leaf_ppn: u64,
     leaf_pbmt: u64,
     pointer_pbmt: u64,
+    /// PBMTE presentation knobs. The request defaults set
+    /// both bits; a case clears a knob to name the gate.
+    menvcfg_pbmt: bool,
+    henvcfg_pbmt: bool,
     pl2_answered: usize,
     ad_answered: usize,
     sent: usize,
@@ -183,26 +190,33 @@ impl Harness {
             );
         }
         let mut d_in = Caller::unbound();
+        let mut i_in = Caller::unbound();
         let mut pl2_resp_in = Caller::unbound();
         let mut ad_resp_in = Caller::unbound();
         bind(&mut d_in, &dut, DUT::translate_req_ref());
+        bind(&mut i_in, &dut, DUT::itlb_req_ref());
         bind(&mut pl2_resp_in, &dut, DUT::mmu_pl2_resp_ref());
         bind(&mut ad_resp_in, &dut, DUT::mmu_pl2_ad_resp_ref());
         sim.declare_external(&d_in);
+        sim.declare_external(&i_in);
         sim.declare_external(&pl2_resp_in);
         sim.declare_external(&ad_resp_in);
         sim.elaborate().expect("elaborate MMUCL");
         Harness {
             sim,
             d_resp,
+            i_resp,
             pl2_req,
             ad_wr,
             d_in,
+            i_in,
             pl2_resp_in,
             ad_resp_in,
             leaf_ppn: 0,
             leaf_pbmt: 0,
             pointer_pbmt: 0,
+            menvcfg_pbmt: true,
+            henvcfg_pbmt: true,
             pl2_answered: 0,
             ad_answered: 0,
             sent: 0,
@@ -272,6 +286,34 @@ impl Harness {
         panic!("timeout waiting for D response {n}");
     }
 
+    fn send_i(&mut self, req: ITLBReq) -> ITLBResp {
+        let before = self.i_resp.borrow().len;
+        let ii = self.i_in.clone();
+        self.sim.tick_with(|| ii.call(req));
+        for _ in 0..400 {
+            if self.i_resp.borrow().len > before {
+                return self.i_resp.borrow().items[before];
+            }
+            self.tick();
+        }
+        panic!("timeout waiting for I response");
+    }
+
+    /// Fetch-translate one virtual page under the standing
+    /// leaf PBMT and PBMTE knobs, without success asserts.
+    fn fetch_raw(&mut self, va_page: u64, target_pa: u64) -> ITLBResp {
+        self.leaf_ppn = target_pa >> 12;
+        let mut r = ITLB_REQ_EMPTY;
+        r.txn_id = va_page as u16;
+        r.vaddr = 0x10_0000 + va_page * 0x1000 + (target_pa & 0xFFF);
+        r.cur_priv = 1;
+        r.satp = SATP_ASID1;
+        r.hade_m = true;
+        r.menvcfg_pbmt = self.menvcfg_pbmt;
+        r.henvcfg_pbmt = self.henvcfg_pbmt;
+        self.send_i(r)
+    }
+
     /// Translate virtual page `va_page` (page index from a
     /// fixed base) to `target_pa`; the leaf page number and
     /// the in-page offset name the physical address exactly.
@@ -284,6 +326,8 @@ impl Harness {
         r.cur_priv = 1;
         r.satp = SATP_ASID1;
         r.hade_m = true;
+        r.menvcfg_pbmt = self.menvcfg_pbmt;
+        r.henvcfg_pbmt = self.henvcfg_pbmt;
         r.tlb_hint = va_page;
         let resp = self.send(r);
         assert!(!resp.fault.fault_valid, "walk to {target_pa:#x} faults");
@@ -302,6 +346,8 @@ impl Harness {
         r.cur_priv = 1;
         r.satp = SATP_ASID1;
         r.hade_m = true;
+        r.menvcfg_pbmt = self.menvcfg_pbmt;
+        r.henvcfg_pbmt = self.henvcfg_pbmt;
         r.tlb_hint = va_page;
         self.send(r)
     }
@@ -316,6 +362,8 @@ impl Harness {
         r.cur_priv = 1;
         r.satp = 0;
         r.hade_m = true;
+        r.menvcfg_pbmt = self.menvcfg_pbmt;
+        r.henvcfg_pbmt = self.henvcfg_pbmt;
         let resp = self.send(r);
         assert!(!resp.fault.fault_valid, "identity {addr:#x} faults");
         assert_eq!(resp.paddr, addr, "identity physical address");
@@ -485,3 +533,94 @@ fn svpbmt_pointer_nonzero_faults() {
         assert_eq!(resp.fault.fault_code, 13, "load page fault");
     }
 }
+
+/// PBMTE matrix, first stage (MMU spec section 4.8): leaf
+/// PBMT 0 stands with the gate set or clear, 1 and 2 stand
+/// set and fault 13 clear, reserved 3 faults in each case.
+/// The hypervisor bit names no first-stage gate: a clear
+/// henvcfg knob with the machine bit set still stands.
+#[test]
+fn pbmte_first_stage_matrix() {
+    for pbmt in [0u64, 1, 2, 3] {
+        for menv in [true, false] {
+            let mut h = Harness::new(Some(injected_table()));
+            h.leaf_pbmt = pbmt;
+            h.menvcfg_pbmt = menv;
+            let resp = h.translate_raw(1, 0x8000_0040);
+            let stands = pbmt == 0 || (menv && pbmt != 3);
+            assert_eq!(
+                !resp.fault.fault_valid,
+                stands,
+                "pbmt {pbmt} menvcfg_pbmt {menv}"
+            );
+            if !stands {
+                assert_eq!(resp.fault.fault_code, 13, "load page fault");
+            }
+        }
+    }
+    let mut h = Harness::new(Some(injected_table()));
+    h.leaf_pbmt = 1;
+    h.henvcfg_pbmt = false;
+    let resp = h.translate_raw(1, 0x8000_0040);
+    assert!(!resp.fault.fault_valid, "henvcfg bit gates no first stage");
+    assert_eq!(resp.memory_type, MEM_PBMT_NC);
+}
+
+/// Pointer PBMT faults with the gate clear too: the gate
+/// never rescues a pointer value (section 4.8).
+#[test]
+fn pbmte_pointer_faults_gate_clear() {
+    for pbmt in [1u64, 2, 3] {
+        let mut h = Harness::new(Some(injected_table()));
+        h.pointer_pbmt = pbmt;
+        h.menvcfg_pbmt = false;
+        let resp = h.translate_raw(1, 0x8000_0040);
+        assert!(resp.fault.fault_valid, "pointer PBMT {pbmt} faults");
+        assert_eq!(resp.fault.fault_code, 13, "load page fault");
+    }
+}
+
+/// Hit under a later clear (section 4.8): the filled entry
+/// is a miss, the walk faults 13 with l1_hit clear, and
+/// the entry stands through the fault so a set gate hits
+/// again. No fence stands between the presentations.
+#[test]
+fn pbmte_hit_under_clear_rewalks_and_faults() {
+    let mut h = Harness::new(Some(injected_table()));
+    h.leaf_pbmt = 1;
+    let walk = h.translate_to(1, 0x8000_0040);
+    assert_eq!(walk.memory_type, MEM_PBMT_NC);
+    let hit = h.translate_to(1, 0x8000_0040);
+    assert!(hit.l1_hit, "hit stands while the gate stands");
+    h.menvcfg_pbmt = false;
+    let refused = h.translate_raw(1, 0x8000_0040);
+    assert!(refused.fault.fault_valid, "hit under clear faults");
+    assert_eq!(refused.fault.fault_code, 13, "load page fault");
+    assert!(!refused.l1_hit, "the fault answers from the walk");
+    h.menvcfg_pbmt = true;
+    let again = h.translate_to(1, 0x8000_0040);
+    assert!(again.l1_hit, "entry stands through the fault");
+    assert_eq!(again.memory_type, MEM_PBMT_NC);
+}
+
+/// Fetch gate (section 4.8): a nonzero fetch leaf PBMT
+/// faults 12 while menvcfg.PBMTE is clear and stands set;
+/// a hit under a later clear faults 12 from the re-walk.
+#[test]
+fn pbmte_fetch_leaf_and_hit() {
+    let mut h = Harness::new(Some(injected_table()));
+    h.leaf_pbmt = 1;
+    h.menvcfg_pbmt = false;
+    let refused = h.fetch_raw(1, 0x8000_0040);
+    assert_eq!(refused.fault, 12, "fetch leaf faults gate clear");
+    h.menvcfg_pbmt = true;
+    let walk = h.fetch_raw(1, 0x8000_0040);
+    assert_eq!(walk.fault, 0, "fetch leaf stands gate set");
+    assert_eq!(walk.paddr, 0x8000_0040);
+    let hit = h.fetch_raw(1, 0x8000_0040);
+    assert_eq!(hit.fault, 0, "fetch hit stands gate set");
+    h.menvcfg_pbmt = false;
+    let refused_hit = h.fetch_raw(1, 0x8000_0040);
+    assert_eq!(refused_hit.fault, 12, "fetch hit under clear faults");
+}
+

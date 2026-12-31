@@ -128,7 +128,9 @@ sink!(
         vsatp: 0,
         hgatp: 0,
         hade_m: false,
-        hade_h: false
+        hade_h: false,
+        menvcfg_pbmt: true,
+        henvcfg_pbmt: true
     }
 );
 sink!(BpFlushSink, BTBFlushReq, BTBFlushReq { valid: false });

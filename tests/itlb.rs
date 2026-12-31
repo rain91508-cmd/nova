@@ -142,6 +142,7 @@ fn entry(vpage: u64, ppage: u64, asid: u16, perm: u8, global: bool, user: bool) 
         global,
         user,
         page_shift: 12,
+        pbmt: 0,
         allow_user: user,
         allow_supervisor: !user,
     }
@@ -499,4 +500,52 @@ fn test_reset_seed_invariance_and_fst_trace() {
     let bytes = std::fs::read(&path).expect("fst readable");
     assert!(bytes.len() > 100);
     let _ = std::fs::remove_file(&path);
+}
+
+/// PBMTE gate on the standalone form (spec sections 4.8 and
+/// 4.15): a nonzero fetch leaf PBMT faults while
+/// menvcfg.PBMTE is clear, stands while it is set, and a
+/// hit under a later clear re-walks and faults. The entry
+/// stands through the fault: a set enable hits again with
+/// no new table reads.
+#[test]
+fn test_pbmte_gate_fetch_leaf_and_hit() {
+    let mut h = Harness::<16, 8, 8, 4>::new(None);
+    let (root, l1, l0) = (0x10000u64, 0x11000, 0x12000);
+    let satp = mk_satp(8, 0, root >> 12);
+    let vaddr = (0x40000u64 << 12) | 0xABC;
+    // Leaf PBMT 1 (NC) in bits 62:61.
+    h.map_page(
+        root,
+        l1,
+        l0,
+        vaddr,
+        0x800,
+        PTE_V | PTE_R | PTE_X | PTE_A | (1u64 << 61),
+    );
+    let mut clear = sv39_req(1, vaddr, satp);
+    clear.menvcfg_pbmt = false;
+    let r1 = h.translate(clear);
+    assert_eq!(r1.fault, ITLB_FAULT_INSTR_PAGE_FAULT, "clear gate faults");
+    // Set gate: the walk stands and fills.
+    let r2 = h.translate(sv39_req(2, vaddr, satp));
+    assert_eq!(r2.fault, ITLB_FAULT_NONE);
+    assert_eq!(r2.paddr, (0x800u64 << 12) | 0xABC);
+    let reads = h.mem.borrow().read_count;
+    // Hit stands while the gate stands, no new reads.
+    let r3 = h.translate(sv39_req(3, vaddr, satp));
+    assert_eq!(r3.fault, ITLB_FAULT_NONE);
+    assert_eq!(h.mem.borrow().read_count, reads, "hit walks nothing");
+    // Clear again: the held entry is a miss and the walk
+    // faults; table reads prove the re-walk.
+    let mut clear2 = sv39_req(4, vaddr, satp);
+    clear2.menvcfg_pbmt = false;
+    let r4 = h.translate(clear2);
+    assert_eq!(r4.fault, ITLB_FAULT_INSTR_PAGE_FAULT, "hit under clear faults");
+    assert!(h.mem.borrow().read_count > reads, "hit under clear re-walks");
+    // The entry stands: a set gate hits with no new reads.
+    let reads = h.mem.borrow().read_count;
+    let r5 = h.translate(sv39_req(5, vaddr, satp));
+    assert_eq!(r5.fault, ITLB_FAULT_NONE);
+    assert_eq!(h.mem.borrow().read_count, reads, "entry survives the fault");
 }

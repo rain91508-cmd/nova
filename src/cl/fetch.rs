@@ -388,7 +388,9 @@ pub mod pure {
             | ((vctx.mxr as u64) << 9)
             | ((vctx.v as u64) << 10)
             | ((vctx.force_virt as u64) << 11)
-            | ((vctx.size as u64) << 12);
+            | ((vctx.size as u64) << 12)
+            | ((vctx.menvcfg_pbmt as u64) << 20)
+            | ((vctx.henvcfg_pbmt as u64) << 21);
         let mut h = flags ^ vctx.satp.rotate_left(7);
         h ^= vctx.vsatp.rotate_left(17);
         h ^= vctx.hgatp.rotate_left(29);
@@ -418,6 +420,8 @@ pub mod pure {
         r.hgatp = vctx.hgatp;
         r.hade_m = vctx.hade_m;
         r.hade_h = vctx.hade_h;
+        r.menvcfg_pbmt = vctx.menvcfg_pbmt;
+        r.henvcfg_pbmt = vctx.henvcfg_pbmt;
         r
     }
 

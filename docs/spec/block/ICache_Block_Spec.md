@@ -203,6 +203,8 @@ privilege. Modified-privilege controls do not apply to fetch.
 | `icache_req_hgatp[maxFetchReqPerCycle]` | 64 | Guest translation root |
 | `icache_req_hade_m[maxFetchReqPerCycle]` | 1 | Machine access delegation |
 | `icache_req_hade_h[maxFetchReqPerCycle]` | 1 | Hypervisor access delegation |
+| `icache_req_menvcfg_pbmt[maxFetchReqPerCycle]` | 1 | Machine page-based memory type enable |
+| `icache_req_henvcfg_pbmt[maxFetchReqPerCycle]` | 1 | Hypervisor page-based memory type enable |
 
 The request size is a power of two. The request address is
 aligned to the request size. A presentation that breaks

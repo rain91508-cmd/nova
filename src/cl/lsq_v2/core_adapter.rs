@@ -397,6 +397,8 @@ pub mod pure {
         r.hgatp = vctx.hgatp;
         r.hade_m = vctx.hade_m;
         r.hade_h = vctx.hade_h;
+        r.menvcfg_pbmt = vctx.menvcfg_pbmt;
+        r.henvcfg_pbmt = vctx.henvcfg_pbmt;
         r
     }
 

@@ -667,6 +667,8 @@ struct ItlbVal {
     hgatp: u64,
     hade_m: bool,
     hade_h: bool,
+    menvcfg_pbmt: bool,
+    henvcfg_pbmt: bool,
 }
 fn itlb_val(r: &ITLBReq) -> ItlbVal {
     ItlbVal {
@@ -684,6 +686,8 @@ fn itlb_val(r: &ITLBReq) -> ItlbVal {
         hgatp: r.hgatp,
         hade_m: r.hade_m,
         hade_h: r.hade_h,
+        menvcfg_pbmt: r.menvcfg_pbmt,
+        henvcfg_pbmt: r.henvcfg_pbmt,
     }
 }
 
@@ -1562,6 +1566,8 @@ fn expect_itlb<Dut>(ctx: &Ctx, h: &Handles<Dut>, r: &FetchToICacheReq) {
             hgatp: r.hgatp,
             hade_m: r.hade_m,
             hade_h: r.hade_h,
+            menvcfg_pbmt: r.menvcfg_pbmt,
+            henvcfg_pbmt: r.henvcfg_pbmt,
         }),
     );
 }
@@ -1582,6 +1588,8 @@ fn expect_itlb_flush<Dut>(ctx: &Ctx, h: &Handles<Dut>, f: &ICacheFlushReq, vaddr
         hgatp: f.hgatp,
         hade_m: f.hade_m,
         hade_h: f.hade_h,
+        menvcfg_pbmt: f.menvcfg_pbmt,
+        henvcfg_pbmt: f.henvcfg_pbmt,
     };
     h.shared
         .itlb_board
@@ -1853,6 +1861,8 @@ async fn fetch_auto<Dut>(
         hgatp: r.hgatp,
         hade_m: r.hade_m,
         hade_h: r.hade_h,
+        menvcfg_pbmt: r.menvcfg_pbmt,
+        henvcfg_pbmt: r.henvcfg_pbmt,
     };
     let tresp = h.shared.peer.borrow().translate(&treq);
     expect_itlb(ctx, h, &r);
@@ -3970,6 +3980,8 @@ fn random_sequential<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Fut
                         hgatp: 0,
                         hade_m: false,
                         hade_h: false,
+                        menvcfg_pbmt: true,
+                        henvcfg_pbmt: true,
                     });
                     let pa = if tresp.fault != 0 {
                         None
@@ -4000,6 +4012,8 @@ fn random_sequential<Dut: 'static>(ctx: Ctx, h: Handles<Dut>) -> Pin<Box<dyn Fut
                             hgatp: 0,
                             hade_m: false,
                             hade_h: false,
+                            menvcfg_pbmt: true,
+                            henvcfg_pbmt: true,
                         });
                         translations.push((
                             page,
@@ -4215,6 +4229,8 @@ fn register_burst_expectation<Dut>(ctx: &Ctx, h: &Handles<Dut>, r: &FetchToICach
         hgatp: r.hgatp,
         hade_m: r.hade_m,
         hade_h: r.hade_h,
+        menvcfg_pbmt: r.menvcfg_pbmt,
+        henvcfg_pbmt: r.henvcfg_pbmt,
     };
     let tresp = h.shared.peer.borrow().translate(&treq);
     if tresp.fault != 0 {

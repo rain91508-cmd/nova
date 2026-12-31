@@ -234,6 +234,7 @@ fn ref_walk(
     sum: bool,
     mxr: bool,
     hade: bool,
+    menvcfg_pbmt: bool,
 ) -> RefOut {
     let store_class = cmd != MMU_CMD_LD;
     let mut table = root_ppn << 12;
@@ -241,9 +242,10 @@ fn ref_walk(
         let idx = (vaddr >> (12 + 9 * level)) & 0x1FF;
         let raw = *mem.ptes.get(&(table + idx * 8)).unwrap_or(&0);
         // Reserved field and napot bit fault; Svpbmt leaf
-        // PBMT 1/2 stand, reserved 3 faults (4.8).
+        // PBMT 1/2 stand while menvcfg.PBMTE stands and
+        // fault while it is clear, reserved 3 faults (4.8).
         let pbmt = raw >> 61 & 0x3;
-        if raw & 0x9FC0_0000_0000_0000 != 0 || pbmt == 3 {
+        if raw & 0x9FC0_0000_0000_0000 != 0 || pbmt == 3 || (pbmt != 0 && !menvcfg_pbmt) {
             return RefOut::Fault(page_code(is_i, cmd));
         }
         let rwx = raw & (PTE_R | PTE_W | PTE_X);
@@ -325,6 +327,7 @@ fn ref_d(mem: &Mem, req: &TranslateReq) -> RefOut {
         req.sum,
         req.mxr,
         req.hade_m,
+        req.menvcfg_pbmt,
     )
 }
 fn ref_i(mem: &Mem, req: &ITLBReq) -> RefOut {
@@ -342,6 +345,7 @@ fn ref_i(mem: &Mem, req: &ITLBReq) -> RefOut {
         req.sum,
         req.mxr,
         req.hade_m,
+        req.menvcfg_pbmt,
     )
 }
 
@@ -355,7 +359,7 @@ const OP_BINS: &[&str] = &[
     "fence_held_rewalk", "delegation_a_fault", "delegation_d_split", "cas_retry",
     "cas_exhausted", "cas_write_fault", "pl2_read_fault", "reserved_fault", "napot_fault",
     "pbmt_nc_accept", "pbmt_io_accept", "pbmt_reserved_fault",
-    "pbmt_pointer_fault", "wor_fault", "misaligned_superpage", "invalid_leaf", "pointer_fault",
+    "pbmt_pointer_fault", "pbmt_gate_fault", "wor_fault", "misaligned_superpage", "invalid_leaf", "pointer_fault",
     "ad_port_not_ready", "resp_backpressure", "missq_full_hold", "hit_behind_miss",
     "seven_lane_batch", "bank_conflict_retry", "l2_rate_limit", "completion_serialize",
     "grant_oldest_first", "evict_plru", "overlap_evict", "fetch_walk_hit", "fetch_fault",
@@ -1448,6 +1452,15 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, resp.fault.fault_code == 0, "pbmt NC leaf stands".into());
         check(&ctx, resp.memory_type == 1, "pbmt NC classifies memoryPbmtNc".into());
         sh.op("pbmt_nc_accept");
+        // PBMTE gate (4.8): the same filled page under a
+        // clear menvcfg bit is a miss and the walk faults;
+        // the reference walk predicts the fault.
+        let mut r = d_req(next(), 34 << 12, MMU_CMD_LD);
+        r.menvcfg_pbmt = false;
+        let resp = do_d(&ctx, &h, r).await;
+        check(&ctx, resp.fault.fault_code == 13, "pbmt leaf faults gate clear".into());
+        check(&ctx, !resp.l1_hit, "gate fault answers from the walk".into());
+        sh.op("pbmt_gate_fault");
         sh.mem.borrow_mut().set_leaf(36, PTE_V | PTE_R | PTE_A | PTE_D | (2 << 61));
         let resp = do_d(&ctx, &h, d_req(next(), 36 << 12, MMU_CMD_LD)).await;
         check(&ctx, resp.fault.fault_code == 0, "pbmt IO leaf stands".into());

@@ -22,10 +22,12 @@
 //! - Victim choice is tree pseudo-LRU in the set. No timestamp
 //!   array exists.
 //!
-//! Residue: a virtualized request (`v` or `force_virt`)
-//! identity-translates in this form. Two-stage translation is
-//! owned by the integrated MMU form; the two forms never serve
-//! one requester at one time.
+//! This form is single-stage only (spec section 4.15): the
+//! walk is a first-stage walk, and a virtualized presentation
+//! (`v` or `force_virt`) is a protocol violation that asserts
+//! at presentation. Two-stage translation is owned by the
+//! integrated MMU form; the two forms never serve one
+//! requester at one time.
 
 // Const generic names are the spec section 2 parameter
 // names, not upper-case globals. The allowance is scoped
@@ -90,6 +92,9 @@ pub struct ITLBEntry {
     pub user: bool,
     /// Page size as a shift: 12, 21, or 30.
     pub page_shift: u8,
+    /// Leaf PBMT value held for the gate re-check on a hit
+    /// (spec section 4.8); the response carries no type.
+    pub pbmt: u8,
     /// Allow bits pre-decoded at fill, one for each privilege.
     pub allow_user: bool,
     pub allow_supervisor: bool,
@@ -104,6 +109,7 @@ pub const ITLB_ENTRY_EMPTY: ITLBEntry = ITLBEntry {
     global: false,
     user: false,
     page_shift: 12,
+    pbmt: 0,
     allow_user: false,
     allow_supervisor: false,
 };
@@ -144,6 +150,7 @@ pub struct ParsedPte {
     pub perm: u8,
     pub global: bool,
     pub user: bool,
+    pub pbmt: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -287,7 +294,13 @@ pub mod pure {
 
     /// Parse one Sv39 PTE for an instruction fetch walk (no X-bit
     /// check here; I-cache checks X in the response perm bits).
-    pub fn sv39_parse_pte(pte: u64, level: u8, vaddr: u64, s_mode: bool) -> ParsedPte {
+    pub fn sv39_parse_pte(
+        pte: u64,
+        level: u8,
+        vaddr: u64,
+        s_mode: bool,
+        menvcfg_pbmt: bool,
+    ) -> ParsedPte {
         let ptshift: u32 = (level as u32) * 9;
         let ppn: u64 = (pte >> 10) & 0x0FFF_FFFF_FFFF;
         let fault = ParsedPte {
@@ -296,15 +309,22 @@ pub mod pure {
             perm: 0,
             global: false,
             user: false,
+            pbmt: 0,
         };
 
         // Svpbmt (MMU spec section 4.8): a leaf PBMT of 1
-        // (NC) or 2 (IO) stands on a fetch walk; the fetch
-        // response carries no memory type, so the value
-        // drops here. The reserved value 3 faults on any
-        // entry, and a nonzero PBMT on a pointer entry
-        // faults below.
-        if (pte & PTE_RSVD) != 0 || (pte & PTE_N) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
+        // (NC) or 2 (IO) stands on a fetch walk while
+        // menvcfg.PBMTE stands, and faults while it is
+        // clear; the fetch response carries no memory type,
+        // so the value drops on the answer and stands in
+        // the entry for the hit re-check. The reserved
+        // value 3 faults on any entry, and a nonzero PBMT
+        // on a pointer entry faults below.
+        if (pte & PTE_RSVD) != 0
+            || (pte & PTE_N) != 0
+            || (pte & PTE_PBMT) == PTE_PBMT
+            || ((pte & PTE_PBMT) != 0 && !menvcfg_pbmt)
+        {
             return fault;
         }
 
@@ -318,6 +338,7 @@ pub mod pure {
                 perm: 0,
                 global: false,
                 user: false,
+                pbmt: 0,
             };
         }
 
@@ -357,6 +378,7 @@ pub mod pure {
             perm: ((pte >> 1) & 0x7) as u8,
             global: (pte & PTE_G) != 0,
             user,
+            pbmt: ((pte >> 61) & 0x3) as u8,
         }
     }
 }
@@ -478,35 +500,41 @@ impl<
     /// allow bits before the hit answers.
     fn lookup(&self, vaddr: u64, asid: u16) -> Option<(usize, ITLBEntry)> {
         let set = self.set_of(vaddr);
+        let mut found = None;
+        let mut hit_count = 0usize;
         let mut way = 0;
         while way < ITLBWays {
             let e = self.state_entries[set * ITLBWays + way];
             if pure::entry_matches(e, vaddr, asid) {
-                return Some((way, e));
+                found = Some((way, e));
+                hit_count += 1;
             }
             way += 1;
         }
-        None
+        // MMU spec section 0: a multi-hit is a protocol
+        // violation; no priority rule decides it.
+        assert!(hit_count <= 1, "ITLBCL multi-hit (MMU spec section 0)");
+        found
     }
 
     #[callee(rdy = !self.pending_req.valid(), vis = bypass)]
     pub fn itlb_req(&mut self, req: ITLBReq) {
-        // Protocol asserts (MMU spec section 4.1): fetch
-        // privilege is user, supervisor, or machine, and the
-        // operative root mode is bare or Sv39. A machine-mode
-        // fetch identity-translates with satp inoperative, and
-        // the guest roots bind a virtualized request only.
+        // Protocol asserts (MMU spec sections 4.1 and 4.15):
+        // fetch privilege is user, supervisor, or machine, and
+        // the operative root mode is bare or Sv39. A
+        // machine-mode fetch identity-translates with satp
+        // inoperative. This form is single-stage only: its
+        // walk is a first-stage walk, so a virtualized
+        // presentation is a protocol violation, never an
+        // identity translation. The integrated form owns
+        // two-stage translation.
         assert!(req.cur_priv != 2, "ITLBCL itlb_req privilege is not fetch privilege");
-        let vsatp_mode = (req.vsatp >> 60) & 0xF;
-        let hgatp_mode = (req.hgatp >> 60) & 0xF;
+        assert!(
+            !req.v && !req.force_virt,
+            "ITLBCL itlb_req virtualized presentation to the single-stage standalone form (MMU spec section 4.15)"
+        );
         let satp_mode = (req.satp >> 60) & 0xF;
-        if req.v || req.force_virt {
-            assert!(
-                (vsatp_mode == 0 || vsatp_mode == 8)
-                    && (hgatp_mode == 0 || hgatp_mode == 8),
-                "ITLBCL itlb_req guest root mode is not bare or Sv39"
-            );
-        } else if req.cur_priv != 3 {
+        if req.cur_priv != 3 {
             assert!(
                 satp_mode == 0 || satp_mode == 8,
                 "ITLBCL itlb_req satp mode is not bare or Sv39"
@@ -544,7 +572,7 @@ impl<
         if self.pending_req.valid() {
             let req = self.pending_req.peek();
             let satp_mode = (req.satp >> 60) & 0xF;
-            let identity = req.v || req.force_virt || req.cur_priv == 3 || satp_mode == 0;
+            let identity = req.cur_priv == 3 || satp_mode == 0;
             if identity {
                 if resp_used < RespQueueDepth {
                     resp_req = pure::identity_resp(req);
@@ -561,7 +589,9 @@ impl<
                 }
             } else {
                 match self.lookup(req.vaddr, pure::target_asid(req.satp)) {
-                    Some((way, e)) => {
+                    // A gate refused since the fill is a
+                    // miss: the walk faults (section 4.8).
+                    Some((way, e)) if e.pbmt == 0 || req.menvcfg_pbmt => {
                         if resp_used < RespQueueDepth {
                             if pure::entry_allows(e, req.cur_priv) {
                                 resp_req = ITLBResp {
@@ -586,7 +616,7 @@ impl<
                             let _ = self.pending_req.try_consume();
                         }
                     }
-                    None => {
+                    _ => {
                         if self.state_walkq_count < MissQueueDepth {
                             walkq_push = req;
                             walkq_push_valid = true;
@@ -653,6 +683,7 @@ impl<
                             nxt.level,
                             req.vaddr,
                             req.cur_priv == 1,
+                            req.menvcfg_pbmt,
                         );
                         if parsed.kind == WALK_TABLE {
                             nxt.ptbase = parsed.addr;
@@ -674,6 +705,7 @@ impl<
                                     global: parsed.global,
                                     user: parsed.user,
                                     page_shift: shift,
+                                    pbmt: parsed.pbmt,
                                     allow_user: parsed.user,
                                     allow_supervisor: !parsed.user,
                                 };
@@ -727,7 +759,7 @@ impl<
                 None => self.lookup(q0.vaddr, pure::target_asid(q0.satp)),
             };
             match grant_lookup {
-                Some((way, e)) => {
+                Some((way, e)) if e.pbmt == 0 || q0.menvcfg_pbmt => {
                     if resp_used < RespQueueDepth {
                         if pure::entry_allows(e, q0.cur_priv) {
                             resp_walk = ITLBResp {
@@ -752,7 +784,7 @@ impl<
                         walkq_pop = true;
                     }
                 }
-                None => {
+                _ => {
                     nxt.req = q0;
                     nxt.active = true;
                     nxt.done = false;

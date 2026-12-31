@@ -12305,6 +12305,8 @@ impl<
                                         hgatp: 0,
                                         hade_m: false,
                                         hade_h: false,
+                                        menvcfg_pbmt: false,
+                                        henvcfg_pbmt: false,
                                     });
                                     dvms[di].sent = true;
                                 }

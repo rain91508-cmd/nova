@@ -803,14 +803,21 @@ pub mod pure {
         is_dside: bool,
         sum_: bool,
         cur_priv: u8,
+        pbmte: bool,
     ) -> (u8, u64, u8, bool, u8, u8, bool) {
         let ptshift = (level as u32).wrapping_mul(9);
         let ppn = pte.wrapping_shr(10) & 0x0FFF_FFFF_FFFF;
 
         // Svpbmt (spec section 4.8): leaf PBMT 1 (NC) and 2
-        // (IO) stand; 3 is reserved and faults on any entry;
-        // a nonzero PBMT on a pointer entry faults below.
-        if (pte & (PTE_RSVD | PTE_N)) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
+        // (IO) stand while the stage enable `pbmte` stands;
+        // a nonzero value faults while the enable is clear.
+        // Value 3 is reserved and faults on any entry, enable
+        // or not; a nonzero PBMT on a pointer entry faults
+        // below in each case.
+        if (pte & (PTE_RSVD | PTE_N)) != 0
+            || (pte & PTE_PBMT) == PTE_PBMT
+            || ((pte & PTE_PBMT) != 0 && !pbmte)
+        {
             return (WALK_FAULT, 0, 0, false, PAGE_4K, 0, false);
         }
         let rwx = pte & (PTE_R | PTE_W | PTE_X);
@@ -900,6 +907,8 @@ pub mod pure {
             && a.mpp == b.mpp
             && a.v == b.v
             && a.force_virt == b.force_virt
+            && a.menvcfg_pbmt == b.menvcfg_pbmt
+            && a.henvcfg_pbmt == b.henvcfg_pbmt
     }
 
     pub fn same_miss_key_i(a: &ITLBReq, b: &ITLBReq) -> bool {
@@ -910,6 +919,8 @@ pub mod pure {
             && a.cur_priv == b.cur_priv
             && a.v == b.v
             && a.force_virt == b.force_virt
+            && a.menvcfg_pbmt == b.menvcfg_pbmt
+            && a.henvcfg_pbmt == b.henvcfg_pbmt
     }
 
     pub fn entry_range(e: &TLBEntry) -> (u64, u64) {
@@ -1009,6 +1020,45 @@ pub mod pure {
         } else {
             w.dreq.hade_h
         }
+    }
+    pub fn walk_menvcfg_pbmt(w: &WalkState) -> bool {
+        if w.is_i {
+            w.ireq.menvcfg_pbmt
+        } else {
+            w.dreq.menvcfg_pbmt
+        }
+    }
+    pub fn walk_henvcfg_pbmt(w: &WalkState) -> bool {
+        if w.is_i {
+            w.ireq.henvcfg_pbmt
+        } else {
+            w.dreq.henvcfg_pbmt
+        }
+    }
+    /// Svpbmt stage enable (spec section 4.8): the first and
+    /// guest stages take menvcfg.PBMTE; the virtual-
+    /// supervisor stage takes both bits, as the Sail
+    /// `pte_is_invalid` clause and `read_henvcfg` state it.
+    pub fn stage_pbmte(w: &WalkState, stage: u8) -> bool {
+        if stage == 1 {
+            walk_menvcfg_pbmt(w) && walk_henvcfg_pbmt(w)
+        } else {
+            walk_menvcfg_pbmt(w)
+        }
+    }
+    /// A cached entry whose folded PBMT value the presented
+    /// gate may refuse: nonzero while menvcfg.PBMTE is clear,
+    /// or nonzero on a combined entry while henvcfg.PBMTE is
+    /// clear. The folded value names no source stage, so a
+    /// refused hit is a miss and the walk re-checks each
+    /// stage leaf in its own taxonomy (spec section 4.8).
+    pub fn pbmt_hit_refused(
+        pbmt: u8,
+        two_stage: bool,
+        menvcfg_pbmt: bool,
+        henvcfg_pbmt: bool,
+    ) -> bool {
+        pbmt != 0 && (!menvcfg_pbmt || (two_stage && !henvcfg_pbmt))
     }
     /// Park a fault with its taxonomy class and tail fields.
     pub fn park_fault(w: &mut WalkState, class: u8, addr2: u64, inst: u64) {
@@ -2128,7 +2178,17 @@ impl<
                 let mut need_walk = false;
                 if micro_hit {
                     let e = lp.entry;
-                    if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                    if pure::pbmt_hit_refused(
+                        e.pbmt,
+                        two_stage,
+                        req.menvcfg_pbmt,
+                        req.henvcfg_pbmt,
+                    ) {
+                        // Gate refused since the fill: a miss,
+                        // and the walk faults or stands per
+                        // stage (spec section 4.8).
+                        need_walk = true;
+                    } else if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
                         // Fault source is the last-page entry:
                         // l1_hit is source-accurate (spec 3.2).
                         resp = pure::d_fault(&req, pcode, 0, 0);
@@ -2170,6 +2230,7 @@ impl<
                         let base = set * DTLBWays;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut w = 0;
                         while w < DTLBWays {
                             if dtlb[base + w].kind == two_stage as u8
@@ -2177,15 +2238,31 @@ impl<
                             {
                                 hit_found = true;
                                 hit_way = w;
-                                break;
+                                hit_count += 1;
                             }
                             w += 1;
                         }
+                        // Section 0: a multi-hit is a protocol
+                        // violation; no priority rule decides it.
+                        assert!(hit_count <= 1, "MMU DTLB multi-hit (spec section 0)");
                         if !hit_found {
                             need_walk = true;
                         } else {
                             let e = dtlb[base + hit_way];
-                            if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
+                            if pure::pbmt_hit_refused(
+                                e.pbmt,
+                                two_stage,
+                                req.menvcfg_pbmt,
+                                req.henvcfg_pbmt,
+                            ) {
+                                need_walk = true;
+                            } else if !pure::d_allow_ok(
+                                e.allow,
+                                eff_priv,
+                                req.sum,
+                                req.mxr,
+                                req.cmd,
+                            ) {
                                 // Fault source is the data TLB
                                 // entry: l1_hit true (spec 3.2).
                                 resp = pure::d_fault(&req, pcode, 0, 0);
@@ -2410,6 +2487,7 @@ impl<
                     let i_sets = ITLBEntries / ITLBWays;
                     let set = pure::set_index(req.vaddr, i_sets);
                     let base = set * ITLBWays;
+                    let mut hit_count = 0usize;
                     let mut w = 0;
                     while w < ITLBWays {
                         if itlb[base + w].kind == two_stage as u8
@@ -2419,15 +2497,23 @@ impl<
                             have_match = true;
                             touch_set = set;
                             touch_way = w;
-                            break;
+                            hit_count += 1;
                         }
                         w += 1;
                     }
+                    assert!(hit_count <= 1, "MMU ITLB multi-hit (spec section 0)");
                 }
                 let mut need_walk = !have_match;
                 if have_match {
                     let e = matched;
-                    if !pure::i_allow_ok(e.allow, req.cur_priv) {
+                    if pure::pbmt_hit_refused(
+                        e.pbmt,
+                        two_stage,
+                        req.menvcfg_pbmt,
+                        req.henvcfg_pbmt,
+                    ) {
+                        need_walk = true;
+                    } else if !pure::i_allow_ok(e.allow, req.cur_priv) {
                         resp = pure::i_fault(&req, pcode, 0, 0);
                         outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
                         need_walk = false;
@@ -2647,6 +2733,15 @@ impl<
                 // leaf value is the new compare value; bits already
                 // set complete the update with no second swap.
                 walkers[wi].ad_reread_wait = false;
+                // The re-read leaf is a new leaf value: a
+                // nonzero PBMT under a clear stage gate
+                // faults in that stage taxonomy and no
+                // second swap runs (spec section 4.8).
+                if (pr.data & PTE_PBMT) != 0 && !pure::stage_pbmte(&w, w.ad_stage) {
+                    let class = if w.ad_stage == 2 { 1 } else { 0 };
+                    pure::park_fault(&mut walkers[wi], class, 0, 0);
+                    continue;
+                }
                 let mask = w.ad_mask;
                 walkers[wi].leaf_pte = pr.data;
                 match w.ad_stage {
@@ -2697,8 +2792,10 @@ impl<
                     },
                 ),
             };
-            let (kind, addr, perm, global, size, pbmt, user) =
-                pure::sv39_parse_pte(pr.data, w.level, parse_addr, !w.is_i, sum_, priv_m);
+            let pbmte = pure::stage_pbmte(&w, w.stage);
+            let (kind, addr, perm, global, size, pbmt, user) = pure::sv39_parse_pte(
+                pr.data, w.level, parse_addr, !w.is_i, sum_, priv_m, pbmte,
+            );
             if kind == WALK_FAULT {
                 // Encoding fault in the stage taxonomy (4.11): a
                 // virtual-supervisor failure is a page fault with
@@ -3506,6 +3603,7 @@ impl<
                         let mut hit = TLB_ENTRY_EMPTY;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut wy = 0;
                         while wy < L2Ways {
                             if l2_valid[set][wy] {
@@ -3532,11 +3630,12 @@ impl<
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
-                                    break;
+                                    hit_count += 1;
                                 }
                             }
                             wy += 1;
                         }
+                        assert!(hit_count <= 1, "MMU L2 TLB multi-hit (spec section 0)");
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
@@ -3549,8 +3648,15 @@ impl<
                         let perm_ok =
                             pure::d_allow_ok(hit.allow, eff_priv, req.sum, req.mxr, req.cmd);
                         let ad_ok = pure::ad_hit_ok(hit.a, hit.d, pure::is_store_class(req.cmd));
-                        if perm_ok && !ad_ok {
-                            // Deficient A/D: go to the walk.
+                        if pure::pbmt_hit_refused(
+                            hit.pbmt,
+                            two_stage,
+                            req.menvcfg_pbmt,
+                            req.henvcfg_pbmt,
+                        ) || (perm_ok && !ad_ok)
+                        {
+                            // Gate refused since the fill, or
+                            // deficient A/D: go to the walk.
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
                             let a = mq_d_head.wrapping_add(qi) % MissQueueDepth;
@@ -3766,6 +3872,7 @@ impl<
                         let mut hit = TLB_ENTRY_EMPTY;
                         let mut hit_way = 0usize;
                         let mut hit_found = false;
+                        let mut hit_count = 0usize;
                         let mut wy = 0;
                         while wy < L2Ways {
                             if l2_valid[set][wy] {
@@ -3792,11 +3899,12 @@ impl<
                                     hit = e;
                                     hit_way = wy;
                                     hit_found = true;
-                                    break;
+                                    hit_count += 1;
                                 }
                             }
                             wy += 1;
                         }
+                        assert!(hit_count <= 1, "MMU L2 TLB multi-hit (spec section 0)");
                         if !hit_found {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
@@ -3806,7 +3914,13 @@ impl<
                             continue;
                         }
                         let perm_ok = pure::i_allow_ok(hit.allow, req.cur_priv);
-                        if perm_ok && !hit.a {
+                        if pure::pbmt_hit_refused(
+                            hit.pbmt,
+                            two_stage,
+                            req.menvcfg_pbmt,
+                            req.henvcfg_pbmt,
+                        ) || (perm_ok && !hit.a)
+                        {
                             l2_bank_used |= 1u64 << bank;
                             probes += 1;
                             let a = mq_i_head.wrapping_add(qi) % MissQueueDepth;
@@ -4043,16 +4157,21 @@ impl<
                             let vmid = (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(&wc[arr][si], 1, w.vs_level, prefix, asid, vmid)
                                 {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
-                                    break;
+                                    hit_count += 1;
                                 }
                                 si += 1;
                             }
+                            assert!(
+                                hit_count <= 1,
+                                "MMU walk cache multi-hit (spec section 0)"
+                            );
                             if hit {
                                 walkers[wi].vs_table_gpa = hit_ppn.wrapping_shl(12);
                                 walkers[wi].vs_level = w.vs_level.saturating_sub(1);
@@ -4076,6 +4195,7 @@ impl<
                             let mut hit = TLB_ENTRY_EMPTY;
                             let mut hit_way = 0usize;
                             let mut hit_found = false;
+                            let mut hit_count = 0usize;
                             let mut wy = 0;
                             while wy < L2Ways {
                                 if l2_valid[set][wy] && l2_kind[set][wy] == 2 {
@@ -4100,12 +4220,18 @@ impl<
                                         hit = e;
                                         hit_way = wy;
                                         hit_found = true;
-                                        break;
+                                        hit_count += 1;
                                     }
                                 }
                                 wy += 1;
                             }
-                            if hit_found {
+                            assert!(
+                                hit_count <= 1,
+                                "MMU L2 guest-stage multi-hit (spec section 0)"
+                            );
+                            if hit_found
+                                && !(hit.pbmt != 0 && !pure::walk_menvcfg_pbmt(&w))
+                            {
                                 l2_plru[set] = pure::plru_touch(L2Ways, l2_plru[set], hit_way);
                                 walkers[wi].g_perm = hit.perm;
                                 walkers[wi].g_user = hit.user;
@@ -4143,6 +4269,7 @@ impl<
                             };
                             let mut hit_ppn = 0u64;
                             let mut hit = false;
+                            let mut hit_count = 0usize;
                             let mut si = 0;
                             while si < WalkCacheEntriesPerLevel {
                                 if pure::wc_matches(
@@ -4155,10 +4282,14 @@ impl<
                                 ) {
                                     hit = true;
                                     hit_ppn = wc[arr][si].next_ppn;
-                                    break;
+                                    hit_count += 1;
                                 }
                                 si += 1;
                             }
+                            assert!(
+                                hit_count <= 1,
+                                "MMU walk cache multi-hit (spec section 0)"
+                            );
                             if hit {
                                 walkers[wi].ptbase = hit_ppn.wrapping_shl(12);
                                 walkers[wi].level = w.level.saturating_sub(1);

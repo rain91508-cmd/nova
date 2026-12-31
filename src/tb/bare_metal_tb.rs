@@ -599,6 +599,7 @@ impl<
         mxr: bool,
         satp: u64,
         hade_m: bool,
+        menvcfg_pbmt: bool,
         is_fetch: bool,
         is_store: bool,
         is_cbo_m: bool,
@@ -636,8 +637,9 @@ impl<
         const PTE_A: u64 = 1 << 6;
         const PTE_D: u64 = 1 << 7;
         // N [63] and reserved [60:54]; PBMT [62:61] is
-        // Svpbmt: leaf 1/2 stand, 3 faults, pointer nonzero
-        // faults (MMU spec section 4.8).
+        // Svpbmt: leaf 1/2 stand while menvcfg.PBMTE
+        // stands and fault while it is clear, 3 faults,
+        // pointer nonzero faults (MMU spec section 4.8).
         const PTE_UPPER_RSVD: u64 = 0x9FC0_0000_0000_0000;
         const PTE_PBMT: u64 = 0x6000_0000_0000_0000;
 
@@ -649,7 +651,10 @@ impl<
             if (pte & PTE_V) == 0 || ((pte & PTE_W) != 0 && (pte & PTE_R) == 0) {
                 return Err(fault_code);
             }
-            if (pte & PTE_UPPER_RSVD) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
+            if (pte & PTE_UPPER_RSVD) != 0
+                || (pte & PTE_PBMT) == PTE_PBMT
+                || ((pte & PTE_PBMT) != 0 && !menvcfg_pbmt)
+            {
                 return Err(fault_code);
             }
             let rwx = pte & (PTE_R | PTE_W | PTE_X);
@@ -921,6 +926,7 @@ impl<
                 req.mxr,
                 req.satp,
                 req.hade_m,
+                req.menvcfg_pbmt,
                 false,
                 is_store,
                 is_cbo_m,
@@ -988,6 +994,7 @@ impl<
                 req.mxr,
                 req.satp,
                 req.hade_m,
+                req.menvcfg_pbmt,
                 true,
                 false,
                 false,
