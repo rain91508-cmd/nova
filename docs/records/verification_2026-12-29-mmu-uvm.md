@@ -88,7 +88,7 @@ Closure over the defined coverage bins is not spec closure.
 | 1 scope | direct lane tests, parent queue test, standalone tests | covered: S5, `tests/mmu_b63.rs`, `tests/itlb.rs` |
 | 2 parameters | config refusal probes, default smoke, walk-cache refusal probes | covered: S6 census and refusal tests, `tests/mmu_b64.rs` |
 | 3.1 data request | echo fields, canonical assert in S1 tests, cmd classes | covered |
-| 3.2 data response | scoreboard, reserved zero illegal bin | covered: PMA classification and Svpbmt directed tests (`tests/mmu_pma.rs`, 2026-12-30); leaf PBMT 1/2 classify, reserved 3 and pointer nonzero fault, fetch leaf PBMT stands |
+| 3.2 data response | scoreboard, reserved zero illegal bin | covered: PMA classification and Svpbmt directed tests (`tests/mmu_pma.rs`, 2026-12-30); leaf PBMT 1/2 classify, reserved 3 and pointer nonzero fault, fetch leaf PBMT stands; PBMTE gating directed tests 2026-12-31 (`landing_2026-12-31-mmu-pbmte-gating.md`) |
 | 3.3 instruction ports | fetch walk, hit, fault, perm bits | covered |
 | 3.4 page table ports | reactive responder, size assert, CAS, fault injection | covered |
 | 3.5 fence port | form and scope as presented, ready gate, producer form and scope | covered: S4 producer presents true form and scope |

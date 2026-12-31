@@ -410,6 +410,8 @@ pub mod pure {
             && a.hgatp == b.hgatp
             && a.hade_m == b.hade_m
             && a.hade_h == b.hade_h
+            && a.menvcfg_pbmt == b.menvcfg_pbmt
+            && a.henvcfg_pbmt == b.henvcfg_pbmt
     }
 
     pub fn make_itlb_req_fetch(req: FetchToICacheReq) -> ITLBReq {
@@ -429,6 +431,8 @@ pub mod pure {
             hgatp: req.hgatp,
             hade_m: req.hade_m,
             hade_h: req.hade_h,
+            menvcfg_pbmt: req.menvcfg_pbmt,
+            henvcfg_pbmt: req.henvcfg_pbmt,
         }
     }
 
@@ -454,6 +458,8 @@ pub mod pure {
             hgatp: req.hgatp,
             hade_m: req.hade_m,
             hade_h: req.hade_h,
+            menvcfg_pbmt: req.menvcfg_pbmt,
+            henvcfg_pbmt: req.henvcfg_pbmt,
         }
     }
 }

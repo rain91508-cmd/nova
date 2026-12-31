@@ -988,6 +988,13 @@ impl<const NUM_THREADS: usize, const NUM_PHYS_FFLAGS: usize, const FFLAGS_WP: us
             // does not exist: the walk updates A/D bits itself, matching Sail.
             hade_m: true,
             hade_h: ((st.henvcfg >> 61) & 1) != 0,
+            // PBMTE is bit 62 of each environment
+            // configuration register (MMU spec 4.8). The
+            // raw stored bits ride the context; the MMU
+            // applies the stage rule, so the virtual-
+            // supervisor stage needs both bits set.
+            menvcfg_pbmt: ((st.menvcfg >> 62) & 1) != 0,
+            henvcfg_pbmt: ((st.henvcfg >> 62) & 1) != 0,
             size: 0,
             tcsr_gen: self.tcsr_gen[tid],
         }

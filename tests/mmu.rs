@@ -274,8 +274,8 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
     let valid_nleaf: u64 = (0x80001u64 << 10) | 0x01;
     let valid_leaf: u64 = (0x80002u64 << 10) | 0xC7;
 
-    assert_eq!(sv39_parse_pte(valid_nleaf, 2, 0x1000, true, false, 1).0, 0); // WALK_TABLE
-    assert_eq!(sv39_parse_pte(valid_leaf, 0, 0x1000, true, false, 1).0, 1);  // WALK_LEAF
+    assert_eq!(sv39_parse_pte(valid_nleaf, 2, 0x1000, true, false, 1, true).0, 0); // WALK_TABLE
+    assert_eq!(sv39_parse_pte(valid_leaf, 0, 0x1000, true, false, 1, true).0, 1);  // WALK_LEAF
 
     // Every reserved/N upper bit [63:54] except PBMT [62:61]
     // (including bits 59 and 60) must fault on both non-leaf
@@ -284,7 +284,7 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
     for bit in 54u32..=63u32 {
         let mask = 1u64 << bit;
         assert_eq!(
-            sv39_parse_pte(valid_nleaf | mask, 2, 0x1000, true, false, 1).0,
+            sv39_parse_pte(valid_nleaf | mask, 2, 0x1000, true, false, 1, true).0,
             2, // WALK_FAULT
             "non-leaf PTE with bit {bit} set must fault"
         );
@@ -292,7 +292,7 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
             continue; // Svpbmt leaf values, checked below.
         }
         assert_eq!(
-            sv39_parse_pte(valid_leaf | mask, 0, 0x1000, true, false, 1).0,
+            sv39_parse_pte(valid_leaf | mask, 0, 0x1000, true, false, 1, true).0,
             2, // WALK_FAULT
             "leaf PTE with bit {bit} set must fault"
         );
@@ -310,19 +310,49 @@ fn test_mmu_sv39_reserved_pte_bits_59_60_fault() {
             is_dside,
             false,
             1,
+            true,
         );
         assert_eq!(parsed.0, 1, "leaf PBMT {pbmt} stands"); // WALK_LEAF
         assert_eq!(parsed.5, pbmt as u8, "leaf PBMT {pbmt} returns");
     }
     assert_eq!(
-        sv39_parse_pte(valid_leaf | (3 << 61), 0, 0x1000, true, false, 1).0,
+        sv39_parse_pte(valid_leaf | (3 << 61), 0, 0x1000, true, false, 1, true).0,
         2, // WALK_FAULT
         "leaf PBMT 3 is reserved and faults"
     );
     assert_eq!(
-        sv39_parse_pte(valid_nleaf | (3 << 61), 2, 0x1000, true, false, 1).0,
+        sv39_parse_pte(valid_nleaf | (3 << 61), 2, 0x1000, true, false, 1, true).0,
         2, // WALK_FAULT
         "non-leaf PBMT 3 is reserved and faults"
+    );
+
+    // PBMTE gate (section 4.8): a nonzero leaf value faults
+    // while the stage enable is clear, on both sides; value
+    // 0 stands; reserved 3 and a nonzero pointer value
+    // fault with the enable clear too.
+    for pbmt in [1u64, 2] {
+        for is_dside in [true, false] {
+            assert_eq!(
+                sv39_parse_pte(valid_leaf | (pbmt << 61), 0, 0x1000, is_dside, false, 1, false).0,
+                2,
+                "leaf PBMT {pbmt} faults while PBMTE is clear"
+            );
+        }
+        assert_eq!(
+            sv39_parse_pte(valid_nleaf | (pbmt << 61), 2, 0x1000, true, false, 1, false).0,
+            2,
+            "pointer PBMT {pbmt} faults while PBMTE is clear"
+        );
+    }
+    assert_eq!(
+        sv39_parse_pte(valid_leaf, 0, 0x1000, true, false, 1, false).0,
+        1,
+        "leaf PBMT 0 stands while PBMTE is clear"
+    );
+    assert_eq!(
+        sv39_parse_pte(valid_leaf | (3 << 61), 0, 0x1000, true, false, 1, false).0,
+        2,
+        "leaf PBMT 3 faults while PBMTE is clear"
     );
 }
 

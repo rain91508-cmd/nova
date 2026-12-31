@@ -705,3 +705,148 @@ fn walk_cache_capacity_refuses_zero() {
 fn walk_cache_lookups_refuses_zero() {
     let _ = MMUCL::<16, 8, 8, 16, 4, 2, 8, 16, 4, 4, 2, 2, 2, 7, 0>::construct();
 }
+
+// ---- PBMTE gating, two stages (spec sections 4.8, 4.9) ----
+
+fn pbmte_req(tag: usize, vaddr: u64, menv: bool, henv: bool) -> TranslateReq {
+    let mut r = d_req(tag, vaddr, MMU_CMD_LD);
+    r.menvcfg_pbmt = menv;
+    r.henvcfg_pbmt = henv;
+    r
+}
+
+/// Virtual-supervisor leaf PBMT 1, guest leaf PBMT 0: the
+/// stage takes both enable bits. Either bit clear faults
+/// with the load page-fault code 13, never the guest code.
+#[test]
+fn pbmte_vs_leaf_needs_both_bits() {
+    for (menv, henv, stands) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let mut h = Harness::new();
+        h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD | (1u64 << 61), 0);
+        h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+        h.send_d(pbmte_req(1, 0x1234, menv, henv));
+        let r = h.wait_d(1);
+        assert_eq!(
+            !r.fault.fault_valid, stands,
+            "menv {menv} henv {henv} fault {:#x}",
+            r.fault.fault_code
+        );
+        if stands {
+            assert_eq!(r.paddr, 0x4000_0234);
+            assert_eq!(r.memory_type, 1, "VS NC value folds");
+        } else {
+            assert_eq!(r.fault.fault_code, 13, "VS stage fault taxonomy");
+        }
+    }
+}
+
+/// Guest leaf PBMT 2, virtual-supervisor leaf PBMT 0: the
+/// stage takes the machine bit alone. A clear hypervisor
+/// bit stands; a clear machine bit faults with the guest
+/// load page-fault code 21.
+#[test]
+fn pbmte_guest_leaf_needs_machine_bit() {
+    for (menv, henv, stands) in [
+        (true, true, true),
+        (true, false, true),
+        (false, true, false),
+        (false, false, false),
+    ] {
+        let mut h = Harness::new();
+        h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+        h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD | (2u64 << 61), 0);
+        h.send_d(pbmte_req(1, 0x1234, menv, henv));
+        let r = h.wait_d(1);
+        assert_eq!(
+            !r.fault.fault_valid, stands,
+            "menv {menv} henv {henv} fault {:#x}",
+            r.fault.fault_code
+        );
+        if stands {
+            assert_eq!(r.paddr, 0x4000_0234);
+            assert_eq!(r.memory_type, 2, "guest IO value folds");
+        } else {
+            assert_eq!(r.fault.fault_code, 21, "guest stage fault taxonomy");
+        }
+    }
+}
+
+/// Reserved PBMT 3 faults in its stage taxonomy with both
+/// enable bits clear too; the gate never rescues it.
+#[test]
+fn pbmte_reserved_faults_gate_clear() {
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD | (3u64 << 61), 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(pbmte_req(1, 0x1234, false, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 13, "VS reserved value faults 13");
+
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD | (3u64 << 61), 0);
+    h.send_d(pbmte_req(1, 0x1234, false, false));
+    let r = h.wait_d(1);
+    assert_eq!(r.fault.fault_code, 21, "guest reserved value faults 21");
+}
+
+/// Hit under a later clear, guest source (section 4.8):
+/// the combined entry holds the folded guest value. A
+/// clear hypervisor bit re-walks and stands, because only
+/// the guest leaf holds a nonzero value and the machine
+/// bit stands. A clear machine bit faults 21. The entry
+/// stands through each case; no fence is presented.
+#[test]
+fn pbmte_combined_hit_guest_source() {
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD, 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD | (1u64 << 61), 0);
+    h.send_d(pbmte_req(1, 0x1234, true, true));
+    let r = h.wait_d(1);
+    assert!(!r.fault.fault_valid && !r.l1_hit, "fill walk stands");
+    h.send_d(pbmte_req(2, 0x1234, true, true));
+    let r = h.wait_d(2);
+    assert!(r.l1_hit, "combined hit stands gate set");
+    let reads = h.reads();
+    h.send_d(pbmte_req(3, 0x1234, true, false));
+    let r = h.wait_d(3);
+    assert!(!r.fault.fault_valid, "guest value stands, henv clear");
+    assert_eq!(r.paddr, 0x4000_0234);
+    assert_eq!(r.memory_type, 1);
+    assert!(h.reads() > reads, "refused combined hit re-walks");
+    h.send_d(pbmte_req(4, 0x1234, false, true));
+    let r = h.wait_d(4);
+    assert_eq!(r.fault.fault_code, 21, "machine bit clear faults guest");
+    assert!(!r.l1_hit, "fault answers from the walk");
+    h.send_d(pbmte_req(5, 0x1234, true, true));
+    let r = h.wait_d(5);
+    assert!(r.l1_hit, "entry stands through the fault");
+}
+
+/// Hit under a later clear, virtual-supervisor source: a
+/// clear hypervisor bit faults 13 and a clear machine bit
+/// faults 13, each from the re-walk.
+#[test]
+fn pbmte_combined_hit_vs_source() {
+    let mut h = Harness::new();
+    h.install_vs_leaf(0x1000, 0x40_0000, VS_RWAD | (1u64 << 61), 0);
+    h.install_g_leaf(0x40_0000, 0x4000_0000, RWUAD, 0);
+    h.send_d(pbmte_req(1, 0x1234, true, true));
+    let r = h.wait_d(1);
+    assert!(!r.fault.fault_valid, "fill walk stands");
+    h.send_d(pbmte_req(2, 0x1234, true, false));
+    let r = h.wait_d(2);
+    assert_eq!(r.fault.fault_code, 13, "henv clear faults VS source");
+    assert!(!r.l1_hit, "fault answers from the walk");
+    h.send_d(pbmte_req(3, 0x1234, false, true));
+    let r = h.wait_d(3);
+    assert_eq!(r.fault.fault_code, 13, "menv clear faults VS source");
+    h.send_d(pbmte_req(4, 0x1234, true, true));
+    let r = h.wait_d(4);
+    assert!(r.l1_hit, "entry stands through the faults");
+}

@@ -154,6 +154,8 @@ violation. An assertion fails the run on that violation.
 | `hgatp` | 64 | Guest translation root |
 | `hade_m` | 1 | Machine accessed-dirty delegation |
 | `hade_h` | 1 | Hypervisor accessed-dirty delegation |
+| `menvcfg_pbmt` | 1 | Machine page-based memory type enable |
+| `henvcfg_pbmt` | 1 | Hypervisor page-based memory type enable |
 
 | `cmd` | Access class |
 |---|---|
@@ -572,12 +574,33 @@ classification takes the value as its second input. The
 precedence rule stands at LSQ Block section 5.2. A nonzero
 value overrides the cacheable bit of the region.
 
-No enable bit gates the value. The machine and hypervisor
-environment configuration fields gate nothing here. A leaf
-value of 1 or 2 stands in each privilege and stage. The
-instruction response carries no memory type. A fetch leaf
-value of 1 or 2 stands and drops. The fetch answer names
-no memory type.
+An enable bit gates the value. The field `menvcfg_pbmt`
+carries the machine enable bit. The field `henvcfg_pbmt`
+carries the hypervisor enable bit. The context fields ride
+each request. The walk uses the latched fields. A later
+register write does not move the walk.
+
+A nonzero leaf value faults while the stage enable is
+clear. The first stage takes the machine bit. The guest
+stage takes the machine bit. The virtual-supervisor stage
+takes both bits. A clear bit in either field faults that
+stage. Value 0 stands in each case. Value 3 faults in each
+case. A nonzero pointer value faults in each case.
+
+A hit checks the presented fields first. A nonzero held
+value with a clear presented enable is a miss. No hit
+answer stands for that request. The walk checks each stage
+leaf again. The walk faults in the taxonomy of the
+refusing stage. The walk answers where only the guest leaf
+holds a nonzero value and the machine bit stands. The
+entry stands through the fault. A later request with the
+enable set hits the entry. No fence is necessary for the
+gate change alone.
+
+The instruction response carries no memory type. A fetch
+leaf value of 1 or 2 stands under the same gate. The value
+then drops. A fetch leaf faults while the stage enable is
+clear. The fetch answer names no memory type.
 
 The user bit checks against privilege. A user page faults for
 supervisor fetch. A user page faults for supervisor data
@@ -602,6 +625,11 @@ The guest leaf gives a guest physical address. A final guest walk
 translates that address. The effective permission is the intersection of
 both stages. The accessed bit is the intersection of both leaves. The
 dirty bit is the intersection of both leaves.
+
+Each stage leaf checks its own gate. The
+virtual-supervisor leaf takes both enable bits. The guest
+leaf takes the machine bit. An implicit guest translation
+takes the machine bit too.
 
 The page-based memory type folds by select. A nonzero
 virtual-supervisor value stands. A zero virtual-supervisor
@@ -817,6 +845,10 @@ completion.
 The standalone form checks regime before each hit. A bare request
 identity-translates. A machine-mode fetch identity-translates. A
 privilege check precedes the hit. The entry stores the user bit.
+The standalone walk is a first-stage walk. The machine enable
+bit gates a nonzero leaf value. The entry holds the value. A
+hit with a clear presented enable is a miss. The walk then
+faults.
 
 The entry stores the page size. The entry stores the allow bits.
 

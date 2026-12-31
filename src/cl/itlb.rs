@@ -90,6 +90,9 @@ pub struct ITLBEntry {
     pub user: bool,
     /// Page size as a shift: 12, 21, or 30.
     pub page_shift: u8,
+    /// Leaf PBMT value held for the gate re-check on a hit
+    /// (spec section 4.8); the response carries no type.
+    pub pbmt: u8,
     /// Allow bits pre-decoded at fill, one for each privilege.
     pub allow_user: bool,
     pub allow_supervisor: bool,
@@ -104,6 +107,7 @@ pub const ITLB_ENTRY_EMPTY: ITLBEntry = ITLBEntry {
     global: false,
     user: false,
     page_shift: 12,
+    pbmt: 0,
     allow_user: false,
     allow_supervisor: false,
 };
@@ -144,6 +148,7 @@ pub struct ParsedPte {
     pub perm: u8,
     pub global: bool,
     pub user: bool,
+    pub pbmt: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -287,7 +292,13 @@ pub mod pure {
 
     /// Parse one Sv39 PTE for an instruction fetch walk (no X-bit
     /// check here; I-cache checks X in the response perm bits).
-    pub fn sv39_parse_pte(pte: u64, level: u8, vaddr: u64, s_mode: bool) -> ParsedPte {
+    pub fn sv39_parse_pte(
+        pte: u64,
+        level: u8,
+        vaddr: u64,
+        s_mode: bool,
+        menvcfg_pbmt: bool,
+    ) -> ParsedPte {
         let ptshift: u32 = (level as u32) * 9;
         let ppn: u64 = (pte >> 10) & 0x0FFF_FFFF_FFFF;
         let fault = ParsedPte {
@@ -296,15 +307,22 @@ pub mod pure {
             perm: 0,
             global: false,
             user: false,
+            pbmt: 0,
         };
 
         // Svpbmt (MMU spec section 4.8): a leaf PBMT of 1
-        // (NC) or 2 (IO) stands on a fetch walk; the fetch
-        // response carries no memory type, so the value
-        // drops here. The reserved value 3 faults on any
-        // entry, and a nonzero PBMT on a pointer entry
-        // faults below.
-        if (pte & PTE_RSVD) != 0 || (pte & PTE_N) != 0 || (pte & PTE_PBMT) == PTE_PBMT {
+        // (NC) or 2 (IO) stands on a fetch walk while
+        // menvcfg.PBMTE stands, and faults while it is
+        // clear; the fetch response carries no memory type,
+        // so the value drops on the answer and stands in
+        // the entry for the hit re-check. The reserved
+        // value 3 faults on any entry, and a nonzero PBMT
+        // on a pointer entry faults below.
+        if (pte & PTE_RSVD) != 0
+            || (pte & PTE_N) != 0
+            || (pte & PTE_PBMT) == PTE_PBMT
+            || ((pte & PTE_PBMT) != 0 && !menvcfg_pbmt)
+        {
             return fault;
         }
 
@@ -318,6 +336,7 @@ pub mod pure {
                 perm: 0,
                 global: false,
                 user: false,
+                pbmt: 0,
             };
         }
 
@@ -357,6 +376,7 @@ pub mod pure {
             perm: ((pte >> 1) & 0x7) as u8,
             global: (pte & PTE_G) != 0,
             user,
+            pbmt: ((pte >> 61) & 0x3) as u8,
         }
     }
 }
@@ -561,7 +581,9 @@ impl<
                 }
             } else {
                 match self.lookup(req.vaddr, pure::target_asid(req.satp)) {
-                    Some((way, e)) => {
+                    // A gate refused since the fill is a
+                    // miss: the walk faults (section 4.8).
+                    Some((way, e)) if e.pbmt == 0 || req.menvcfg_pbmt => {
                         if resp_used < RespQueueDepth {
                             if pure::entry_allows(e, req.cur_priv) {
                                 resp_req = ITLBResp {
@@ -586,7 +608,7 @@ impl<
                             let _ = self.pending_req.try_consume();
                         }
                     }
-                    None => {
+                    _ => {
                         if self.state_walkq_count < MissQueueDepth {
                             walkq_push = req;
                             walkq_push_valid = true;
@@ -653,6 +675,7 @@ impl<
                             nxt.level,
                             req.vaddr,
                             req.cur_priv == 1,
+                            req.menvcfg_pbmt,
                         );
                         if parsed.kind == WALK_TABLE {
                             nxt.ptbase = parsed.addr;
@@ -674,6 +697,7 @@ impl<
                                     global: parsed.global,
                                     user: parsed.user,
                                     page_shift: shift,
+                                    pbmt: parsed.pbmt,
                                     allow_user: parsed.user,
                                     allow_supervisor: !parsed.user,
                                 };
@@ -727,7 +751,7 @@ impl<
                 None => self.lookup(q0.vaddr, pure::target_asid(q0.satp)),
             };
             match grant_lookup {
-                Some((way, e)) => {
+                Some((way, e)) if e.pbmt == 0 || q0.menvcfg_pbmt => {
                     if resp_used < RespQueueDepth {
                         if pure::entry_allows(e, q0.cur_priv) {
                             resp_walk = ITLBResp {
@@ -752,7 +776,7 @@ impl<
                         walkq_pop = true;
                     }
                 }
-                None => {
+                _ => {
                     nxt.req = q0;
                     nxt.active = true;
                     nxt.done = false;

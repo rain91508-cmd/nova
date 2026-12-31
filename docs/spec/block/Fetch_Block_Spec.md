@@ -312,6 +312,8 @@ concept. ICache §4.8b supplies opaque line references.
 | `icache_req_hgatp[maxFetchReqPerCycle]` | 64 | Guest translation root |
 | `icache_req_hade_m[maxFetchReqPerCycle]` | 1 | Machine access delegation |
 | `icache_req_hade_h[maxFetchReqPerCycle]` | 1 | Hypervisor access delegation |
+| `icache_req_menvcfg_pbmt[maxFetchReqPerCycle]` | 1 | Machine page-based memory type enable |
+| `icache_req_henvcfg_pbmt[maxFetchReqPerCycle]` | 1 | Hypervisor page-based memory type enable |
 | `icache_resp_valid[maxFetchReqPerCycle]` | 1 | Response is valid |
 | `icache_resp_ready[maxFetchReqPerCycle]` | 1 | Fetch accepts the response |
 | `icache_resp_data[maxFetchReqPerCycle]` | `CacheLineWidth * 8` | Bytes on a successful data response |

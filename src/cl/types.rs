@@ -189,6 +189,12 @@ pub struct VMContext {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    /// menvcfg.PBMTE (bit 62): Svpbmt enable for the
+    /// first and guest stages (MMU spec section 4.8).
+    pub menvcfg_pbmt: bool,
+    /// henvcfg.PBMTE (bit 62): Svpbmt enable for the
+    /// virtual-supervisor stage, with menvcfg_pbmt.
+    pub henvcfg_pbmt: bool,
     pub size: u8,
     pub tcsr_gen: u64,
 }
@@ -206,6 +212,10 @@ pub const VM_CONTEXT_M_BARE: VMContext = VMContext {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
+    // Reset value: both PBMTE bits clear. A composed
+    // presentation names the live CSR bits instead.
+    menvcfg_pbmt: false,
+    henvcfg_pbmt: false,
     size: 0,
     tcsr_gen: 0,
 };
@@ -1495,6 +1505,8 @@ pub struct ITLBReq {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    pub menvcfg_pbmt: bool,
+    pub henvcfg_pbmt: bool,
 }
 
 pub const ITLB_REQ_EMPTY: ITLBReq = ITLBReq {
@@ -1513,6 +1525,12 @@ pub const ITLB_REQ_EMPTY: ITLBReq = ITLBReq {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
+    // Testbench default: PBMTE set, so a harness that does
+    // not name the gate keeps Svpbmt leaf values standing.
+    // Composed producers overwrite both fields from CSR
+    // state (reset clear) on every presentation.
+    menvcfg_pbmt: true,
+    henvcfg_pbmt: true,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1863,6 +1881,8 @@ pub struct FetchToICacheReq {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    pub menvcfg_pbmt: bool,
+    pub henvcfg_pbmt: bool,
     pub size: usize,
     /// FE-7: access-only tag/residency check (no data array read, no MSHR alloc).
     pub check_only: bool,
@@ -1883,6 +1903,12 @@ pub const FETCH_TO_ICACHE_REQ_EMPTY: FetchToICacheReq = FetchToICacheReq {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
+    // Testbench default: PBMTE set, so a harness that does
+    // not name the gate keeps Svpbmt leaf values standing.
+    // Composed producers overwrite both fields from CSR
+    // state (reset clear) on every presentation.
+    menvcfg_pbmt: true,
+    henvcfg_pbmt: true,
     size: FT_SIZE,
     check_only: false,
 };
@@ -1982,6 +2008,8 @@ pub struct ICacheFlushReq {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    pub menvcfg_pbmt: bool,
+    pub henvcfg_pbmt: bool,
 }
 
 pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
@@ -2001,6 +2029,12 @@ pub const ICACHE_FLUSH_REQ_EMPTY: ICacheFlushReq = ICacheFlushReq {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
+    // Testbench default: PBMTE set, so a harness that does
+    // not name the gate keeps Svpbmt leaf values standing.
+    // Composed producers overwrite both fields from CSR
+    // state (reset clear) on every presentation.
+    menvcfg_pbmt: true,
+    henvcfg_pbmt: true,
 };
 
 impl Default for ICacheFlushReq {
@@ -3938,6 +3972,8 @@ pub struct TranslateReq {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    pub menvcfg_pbmt: bool,
+    pub henvcfg_pbmt: bool,
 }
 
 pub const TRANSLATE_REQ_EMPTY: TranslateReq = TranslateReq {
@@ -3960,6 +3996,12 @@ pub const TRANSLATE_REQ_EMPTY: TranslateReq = TranslateReq {
     hgatp: 0,
     hade_m: false,
     hade_h: false,
+    // Testbench default: PBMTE set, so a harness that does
+    // not name the gate keeps Svpbmt leaf values standing.
+    // Composed producers overwrite both fields from CSR
+    // state (reset clear) on every presentation.
+    menvcfg_pbmt: true,
+    henvcfg_pbmt: true,
 };
 
 impl Default for TranslateReq {

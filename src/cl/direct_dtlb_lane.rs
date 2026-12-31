@@ -26,7 +26,7 @@
 //!
 //! Named composed-wiring blockers (not papered over here):
 //! - Context source: the bridge must supply per-request context
-//!   (privilege, satp/vsatp/hgatp, SUM/MXR, hade) for the
+//!   (privilege, satp/vsatp/hgatp, SUM/MXR, hade, PBMTE) for the
 //!   request's tid; `DirectDtlbReq` alone cannot drive MMUCL.
 //! - C1 guarantee: current MMUCL has one pending data-request
 //!   slot shared with the MMU direct lane (B63) and a queued response
@@ -58,6 +58,8 @@ pub struct DirectDtlbContext {
     pub hgatp: u64,
     pub hade_m: bool,
     pub hade_h: bool,
+    pub menvcfg_pbmt: bool,
+    pub henvcfg_pbmt: bool,
     pub epoch: u64,
 }
 
@@ -183,6 +185,8 @@ impl<const N: usize> DirectDtlbLane<N> {
             hgatp: ctx.hgatp,
             hade_m: ctx.hade_m,
             hade_h: ctx.hade_h,
+            menvcfg_pbmt: ctx.menvcfg_pbmt,
+            henvcfg_pbmt: ctx.henvcfg_pbmt,
         })
     }
 
