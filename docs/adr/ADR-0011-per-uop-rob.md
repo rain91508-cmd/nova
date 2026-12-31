@@ -31,6 +31,11 @@ The spec adopts one ROB entry per uop.
 - Fault-record sibling identity is range identity: the latch
   holds sibling-0 `rob_idx` as base; a sibling matches when
   `rob_idx == base + uop_idx`. No `pc` matching.
+- Carve-out (ruled 2026-12-30, form a): the AMO pair is one
+  uop and holds one ROB entry. Its load half and store half
+  are queue entries of that uop, not split uops, so no
+  partial-commit state exists for the pair. LR and SC are
+  separate instructions, each with its own ROB entry.
 - Store retire commit conjunct is the uop's own commit
   release. Trap grant, trap `vstart`, ordered link-order
   drain, and unordered NC/device fault rules are unchanged:
