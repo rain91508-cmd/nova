@@ -398,6 +398,12 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
     #[callee]
     pub fn free_store(&mut self, req: SsStoreKey) {
         assert!(req.tid < NT, "StoreSetV2::free_store tid out of range");
+        // Fail loud, never drop: a lost free_store leaves a
+        // stale storeList record (Parent order 8b).
+        assert!(
+            !self.pending_free_store.is_full(),
+            "StoreSetV2::free_store listener batch overflow: free edge would be lost"
+        );
         self.pending_free_store.push(req);
     }
 

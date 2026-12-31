@@ -3401,14 +3401,29 @@ impl<
             let mut k = 0;
             while k < fr.len {
                 let it = fr.items[k];
-                let _ = self.c_ss_free.try_call(SsStoreKey {
-                    tid: it.tid,
-                    vsq_id: it.vsq_id,
-                });
-                let _ = self.c_psq_cancel_ret.try_call(PsqUopKey {
-                    tid: it.tid,
-                    vsq_pos: it.pos,
-                });
+                // Fail loud, never drop: try_call returns None
+                // when the listener batch is full, and a lost
+                // free edge leaks credits / stale records
+                // (orders 8b/8c, VSQ pacing bounds the burst
+                // to one notify batch per pass).
+                assert!(
+                    self.c_ss_free
+                        .try_call(SsStoreKey {
+                            tid: it.tid,
+                            vsq_id: it.vsq_id,
+                        })
+                        .is_some(),
+                    "Parent order 8b free_store dropped: listener not ready"
+                );
+                assert!(
+                    self.c_psq_cancel_ret
+                        .try_call(PsqUopKey {
+                            tid: it.tid,
+                            vsq_pos: it.pos,
+                        })
+                        .is_some(),
+                    "Parent order 8c cancel_return dropped: listener not ready"
+                );
                 k += 1;
             }
         }

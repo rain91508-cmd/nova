@@ -652,7 +652,12 @@ pub struct PhysicalStoreQueueCL<
     #[pending]
     pending_redirect: Pending<PsqRedirectCleanReq>,
     #[pending]
-    pending_cancel_return: PendingBatch<PsqUopKey, 8>,
+    // Width matches the VSQ free-notify burst
+    // (VSQ_FREE_NOTIFY_MAX = 16): Parent order 8c fires one
+    // cancel_return per FREE/DEALLOC in the same cycle, and a
+    // narrower batch silently drops the tail of a bulk squash
+    // async-free, leaving stale meta pinning the frontier.
+    pending_cancel_return: PendingBatch<PsqUopKey, 16>,
     #[pending]
     pending_zero_part: PendingBatch<PsqUopKey, 4>,
     #[pending]
@@ -873,6 +878,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     #[callee]
     pub fn cancel_return(&mut self, req: PsqUopKey) {
         assert!(req.tid < NT, "PSQ::cancel_return tid out of range");
+        // Fail loud, never drop: a lost cancel_return leaks
+        // credits and pins the frontier (Parent order 8c).
+        assert!(
+            !self.pending_cancel_return.is_full(),
+            "PSQ::cancel_return listener batch overflow: free edge would be lost"
+        );
         self.pending_cancel_return.push(req);
     }
 

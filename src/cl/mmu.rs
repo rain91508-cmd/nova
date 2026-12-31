@@ -1207,12 +1207,14 @@ pub mod pure {
         }
         w.park_kind = 1;
     }
-    /// Guest leaf reached (walk or L2 guest row). Returns false
-    /// only when an L2 row lacks A/D bits a delegated update must
-    /// set: the caller then walks to reach the leaf entry.
-    pub fn guest_leaf_done(w: &mut WalkState, from_l2: bool) -> bool {
+    /// Guest permission for the implicit purpose in force:
+    /// the final command, a table fetch read, or an A/D
+    /// implicit store write (spec sections 4.9, 4.10). The
+    /// guest row fill and the leaf check share this one
+    /// predicate, so a denied guest leaf fills no row.
+    pub fn guest_perm_ok(w: &WalkState) -> bool {
         let cmd = walk_cmd(w);
-        let perm_ok = match w.implicit {
+        match w.implicit {
             1 => w.g_perm & ITLB_PERM_R != 0,
             2 => w.g_perm & ITLB_PERM_W != 0,
             _ => {
@@ -1224,7 +1226,14 @@ pub mod pure {
                     w.g_perm & ITLB_PERM_R != 0 || (w.dreq.mxr && w.g_perm & ITLB_PERM_X != 0)
                 }
             }
-        };
+        }
+    }
+    /// Guest leaf reached (walk or L2 guest row). Returns false
+    /// only when an L2 row lacks A/D bits a delegated update must
+    /// set: the caller then walks to reach the leaf entry.
+    pub fn guest_leaf_done(w: &mut WalkState, from_l2: bool) -> bool {
+        let cmd = walk_cmd(w);
+        let perm_ok = guest_perm_ok(w);
         if !perm_ok {
             match w.implicit {
                 1 => park_fault(w, 1, w.gpa.wrapping_shr(2), 0x3000),
@@ -1998,8 +2007,16 @@ impl<
             let mut pops = 1usize;
             if LANES == 2 && self.state_i_resp_count > 1 && self.itlb_resp2.rdy() {
                 let idx2 = self.state_i_resp_head.wrapping_add(1) % RespQueueDepth;
-                self.itlb_resp2.call(self.state_i_resp[idx2]);
-                pops = 2;
+                // The fence gate covers the second pop as it
+                // covers the head: a gated second response
+                // stays queued (spec section 4.13).
+                if !(self.state_fence_active
+                    && self.state_i_resp_gen[idx2] < self.state_fence_gen
+                    && !self.state_i_resp_ident[idx2])
+                {
+                    self.itlb_resp2.call(self.state_i_resp[idx2]);
+                    pops = 2;
+                }
             }
             self.next_i_pop.set(pops);
         }
@@ -2948,7 +2965,11 @@ impl<
                 pure::vs_leaf_done(&mut walkers[wi]);
             } else if w.stage == 2 {
                 // Guest leaf: save it, fill the L2 guest-stage row
-                // (2M cap), then the implicit or final check.
+                // (2M cap) when the leaf grants the implicit
+                // purpose, then the implicit or final check. A
+                // denied guest leaf fills nothing (section
+                // 4.9); a granted sub-walk fill stands after a
+                // later fault.
                 walkers[wi].g_leaf_pte = pr.data;
                 walkers[wi].g_leaf_pte_paddr = w.leaf_pte_paddr;
                 walkers[wi].g_perm = perm;
@@ -2959,7 +2980,7 @@ impl<
                 walkers[wi].g_a = (pr.data & PTE_A) != 0;
                 walkers[wi].g_d = (pr.data & PTE_D) != 0;
                 walkers[wi].aux_paddr = addr;
-                {
+                if pure::guest_perm_ok(&walkers[wi]) {
                     let l2_sz = if size == PAGE_1G { PAGE_2M } else { size };
                     let grow = TLBEntry {
                         valid: true,

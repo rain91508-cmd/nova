@@ -722,3 +722,237 @@ fn controller_threads_independent() {
     c.ticks(4);
     assert_eq!(c.complete.borrow().count, 2);
 }
+
+// ---- Dual-request form (LANES=2) fence gate ----
+// Same geometry as DUT, LANES=2 appended.
+type DualDUT = MMUCL<8, 4, 8, 8, 4, 1, 4, 8, 4, 2, 4, 2, 2, 7, 1, 2, 2>;
+const PTE_X: u64 = 0x08;
+
+struct DualHarness {
+    sim: Sim,
+    dut: ratchet::CompHandle<DualDUT>,
+    i0: ratchet::CompHandle<IRespSink>,
+    i1: ratchet::CompHandle<IRespSink>,
+    pl2_req: ratchet::CompHandle<Pl2ReqSink>,
+    in0: Caller<ITLBReq, ()>,
+    in1: Caller<ITLBReq, ()>,
+    fence_in: Caller<MMUFence, ()>,
+    pl2_resp_in: Caller<MMUPL2Resp, ()>,
+    pl2_answered: usize,
+}
+
+impl DualHarness {
+    fn new() -> Self {
+        let mut sim = Sim::new();
+        let dut = sim.add_named("mmu_dual", DualDUT::construct());
+        let i0 = sim.add_named("i0", IRespSink::construct());
+        let i1 = sim.add_named("i1", IRespSink::construct());
+        let pl2_req = sim.add_named("pl2_req", Pl2ReqSink::construct());
+        let d_resp = sim.add_named("d_resp", DRespSink::construct());
+        let ad_wr = sim.add_named("ad_wr", AdWriteSink::construct());
+        let tlbi_done = sim.add_named("tlbi_done", TidSinkCL::construct());
+        {
+            let mut d = dut.borrow_mut();
+            bind(&mut d.translate_result, &d_resp, DRespSink::recv_ref());
+            bind(&mut d.itlb_resp, &i0, IRespSink::recv_ref());
+            bind(&mut d.itlb_resp2, &i1, IRespSink::recv_ref());
+            bind(&mut d.mmu_pl2_req, &pl2_req, Pl2ReqSink::recv_ref());
+            bind(&mut d.mmu_pl2_ad_write, &ad_wr, AdWriteSink::recv_ref());
+            bind(&mut d.mmu_tlbi_sweep_done, &tlbi_done, TidSinkCL::recv_ref());
+        }
+        let mut in0 = Caller::unbound();
+        let mut in1 = Caller::unbound();
+        let mut fence_in = Caller::unbound();
+        let mut pl2_resp_in = Caller::unbound();
+        bind(&mut in0, &dut, DualDUT::itlb_req_ref());
+        bind(&mut in1, &dut, DualDUT::itlb_req2_ref());
+        bind(&mut fence_in, &dut, DualDUT::mmu_fence_ref());
+        bind(&mut pl2_resp_in, &dut, DualDUT::mmu_pl2_resp_ref());
+        sim.declare_external(&in0);
+        sim.declare_external(&in1);
+        sim.declare_external(&fence_in);
+        sim.declare_external(&pl2_resp_in);
+        sim.elaborate().expect("elaborate dual MMUCL");
+        DualHarness {
+            sim,
+            dut,
+            i0,
+            i1,
+            pl2_req,
+            in0,
+            in1,
+            fence_in,
+            pl2_resp_in,
+            pl2_answered: 0,
+        }
+    }
+    fn tick(&mut self) {
+        let mut resps = Vec::new();
+        {
+            let sink = self.pl2_req.borrow();
+            while self.pl2_answered < sink.len {
+                let r = sink.items[self.pl2_answered];
+                let data = if r.paddr >= 0x12000 {
+                    leaf_pte(PTE_V | PTE_R | PTE_X | PTE_A)
+                } else if r.paddr >= 0x11000 {
+                    table_pte(0x12)
+                } else {
+                    table_pte(0x11)
+                };
+                resps.push(MMUPL2Resp {
+                    id: r.id,
+                    data,
+                    fault: 0,
+                });
+                self.pl2_answered += 1;
+            }
+        }
+        let pr = self.pl2_resp_in.clone();
+        self.sim.tick_with(|| {
+            for r in &resps {
+                pr.call(*r);
+            }
+        });
+    }
+    fn ticks(&mut self, n: usize) {
+        for _ in 0..n {
+            self.tick();
+        }
+    }
+    fn pair(&mut self, a: ITLBReq, b: ITLBReq) {
+        let (x, y) = (self.in0.clone(), self.in1.clone());
+        self.sim.tick_with(|| {
+            x.call(a);
+            y.call(b);
+        });
+    }
+    fn send0(&mut self, req: ITLBReq) {
+        let x = self.in0.clone();
+        self.sim.tick_with(|| x.call(req));
+    }
+    fn fence(&mut self) {
+        let f = self.fence_in.clone();
+        self.sim.tick_with(|| {
+            f.call(MMUFence {
+                form: MMU_FENCE_SFENCE_VMA,
+                scope: all_scope(),
+            })
+        });
+    }
+    fn wait_i0(&mut self, n: usize) {
+        for _ in 0..200 {
+            if self.i0.borrow().len >= n {
+                return;
+            }
+            self.tick();
+        }
+        panic!("timeout waiting for {n} lane-0 responses");
+    }
+    fn wait_fence_done(&mut self) {
+        self.ticks(2);
+        for _ in 0..500 {
+            if !self.dut.borrow().state_fence_active {
+                return;
+            }
+            self.tick();
+        }
+        panic!("timeout waiting for fence completion");
+    }
+}
+
+fn dual_identity_req(txn: u16, vaddr: u64) -> ITLBReq {
+    let mut r = ITLB_REQ_EMPTY;
+    r.txn_id = txn;
+    r.vaddr = vaddr;
+    r.cur_priv = 3;
+    r.satp = 0;
+    r
+}
+
+#[test]
+fn dual_queued_pre_fence_second_response_epoch_killed() {
+    // Spec section 4.13: a queued response from before the
+    // fence never delivers; identity answers continue. In
+    // the composed flow the acceptance epoch purge removes
+    // the pre-fence second response, so only the identity
+    // head delivers, during and after the sweep.
+    let mut h = DualHarness::new();
+    // Warm the instruction entry for 0x1000.
+    h.send0(i_req(1, 0x1000, 1));
+    h.wait_i0(1);
+    // Backpressure both response ports and queue an
+    // identity head with a translated hit behind it.
+    h.i0.borrow_mut().ready = false;
+    h.i1.borrow_mut().ready = false;
+    h.pair(dual_identity_req(2, 0x8000_1000), i_req(3, 0x1000, 1));
+    h.ticks(3);
+    assert_eq!(h.dut.borrow().state_i_resp_count, 2, "both queued");
+    h.fence();
+    h.i0.borrow_mut().ready = true;
+    h.i1.borrow_mut().ready = true;
+    h.wait_fence_done();
+    h.ticks(4);
+    assert_eq!(h.i0.borrow().len, 2, "warm answer plus identity head");
+    assert_eq!(h.i0.borrow().items[1].txn_id, 2);
+    assert_eq!(h.i1.borrow().len, 0, "pre-fence second never delivers");
+    assert_eq!(h.dut.borrow().state_i_resp_count, 0);
+}
+
+#[test]
+fn dual_second_response_fence_gate() {
+    // The response-send fence gate covers the second pop
+    // as it covers the head (spec sections 3.3, 4.13): a
+    // pre-fence second response behind a deliverable
+    // identity head stays queued while the fence is active.
+    // The acceptance epoch purge makes this queue state
+    // unreachable in the composed flow, so the test
+    // constructs it directly, as the census suite
+    // constructs entry state; the gate is the second line
+    // behind the purge and must match the head predicate.
+    let mut h = DualHarness::new();
+    {
+        let mut d = h.dut.borrow_mut();
+        d.state_fence_active = true;
+        d.state_fence_gen = 1;
+        d.state_i_resp[0] = ITLBResp {
+            valid: true,
+            txn_id: 10,
+            paddr: 0x8000_1000,
+            perm: 5,
+            fault: 0,
+            fault_addr: 0,
+            fault_addr2: 0,
+            fault_inst: 0,
+        };
+        d.state_i_resp[1] = ITLBResp {
+            valid: true,
+            txn_id: 11,
+            paddr: 0x8000_2000,
+            perm: 5,
+            fault: 0,
+            fault_addr: 0,
+            fault_addr2: 0,
+            fault_inst: 0,
+        };
+        d.state_i_resp_gen[0] = 0;
+        d.state_i_resp_gen[1] = 0;
+        d.state_i_resp_ident[0] = true;
+        d.state_i_resp_ident[1] = false;
+        d.state_i_resp_head = 0;
+        d.state_i_resp_count = 2;
+    }
+    h.ticks(3);
+    assert!(h.dut.borrow().state_fence_active, "sweep still runs");
+    assert_eq!(h.i0.borrow().len, 1, "identity head delivers");
+    assert_eq!(h.i0.borrow().items[0].txn_id, 10);
+    assert_eq!(
+        h.i1.borrow().len,
+        0,
+        "pre-fence second response gated during fence"
+    );
+    assert_eq!(
+        h.dut.borrow().state_i_resp_count,
+        1,
+        "gated second stays queued, one pop"
+    );
+}

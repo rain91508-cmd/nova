@@ -107,9 +107,9 @@ and 4.14.
 
 ## Disposition
 
-Fix slice on the same base, uncommitted. Ranked gaps 1
-and 2 are closed. Defects 3 and 4 and ranked gaps 3 to
-6 stand as written.
+Fix slices on the same base, uncommitted. Ranked gaps
+1, 2, and 5 are closed. Defects 3 and 4 are fixed.
+Ranked gaps 3, 4, and 6 stand as written.
 
 1. Combined hit fault taxonomy: fixed. The combined
    entry and the L2 row carry the virtual-supervisor
@@ -124,6 +124,15 @@ and 2 are closed. Defects 3 and 4 and ranked gaps 3 to
 2. Standalone reserved mask: fixed. The mask covers
    bits 60 to 54, the composed field. A directed test
    faults leaf bits 59 and 60 and a pointer bit 60.
+3. Guest row pre-fill: fixed. The guest-stage L2 row
+   fills only when the leaf grants the implicit purpose
+   in force, under the same predicate the leaf check
+   uses. A directed test denies, repeats the denial,
+   grants in memory with no fence, and then succeeds.
+4. Dual response fence gate: fixed. The second pop
+   takes the head fence predicate; a gated second
+   response stays queued. Directed dual tests cover
+   the gate and the acceptance epoch kill.
 
 The census grouping above stands as the audit-time
 grouping. This slice re-audits no clause group, so no
