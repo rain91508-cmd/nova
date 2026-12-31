@@ -26,6 +26,8 @@
 //!   guest leaf address translate through a nested guest walk
 //!   (implicit fetch/store checks, Q30(a) fault taxonomy with tail
 //!   fields), permissions and A/D fold into one combined entry.
+//!   The entry keeps the virtual-supervisor permission bits, so a
+//!   hit, L2, or waiter fault names its denying stage.
 //!   The walk cache holds pointer entries in one array per stage
 //!   (first / virtual-supervisor / guest) and pointer level,
 //!   consulted before each table read at a shared lookup rate;
@@ -91,6 +93,12 @@ pub struct TLBEntry {
     pub asid: u16,
     pub vmid: u16,
     pub perm: u8,
+    /// Virtual-supervisor permission bits of a combined
+    /// entry (spec sections 4.2, 4.11): the fault path
+    /// names the denying stage from these bits. A
+    /// single-stage or guest-stage entry carries its own
+    /// permission bits here.
+    pub vs_perm: u8,
     pub a: bool,
     pub d: bool,
     pub global: bool,
@@ -114,6 +122,7 @@ pub const TLB_ENTRY_EMPTY: TLBEntry = TLBEntry {
     asid: 0,
     vmid: 0,
     perm: 0,
+    vs_perm: 0,
     a: false,
     d: false,
     global: false,
@@ -376,6 +385,7 @@ struct MMUStepDelta<
     l2_size: [[u8; L2Ways]; L2Sets],
     l2_ppn: [[u64; L2Ways]; L2Sets],
     l2_perm: [[u8; L2Ways]; L2Sets],
+    l2_vs_perm: [[u8; L2Ways]; L2Sets],
     l2_user: [[bool; L2Ways]; L2Sets],
     l2_pbmt: [[u8; L2Ways]; L2Sets],
     l2_asid: [[u16; L2Ways]; L2Sets],
@@ -504,6 +514,39 @@ pub mod pure {
             0x17
         } else {
             0x15
+        }
+    }
+
+    /// Fault code for a permission denial on a filled entry
+    /// or a waiter answer (spec section 4.11). The walk
+    /// checks the virtual-supervisor leaf first, so a
+    /// denial by that stage, alone or with the guest stage,
+    /// answers the page code. A denial by the guest stage
+    /// alone answers the guest code. The entry user bit is
+    /// the virtual-supervisor user bit: a guest leaf
+    /// without the user bit faults in its own walk, so no
+    /// filled combined entry folds it clear.
+    pub fn d_deny_code(
+        two_stage: bool,
+        vs_perm: u8,
+        user: bool,
+        eff_priv: u8,
+        sum: bool,
+        mxr: bool,
+        cmd: u8,
+    ) -> u16 {
+        if two_stage && d_perm_ok(vs_perm, user, eff_priv, sum, mxr, cmd) {
+            guest_fault_code(false, cmd)
+        } else {
+            page_fault_code(false, cmd)
+        }
+    }
+
+    pub fn i_deny_code(two_stage: bool, vs_perm: u8, user: bool, cur_priv: u8) -> u16 {
+        if two_stage && i_perm_ok(vs_perm, user, cur_priv) {
+            guest_fault_code(true, 0)
+        } else {
+            page_fault_code(true, 0)
         }
     }
 
@@ -1437,6 +1480,8 @@ pub struct MMUCL<
     pub state_l2_ppn: [[u64; L2Ways]; L2Sets],
     #[state(default = [[0; L2Ways]; L2Sets])]
     pub state_l2_perm: [[u8; L2Ways]; L2Sets],
+    #[state(default = [[0; L2Ways]; L2Sets])]
+    pub state_l2_vs_perm: [[u8; L2Ways]; L2Sets],
     #[state(default = [[false; L2Ways]; L2Sets])]
     pub state_l2_user: [[bool; L2Ways]; L2Sets],
     #[state(default = [[0; L2Ways]; L2Sets])]
@@ -1980,6 +2025,7 @@ impl<
         let mut l2_size = self.state_l2_size;
         let mut l2_ppn = self.state_l2_ppn;
         let mut l2_perm = self.state_l2_perm;
+        let mut l2_vs_perm = self.state_l2_vs_perm;
         let mut l2_user = self.state_l2_user;
         let mut l2_pbmt = self.state_l2_pbmt;
         let mut l2_asid = self.state_l2_asid;
@@ -2123,11 +2169,6 @@ impl<
             let eff_priv = pure::d_eff_priv(&req);
             let bare = eff_priv == 3 && req.cur_priv == 3;
             let identity = (forced && !two_stage) || (!forced && (bare || satp_mode == 0));
-            let pcode = if two_stage {
-                pure::guest_fault_code(false, req.cmd)
-            } else {
-                pure::page_fault_code(false, req.cmd)
-            };
             let is_store = pure::is_store_class(req.cmd);
 
             // Outcome: 0 hold, 1 epoch-kill, 2 response, 3 miss.
@@ -2191,7 +2232,15 @@ impl<
                     } else if !pure::d_allow_ok(e.allow, eff_priv, req.sum, req.mxr, req.cmd) {
                         // Fault source is the last-page entry:
                         // l1_hit is source-accurate (spec 3.2).
-                        resp = pure::d_fault(&req, pcode, 0, 0);
+                        resp = pure::d_fault(
+                            &req,
+                            pure::d_deny_code(
+                                two_stage, e.vs_perm, e.user, eff_priv, req.sum, req.mxr,
+                                req.cmd,
+                            ),
+                            0,
+                            0,
+                        );
                         resp.l1_hit = true;
                         outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                     } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
@@ -2265,7 +2314,15 @@ impl<
                             ) {
                                 // Fault source is the data TLB
                                 // entry: l1_hit true (spec 3.2).
-                                resp = pure::d_fault(&req, pcode, 0, 0);
+                                resp = pure::d_fault(
+                                    &req,
+                                    pure::d_deny_code(
+                                        two_stage, e.vs_perm, e.user, eff_priv, req.sum, req.mxr,
+                                        req.cmd,
+                                    ),
+                                    0,
+                                    0,
+                                );
                                 resp.l1_hit = true;
                                 outcome = if d_cnt < RespQueueDepth { 2 } else { 0 };
                             } else if !pure::ad_hit_ok(e.a, e.d, is_store) {
@@ -2434,11 +2491,6 @@ impl<
             let asid =
                 (if two_stage { req.vsatp } else { req.satp }.wrapping_shr(44) & 0xFFFF) as u16;
             let vmid = (req.hgatp.wrapping_shr(44) & 0x3FFF) as u16;
-            let pcode = if two_stage {
-                0x14
-            } else {
-                ITLB_FAULT_INSTR_PAGE_FAULT
-            };
             let identity =
                 (forced && !two_stage) || (!forced && (req.cur_priv == 3 || satp_mode == 0));
 
@@ -2514,7 +2566,12 @@ impl<
                     ) {
                         need_walk = true;
                     } else if !pure::i_allow_ok(e.allow, req.cur_priv) {
-                        resp = pure::i_fault(&req, pcode, 0, 0);
+                        resp = pure::i_fault(
+                            &req,
+                            pure::i_deny_code(two_stage, e.vs_perm, e.user, req.cur_priv),
+                            0,
+                            0,
+                        );
                         outcome = if i_cnt < RespQueueDepth { 2 } else { 0 };
                         need_walk = false;
                     } else if !pure::ad_hit_ok(e.a, e.d, false) {
@@ -2916,6 +2973,7 @@ impl<
                         asid: 0,
                         vmid: (w.hgatp.wrapping_shr(44) & 0x3FFF) as u16,
                         perm,
+                        vs_perm: perm,
                         a: (pr.data & PTE_A) != 0,
                         d: (pr.data & PTE_D) != 0,
                         global: true,
@@ -2938,6 +2996,7 @@ impl<
                                 asid: l2_asid[l2_s][wy],
                                 vmid: l2_vmid[l2_s][wy],
                                 perm: l2_perm[l2_s][wy],
+                                vs_perm: l2_vs_perm[l2_s][wy],
                                 a: l2_a[l2_s][wy],
                                 d: l2_d[l2_s][wy],
                                 global: l2_global[l2_s][wy],
@@ -2961,6 +3020,7 @@ impl<
                     l2_size[l2_s][vic] = l2_sz;
                     l2_ppn[l2_s][vic] = grow.ppn;
                     l2_perm[l2_s][vic] = perm;
+                    l2_vs_perm[l2_s][vic] = perm;
                     l2_user[l2_s][vic] = user;
                     l2_pbmt[l2_s][vic] = pbmt;
                     l2_asid[l2_s][vic] = 0;
@@ -3118,6 +3178,11 @@ impl<
                         asid: (satp_src.wrapping_shr(44) & 0xFFFF) as u16,
                         vmid: pure::fill_vmid(w.hgatp, w.two_stage),
                         perm: w.leaf_perm,
+                        vs_perm: if w.two_stage {
+                            w.vs_perm
+                        } else {
+                            w.leaf_perm
+                        },
                         a: w.leaf_a,
                         d: w.leaf_d,
                         global: w.leaf_global,
@@ -3178,6 +3243,7 @@ impl<
                                     asid: l2_asid[l2_s][wy],
                                     vmid: l2_vmid[l2_s][wy],
                                     perm: l2_perm[l2_s][wy],
+                                    vs_perm: l2_vs_perm[l2_s][wy],
                                     a: l2_a[l2_s][wy],
                                     d: l2_d[l2_s][wy],
                                     global: l2_global[l2_s][wy],
@@ -3201,6 +3267,7 @@ impl<
                         l2_size[l2_s][vic] = l2_sz;
                         l2_ppn[l2_s][vic] = l2_entry.ppn;
                         l2_perm[l2_s][vic] = w.leaf_perm;
+                        l2_vs_perm[l2_s][vic] = entry.vs_perm;
                         l2_user[l2_s][vic] = w.leaf_user;
                         l2_pbmt[l2_s][vic] = w.leaf_pbmt;
                         l2_asid[l2_s][vic] = entry.asid;
@@ -3438,11 +3505,15 @@ impl<
                                 } else if w.park_kind == 1 {
                                     if !perm_ok {
                                         answer = 2;
-                                        code = if w.two_stage {
-                                            pure::guest_fault_code(false, qm.dreq.cmd)
-                                        } else {
-                                            pure::page_fault_code(false, qm.dreq.cmd)
-                                        };
+                                        code = pure::d_deny_code(
+                                            w.two_stage,
+                                            w.vs_perm,
+                                            w.vs_user,
+                                            pure::d_eff_priv(&qm.dreq),
+                                            qm.dreq.sum,
+                                            qm.dreq.mxr,
+                                            qm.dreq.cmd,
+                                        );
                                     } else if ad_ok {
                                         answer = 1;
                                     }
@@ -3451,11 +3522,15 @@ impl<
                                         answer = 1;
                                     } else if !perm_ok {
                                         answer = 2;
-                                        code = if w.two_stage {
-                                            pure::guest_fault_code(false, qm.dreq.cmd)
-                                        } else {
-                                            pure::page_fault_code(false, qm.dreq.cmd)
-                                        };
+                                        code = pure::d_deny_code(
+                                            w.two_stage,
+                                            w.vs_perm,
+                                            w.vs_user,
+                                            pure::d_eff_priv(&qm.dreq),
+                                            qm.dreq.sum,
+                                            qm.dreq.mxr,
+                                            qm.dreq.cmd,
+                                        );
                                     }
                                 } else if w.park_fault_access {
                                     answer = 2;
@@ -3615,6 +3690,7 @@ impl<
                                     asid: l2_asid[set][wy],
                                     vmid: l2_vmid[set][wy],
                                     perm: l2_perm[set][wy],
+                                    vs_perm: l2_vs_perm[set][wy],
                                     a: l2_a[set][wy],
                                     d: l2_d[set][wy],
                                     global: l2_global[set][wy],
@@ -3696,11 +3772,15 @@ impl<
                                 pure::is_store_class(req.cmd),
                             );
                         let resp = if !success {
-                            let code = if two_stage {
-                                pure::guest_fault_code(false, req.cmd)
-                            } else {
-                                pure::page_fault_code(false, req.cmd)
-                            };
+                            let code = pure::d_deny_code(
+                                two_stage,
+                                hit.vs_perm,
+                                hit.user,
+                                eff_priv,
+                                req.sum,
+                                req.mxr,
+                                req.cmd,
+                            );
                             pure::d_fault(&req, code, 0, 0)
                         } else if !pma_ok {
                             pure::d_fault(&req, pure::access_fault_code(false, req.cmd), 0, 0)
@@ -3774,11 +3854,15 @@ impl<
                             } else {
                                 let wpa = pure::l1_hit_paddr(&hit, wreq.vaddr);
                                 let wresp = if answer == 2 {
-                                    let code = if two_stage {
-                                        pure::guest_fault_code(false, wreq.cmd)
-                                    } else {
-                                        pure::page_fault_code(false, wreq.cmd)
-                                    };
+                                    let code = pure::d_deny_code(
+                                        two_stage,
+                                        hit.vs_perm,
+                                        hit.user,
+                                        pure::d_eff_priv(&wreq),
+                                        wreq.sum,
+                                        wreq.mxr,
+                                        wreq.cmd,
+                                    );
                                     pure::d_fault(&wreq, code, 0, 0)
                                 } else if self.pma_check_en
                                     && !pure::pma_allows(
@@ -3884,6 +3968,7 @@ impl<
                                     asid: l2_asid[set][wy],
                                     vmid: l2_vmid[set][wy],
                                     perm: l2_perm[set][wy],
+                                    vs_perm: l2_vs_perm[set][wy],
                                     a: l2_a[set][wy],
                                     d: l2_d[set][wy],
                                     global: l2_global[set][wy],
@@ -3955,11 +4040,7 @@ impl<
                         let resp = if !success {
                             pure::i_fault(
                                 &req,
-                                if two_stage {
-                                    0x14
-                                } else {
-                                    ITLB_FAULT_INSTR_PAGE_FAULT
-                                },
+                                pure::i_deny_code(two_stage, hit.vs_perm, hit.user, req.cur_priv),
                                 0,
                                 0,
                             )
@@ -4027,11 +4108,12 @@ impl<
                                 let wresp = if answer == 2 {
                                     pure::i_fault(
                                         &wreq,
-                                        if two_stage {
-                                            0x14
-                                        } else {
-                                            ITLB_FAULT_INSTR_PAGE_FAULT
-                                        },
+                                        pure::i_deny_code(
+                                            two_stage,
+                                            hit.vs_perm,
+                                            hit.user,
+                                            wreq.cur_priv,
+                                        ),
                                         0,
                                         0,
                                     )
@@ -4207,6 +4289,7 @@ impl<
                                         asid: l2_asid[set][wy],
                                         vmid: l2_vmid[set][wy],
                                         perm: l2_perm[set][wy],
+                                        vs_perm: l2_vs_perm[set][wy],
                                         a: l2_a[set][wy],
                                         d: l2_d[set][wy],
                                         global: l2_global[set][wy],
@@ -4747,6 +4830,7 @@ impl<
                                     asid: l2_asid[s][wy],
                                     vmid: l2_vmid[s][wy],
                                     perm: l2_perm[s][wy],
+                                    vs_perm: l2_vs_perm[s][wy],
                                     a: l2_a[s][wy],
                                     d: l2_d[s][wy],
                                     global: l2_global[s][wy],
@@ -4885,6 +4969,7 @@ impl<
             l2_size,
             l2_ppn,
             l2_perm,
+            l2_vs_perm,
             l2_user,
             l2_pbmt,
             l2_asid,
@@ -4959,6 +5044,7 @@ impl<
             self.state_l2_size = d.l2_size;
             self.state_l2_ppn = d.l2_ppn;
             self.state_l2_perm = d.l2_perm;
+            self.state_l2_vs_perm = d.l2_vs_perm;
             self.state_l2_user = d.l2_user;
             self.state_l2_pbmt = d.l2_pbmt;
             self.state_l2_asid = d.l2_asid;

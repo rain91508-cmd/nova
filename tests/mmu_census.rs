@@ -640,6 +640,7 @@ fn census_entry(vaddr: u64, size: u8, asid: u16, vmid: u16, global: bool, kind: 
         asid,
         vmid,
         perm: 0x7,
+        vs_perm: 0x7,
         a: true,
         d: true,
         global,

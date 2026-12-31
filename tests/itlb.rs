@@ -549,3 +549,39 @@ fn test_pbmte_gate_fetch_leaf_and_hit() {
     assert_eq!(r5.fault, ITLB_FAULT_NONE);
     assert_eq!(h.mem.borrow().read_count, reads, "entry survives the fault");
 }
+
+/// Reserved PTE bits 59 and 60 fault on the standalone
+/// form, as on the composed form (MMU spec section 4.8).
+/// The fault fills nothing: a second request walks again.
+#[test]
+fn test_reserved_bits_59_60_fault() {
+    for bit in [59u32, 60] {
+        let mut h = Harness::<16, 8, 8, 4>::new(None);
+        let (root, l1, l0) = (0x10000u64, 0x11000, 0x12000);
+        let satp = mk_satp(8, 0, root >> 12);
+        let vaddr = (0x40000u64 << 12) | 0xABC;
+        h.map_page(
+            root,
+            l1,
+            l0,
+            vaddr,
+            0x800,
+            PTE_V | PTE_R | PTE_X | PTE_A | (1u64 << bit),
+        );
+        let r1 = h.translate(sv39_req(1, vaddr, satp));
+        assert_eq!(r1.fault, ITLB_FAULT_INSTR_PAGE_FAULT, "bit {bit} leaf");
+        assert_eq!(r1.fault_addr, vaddr);
+        let reads = h.mem.borrow().read_count;
+        let r2 = h.translate(sv39_req(2, vaddr, satp));
+        assert_eq!(r2.fault, ITLB_FAULT_INSTR_PAGE_FAULT, "bit {bit} again");
+        assert!(h.mem.borrow().read_count > reads, "bit {bit} fills nothing");
+    }
+    // A pointer entry with bit 60 faults the same way.
+    let mut h = Harness::<16, 8, 8, 4>::new(None);
+    let (root, l1, l0) = (0x10000u64, 0x11000, 0x12000);
+    let satp = mk_satp(8, 0, root >> 12);
+    h.map_page(root, l1, l0, 0x1000, 0x800, PTE_V | PTE_R | PTE_X | PTE_A);
+    h.write_mem(root, mk_pte(l1 >> 12, PTE_V | (1u64 << 60)));
+    let r = h.translate(sv39_req(1, 0x1000, satp));
+    assert_eq!(r.fault, ITLB_FAULT_INSTR_PAGE_FAULT, "bit 60 pointer");
+}

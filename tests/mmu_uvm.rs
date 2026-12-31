@@ -6,7 +6,10 @@
 //! Ratchet `ratchet-uvm-verify` skill (active agents with
 //! sequencer/driver per input port, tap monitors feeding analysis
 //! ports, tagged scoreboards, reactive responders for
-//! the page-table memory peer, functional coverage with crosses,
+//! the page-table memory peer, `Env` composition of the MMU
+//! sub-environment with its agents, seed discipline (scoped RNG
+//! stream, environment seed override for replay), capped-sink
+//! monitor logs, functional coverage with crosses,
 //! transitions and illegal bins, constrained-random concurrent
 //! sequences, seed regression with caller-owned coverage merge).
 //!
@@ -520,16 +523,22 @@ type DVal = (u64, u64, u64, u64, u64, u64, u8);
 // I scoreboard value: paddr, perm, fault, fault addr.
 type IVal = (u64, u8, u16, u64);
 
+/// Monitor-log cap: every scenario issues well under a thousand
+/// demands, so this bound has an order of magnitude of headroom.
+/// Overflow is a named error (runaway DUT or monitor), never a
+/// silent truncation of the checker evidence.
+const LOG_CAP: usize = 8192;
+
 struct Shared {
     mem: RefCell<Mem>,
     d_board: RefCell<TaggedScoreboard<usize, DVal>>,
     i_board: RefCell<TaggedScoreboard<u16, IVal>>,
     coverage: RefCell<Coverage>,
-    d_resp: RefCell<Vec<(u64, TranslateResult)>>,
-    i_resp: RefCell<Vec<(u64, ITLBResp)>>,
-    d_req_log: RefCell<Vec<(u64, TranslateReq)>>,
-    pl2_req_log: RefCell<Vec<(u64, MMUPL2Req)>>,
-    ad_log: RefCell<Vec<(u64, MMUADWrite)>>,
+    d_resp: CappedSink<(u64, TranslateResult)>,
+    i_resp: CappedSink<(u64, ITLBResp)>,
+    d_req_log: CappedSink<(u64, TranslateReq)>,
+    pl2_req_log: CappedSink<(u64, MMUPL2Req)>,
+    ad_log: CappedSink<(u64, MMUADWrite)>,
     demands: RefCell<HashMap<usize, Demand>>,
     i_demands: RefCell<HashMap<u16, Demand>>,
     resp_seen: RefCell<HashMap<usize, usize>>,
@@ -547,11 +556,11 @@ impl Shared {
             d_board: RefCell::new(TaggedScoreboard::new("mmu_d_resp")),
             i_board: RefCell::new(TaggedScoreboard::new("mmu_i_resp")),
             coverage: RefCell::new(Coverage::new()),
-            d_resp: RefCell::new(Vec::new()),
-            i_resp: RefCell::new(Vec::new()),
-            d_req_log: RefCell::new(Vec::new()),
-            pl2_req_log: RefCell::new(Vec::new()),
-            ad_log: RefCell::new(Vec::new()),
+            d_resp: CappedSink::new("d_resp", LOG_CAP),
+            i_resp: CappedSink::new("i_resp", LOG_CAP),
+            d_req_log: CappedSink::new("d_req_log", LOG_CAP),
+            pl2_req_log: CappedSink::new("pl2_req_log", LOG_CAP),
+            ad_log: CappedSink::new("ad_log", LOG_CAP),
             demands: RefCell::new(HashMap::new()),
             i_demands: RefCell::new(HashMap::new()),
             resp_seen: RefCell::new(HashMap::new()),
@@ -609,8 +618,7 @@ struct Taps {
     ad_write: Option<TapReceiver<MMUADWrite, ()>>,
 }
 
-struct Env {
-    agents: Vec<Box<dyn Component>>,
+struct MmuEnv {
     taps: Taps,
     handles: Handles,
     scenario: Scenario,
@@ -623,14 +631,17 @@ struct Env {
     delay: DelayPattern,
     tracker: QuiescenceTracker,
 }
-impl Component for Env {
-    fn build(&mut self, _ctx: &Ctx, children: &mut Children) {
-        for (i, agent) in self.agents.drain(..).enumerate() {
-            children.add(&format!("agent{i}"), BoxedComponent(agent));
-        }
-    }
+impl Component for MmuEnv {
     fn run(&mut self, ctx: &Ctx) {
         self.tracker.attach(ctx);
+        // Capped-sink truncation monitors report under this
+        // component path at first overflow; `check` re-states it.
+        let sh = &self.handles.shared;
+        sh.d_resp.bind_ctx(ctx);
+        sh.i_resp.bind_ctx(ctx);
+        sh.d_req_log.bind_ctx(ctx);
+        sh.pl2_req_log.bind_ctx(ctx);
+        sh.ad_log.bind_ctx(ctx);
         let shared = self.handles.shared.clone();
         // Reactive memory peer: PL2 reads and A/D CAS writes are
         // answered by reactive responders fed from monitor taps,
@@ -677,7 +688,7 @@ impl Component for Env {
             }};
         }
         monitor!(self.taps.d_req, "mon_d_req", TranslateReq, |sh: &Rc<Shared>, _c: &Ctx, cyc: u64, m: &TranslateReq| {
-            sh.d_req_log.borrow_mut().push((cyc, *m));
+            sh.d_req_log.push((cyc, *m));
         });
         monitor!(self.taps.i_req, "mon_i_req", ITLBReq, |_sh: &Rc<Shared>, _c: &Ctx, _cyc: u64, _m: &ITLBReq| {});
         monitor!(self.taps.d_resp, "mon_d_resp", TranslateResult, |sh: &Rc<Shared>, c: &Ctx, cyc: u64, m: &TranslateResult| {
@@ -729,7 +740,7 @@ impl Component for Env {
                     (m.paddr, m.fault.fault_code, m.fault.fault_addr, m.epoch, m.tlb_hint, m.l1_data, m.memory_type),
                 );
             }
-            sh.d_resp.borrow_mut().push((cyc, *m));
+            sh.d_resp.push((cyc, *m));
         });
         monitor!(self.taps.i_resp, "mon_i_resp", ITLBResp, |sh: &Rc<Shared>, c: &Ctx, cyc: u64, m: &ITLBResp| {
             if let Some(d) = sh.i_demands.borrow_mut().remove(&m.txn_id) {
@@ -745,17 +756,17 @@ impl Component for Env {
                 sh.coverage.borrow_mut().sample_completion(&d, outcome, source);
             }
             sh.i_board.borrow_mut().write_actual(c, m.txn_id, (m.paddr, m.perm, m.fault, m.fault_addr));
-            sh.i_resp.borrow_mut().push((cyc, *m));
+            sh.i_resp.push((cyc, *m));
         });
         monitor!(self.taps.pl2_req, "mon_pl2_req", MMUPL2Req, |sh: &Rc<Shared>, c: &Ctx, cyc: u64, m: &MMUPL2Req| {
             if m.size != 8 {
                 c.error(format!("PL2 read size {} != 8 (spec 3.4)", m.size));
             }
-            sh.pl2_req_log.borrow_mut().push((cyc, *m));
+            sh.pl2_req_log.push((cyc, *m));
             let _ = sh.pl2_fifo.clone().try_put(*m);
         });
         monitor!(self.taps.ad_write, "mon_ad_write", MMUADWrite, |sh: &Rc<Shared>, _c: &Ctx, cyc: u64, m: &MMUADWrite| {
-            sh.ad_log.borrow_mut().push((cyc, *m));
+            sh.ad_log.push((cyc, *m));
             let _ = sh.ad_fifo.clone().try_put(*m);
         });
 
@@ -769,6 +780,11 @@ impl Component for Env {
     }
     fn check(&mut self, ctx: &Ctx) {
         let sh = &self.handles.shared;
+        sh.d_resp.check(ctx);
+        sh.i_resp.check(ctx);
+        sh.d_req_log.check(ctx);
+        sh.pl2_req_log.check(ctx);
+        sh.ad_log.check(ctx);
         sh.d_board.borrow_mut().check(ctx);
         sh.i_board.borrow_mut().check(ctx);
         if sh.require_closure.get() {
@@ -782,31 +798,6 @@ impl Component for Env {
         for line in self.handles.shared.coverage.borrow().report_lines() {
             ctx.info(line);
         }
-    }
-}
-
-struct BoxedComponent(Box<dyn Component>);
-impl Component for BoxedComponent {
-    fn build(&mut self, ctx: &Ctx, children: &mut Children) {
-        self.0.build(ctx, children)
-    }
-    fn connect(&mut self, ctx: &Ctx) {
-        self.0.connect(ctx)
-    }
-    fn runtime_phase(&mut self, ctx: &Ctx, phase: RuntimePhase) {
-        self.0.runtime_phase(ctx, phase)
-    }
-    fn run(&mut self, ctx: &Ctx) {
-        self.0.run(ctx)
-    }
-    fn extract(&mut self, ctx: &Ctx) {
-        self.0.extract(ctx)
-    }
-    fn check(&mut self, ctx: &Ctx) {
-        self.0.check(ctx)
-    }
-    fn report(&mut self, ctx: &Ctx) {
-        self.0.report(ctx)
     }
 }
 
@@ -874,8 +865,7 @@ fn run_scenario(name: &str, seed: u64, delay: DelayPattern, scenario: Scenario) 
         ad_sink,
         dut,
     };
-    let env = Env {
-        agents: vec![a1, a2, a3],
+    let mmu_env = MmuEnv {
         taps,
         handles,
         scenario,
@@ -888,12 +878,25 @@ fn run_scenario(name: &str, seed: u64, delay: DelayPattern, scenario: Scenario) 
         delay,
         tracker,
     };
-    let result = run_test(
-        name,
-        &mut sim,
-        env,
-        RunConfig::new().seed(seed).timeout_cycles(60_000).drain_cycles(60),
-    );
+    // Env composition: the MMU sub-environment and its three
+    // agents are real children (phases, dotted paths, scoped
+    // knobs and RNG), registered in spawn order.
+    let env = Env::new()
+        .add("mmu", mmu_env)
+        .add_boxed("agent0", a1)
+        .add_boxed("agent1", a2)
+        .add_boxed("agent2", a3);
+    // Seed discipline: the scenario seed is the default, and
+    // RATCHET_VERIFY_SEED overrides it so a regression failure
+    // replays without editing the test; the report carries the
+    // replay line. A malformed override is a named error.
+    let config = RunConfig::new()
+        .seed(seed)
+        .timeout_cycles(60_000)
+        .drain_cycles(60)
+        .seed_from_env()
+        .expect("RATCHET_VERIFY_SEED override");
+    let result = run_test(name, &mut sim, env, config);
     (result, shared)
 }
 
@@ -997,19 +1000,18 @@ fn issue_d(ctx: &Ctx, h: &Handles, req: TranslateReq) -> Rc<Cell<bool>> {
 }
 async fn do_d(ctx: &Ctx, h: &Handles, req: TranslateReq) -> TranslateResult {
     let tag = req.tag;
-    let before = h.shared.d_resp.borrow().len();
+    let before = h.shared.d_resp.len();
     let done = issue_d(ctx, h, req);
     while !done.get() {
         ctx.next_cycle().await;
     }
     wait_until(ctx, "d response", 2000, || {
-        h.shared.d_resp.borrow().iter().any(|(_, r)| r.tag == tag)
+        h.shared.d_resp.items().iter().any(|(_, r)| r.tag == tag)
     })
     .await;
     let _ = before;
     h.shared
-        .d_resp
-        .borrow()
+        .d_resp.items()
         .iter()
         .find(|(_, r)| r.tag == tag)
         .map(|(_, r)| *r)
@@ -1034,11 +1036,10 @@ async fn do_d_expect(ctx: &Ctx, h: &Handles, req: TranslateReq, code: u64) -> Tr
         ctx.next_cycle().await;
     }
     wait_until(ctx, "d fault response", 2000, || {
-        sh.d_resp.borrow().iter().any(|(_, r)| r.tag == req.tag)
+        sh.d_resp.items().iter().any(|(_, r)| r.tag == req.tag)
     })
     .await;
-    sh.d_resp
-        .borrow()
+    sh.d_resp.items()
         .iter()
         .find(|(_, r)| r.tag == req.tag)
         .map(|(_, r)| *r)
@@ -1076,12 +1077,11 @@ async fn do_i(ctx: &Ctx, h: &Handles, req: ITLBReq) -> ITLBResp {
         ctx.next_cycle().await;
     }
     wait_until(ctx, "i response", 2000, || {
-        h.shared.i_resp.borrow().iter().any(|(_, r)| r.txn_id == txn)
+        h.shared.i_resp.items().iter().any(|(_, r)| r.txn_id == txn)
     })
     .await;
     h.shared
-        .i_resp
-        .borrow()
+        .i_resp.items()
         .iter()
         .find(|(_, r)| r.txn_id == txn)
         .map(|(_, r)| *r)
@@ -1097,7 +1097,7 @@ async fn do_fence(ctx: &Ctx, h: &Handles, f: MMUFence) {
     ctx.wait_cycles(2).await;
 }
 fn pl2_count(h: &Handles) -> usize {
-    h.shared.pl2_req_log.borrow().len()
+    h.shared.pl2_req_log.len()
 }
 
 // ---------------------------------------------------------------- directed: core
@@ -1112,7 +1112,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // Reset/initial state (4.17): no entry pre-filled, no
         // response before any request; first access walks (below).
         ctx.wait_cycles(5).await;
-        check(&ctx, sh.d_resp.borrow().is_empty() && sh.i_resp.borrow().is_empty(), "no response after reset".into());
+        check(&ctx, sh.d_resp.is_empty() && sh.i_resp.is_empty(), "no response after reset".into());
         sh.op("reset_initial");
         // Identity regimes (4.1): bare, machine, MPRV.
         let mut r = d_req(next(), 0x8000_1000, MMU_CMD_LD);
@@ -1359,7 +1359,7 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(10).await;
         check(
             &ctx,
-            !sh.d_resp.borrow().iter().any(|(_, r)| r.tag == 109),
+            !sh.d_resp.items().iter().any(|(_, r)| r.tag == 109),
             "pre-fence miss epoch-killed, no stale answer".into(),
         );
         sh.op("fence_epoch_kill");
@@ -1370,10 +1370,10 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.outstanding.dec();
         // The held request answers after the sweep as a walk.
         wait_until(&ctx, "held response", 2000, || {
-            sh.d_resp.borrow().iter().any(|(_, r)| r.tag == 111)
+            sh.d_resp.items().iter().any(|(_, r)| r.tag == 111)
         })
         .await;
-        let r111 = sh.d_resp.borrow().iter().find(|(_, r)| r.tag == 111).map(|(_, r)| *r);
+        let r111 = sh.d_resp.items().iter().find(|(_, r)| r.tag == 111).map(|(_, r)| *r);
         check(&ctx, r111.map(|r| !r.l1_hit).unwrap_or(false), "held request re-walks".into());
         sh.op("fence_held_rewalk");
         // Re-issue of the killed miss succeeds.
@@ -1389,7 +1389,7 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             ctx.next_cycle().await;
         }
         wait_until(&ctx, "coalesced responses", 2000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             log.iter().any(|(_, r)| r.tag == 120) && log.iter().any(|(_, r)| r.tag == 121)
         })
         .await;
@@ -1406,7 +1406,7 @@ fn directed_fence(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             ctx.next_cycle().await;
         }
         wait_until(&ctx, "waiter responses", 2000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             log.iter().any(|(_, r)| r.tag == 122) && log.iter().any(|(_, r)| r.tag == 123)
         })
         .await;
@@ -1503,12 +1503,12 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         // Delegation clear (4.10): A shortage faults, no CAS.
         sh.mem.borrow_mut().set_leaf(40, PTE_V | PTE_R | PTE_W | PTE_D);
-        let ad_before = sh.ad_log.borrow().len();
+        let ad_before = sh.ad_log.len();
         let mut r = d_req(next(), 40 << 12, MMU_CMD_LD);
         r.hade_m = false;
         let resp = do_d(&ctx, &h, r).await;
         check(&ctx, resp.fault.fault_code == 13, "A shortage, delegation clear, faults".into());
-        check(&ctx, sh.ad_log.borrow().len() == ad_before, "no CAS without delegation".into());
+        check(&ctx, sh.ad_log.len() == ad_before, "no CAS without delegation".into());
         sh.op("delegation_a_fault");
         // D shortage split: load releases, store faults, entry
         // fills dirty-clear (coalesced pair, delegation clear).
@@ -1524,7 +1524,7 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             ctx.next_cycle().await;
         }
         wait_until(&ctx, "split responses", 2000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             log.iter().any(|(_, r)| r.tag == lt) && log.iter().any(|(_, r)| r.tag == st)
         })
         .await;
@@ -1533,28 +1533,28 @@ fn directed_faults(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // CAS mismatch retries, bounded at initial + 4 (4.10).
         sh.mem.borrow_mut().set_leaf(42, PTE_V | PTE_R | PTE_W);
         sh.mem.borrow_mut().ad_mismatch_left = 2;
-        let ad_before = sh.ad_log.borrow().len();
+        let ad_before = sh.ad_log.len();
         let resp = do_d(&ctx, &h, d_req(next(), 42 << 12, MMU_CMD_ST)).await;
         check(&ctx, !resp.fault.fault_valid, "CAS retry succeeds".into());
-        check(&ctx, sh.ad_log.borrow().len() - ad_before == 3, "initial CAS + 2 retries".into());
+        check(&ctx, sh.ad_log.len() - ad_before == 3, "initial CAS + 2 retries".into());
         sh.op("cas_retry");
         sh.mem.borrow_mut().set_leaf(43, PTE_V | PTE_R | PTE_W);
         sh.mem.borrow_mut().ad_mismatch_left = 100;
-        let ad_before = sh.ad_log.borrow().len();
+        let ad_before = sh.ad_log.len();
         let r = d_req(next(), 43 << 12, MMU_CMD_ST);
         let resp = do_d_expect(&ctx, &h, r, 15).await;
         check(&ctx, resp.fault.fault_code == 15, "fifth CAS mismatch faults".into());
-        check(&ctx, sh.ad_log.borrow().len() - ad_before == 5, "initial CAS + four retries".into());
+        check(&ctx, sh.ad_log.len() - ad_before == 5, "initial CAS + four retries".into());
         sh.mem.borrow_mut().ad_mismatch_left = 0;
         sh.op("cas_exhausted");
         // A/D write fault answers at once, access code, no retry.
         sh.mem.borrow_mut().set_leaf(44, PTE_V | PTE_R | PTE_W);
         sh.mem.borrow_mut().ad_fault_next = Some(7);
-        let ad_before = sh.ad_log.borrow().len();
+        let ad_before = sh.ad_log.len();
         let r = d_req(next(), 44 << 12, MMU_CMD_ST);
         let resp = do_d_expect(&ctx, &h, r, 7).await;
         check(&ctx, resp.fault.fault_code == 7, "CAS write fault = access code".into());
-        check(&ctx, sh.ad_log.borrow().len() - ad_before == 1, "write fault never retries".into());
+        check(&ctx, sh.ad_log.len() - ad_before == 1, "write fault never retries".into());
         sh.op("cas_write_fault");
     })
 }
@@ -1579,15 +1579,13 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let resp = do_d(&ctx, &h, d_req(t, 0x40, MMU_CMD_LD)).await;
         check(&ctx, resp.l1_hit, "latency probe hits".into());
         let resp_cyc = sh
-            .d_resp
-            .borrow()
+            .d_resp.items()
             .iter()
             .find(|(_, r)| r.tag == t)
             .map(|(c, _)| *c)
             .unwrap_or(0);
         let req_cyc = sh
-            .d_req_log
-            .borrow()
+            .d_req_log.items()
             .iter()
             .find(|(_, r)| r.tag == t)
             .map(|(c, _)| *c)
@@ -1599,7 +1597,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         );
         // Seven lanes in one cycle, seven answers (4.3/5). Pages
         // 0..3 resident; lanes repeat pages (micro/L1 mix).
-        let base = sh.d_resp.borrow().len();
+        let base = sh.d_resp.len();
         let mut dones = Vec::new();
         let mut tags = Vec::new();
         for i in 0..7u64 {
@@ -1612,10 +1610,9 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 ctx.next_cycle().await;
             }
         }
-        wait_until(&ctx, "7-lane answers", 500, || sh.d_resp.borrow().len() >= base + 7).await;
+        wait_until(&ctx, "7-lane answers", 500, || sh.d_resp.len() >= base + 7).await;
         let cycles: Vec<u64> = sh
-            .d_resp
-            .borrow()
+            .d_resp.items()
             .iter()
             .filter(|(_, r)| tags.contains(&r.tag))
             .map(|(c, _)| *c)
@@ -1635,7 +1632,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             ctx.next_cycle().await;
         }
         wait_until(&ctx, "bank conflict answers", 500, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             log.iter().any(|(_, r)| r.tag == t1) && log.iter().any(|(_, r)| r.tag == t2)
         })
         .await;
@@ -1656,7 +1653,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.op("hit_behind_miss");
         h.pl2_req_sink.borrow_mut().ready = true;
         wait_until(&ctx, "stalled miss completes", 2000, || {
-            sh.d_resp.borrow().iter().any(|(_, r)| r.tag == miss_tag)
+            sh.d_resp.items().iter().any(|(_, r)| r.tag == miss_tag)
         })
         .await;
 
@@ -1672,7 +1669,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(10).await;
         h.d_resp_sink.borrow_mut().ready = true;
         wait_until(&ctx, "backpressured answers", 1000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             tags.iter().all(|t| log.iter().any(|(_, r)| r.tag == *t))
         })
         .await;
@@ -1690,7 +1687,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(10).await;
         h.pl2_req_sink.borrow_mut().ready = true;
         wait_until(&ctx, "miss queue drain", 4000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             tags.iter().all(|t| log.iter().any(|(_, r)| r.tag == *t))
         })
         .await;
@@ -1707,12 +1704,12 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(20).await;
         check(
             &ctx,
-            !sh.d_resp.borrow().iter().any(|(_, r)| r.tag == t),
+            !sh.d_resp.items().iter().any(|(_, r)| r.tag == t),
             "no success before CAS".into(),
         );
         h.ad_sink.borrow_mut().ready = true;
         wait_until(&ctx, "CAS after ready", 2000, || {
-            sh.d_resp.borrow().iter().any(|(_, r)| r.tag == t)
+            sh.d_resp.items().iter().any(|(_, r)| r.tag == t)
         })
         .await;
         sh.op("ad_port_not_ready");
@@ -1735,7 +1732,7 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             let valid = h.dut.borrow().state_dtlb.iter().filter(|e| e.valid).count();
             max_step = max_step.max(valid.saturating_sub(prev_valid));
             prev_valid = valid;
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             if log.iter().any(|(_, r)| r.tag == t1) && log.iter().any(|(_, r)| r.tag == t2) {
                 break;
             }
@@ -1755,13 +1752,12 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             issue_d(&ctx, &h, d_req(t, (56 + i) << 12, MMU_CMD_LD));
         }
         wait_until(&ctx, "grant order answers", 2000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             tags.iter().all(|t| log.iter().any(|(_, r)| r.tag == *t))
         })
         .await;
         let leaf_reads: Vec<u64> = sh
-            .pl2_req_log
-            .borrow()
+            .pl2_req_log.items()
             .iter()
             .skip(pl2_before)
             .map(|(_, r)| r.paddr)
@@ -1790,14 +1786,14 @@ fn directed_timing(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             issue_d(&ctx, &h, d_req(t, p << 12, MMU_CMD_LD));
         }
         wait_until(&ctx, "L2 rate answers", 2000, || {
-            let log = sh.d_resp.borrow();
+            let log = sh.d_resp.items();
             tags.iter().all(|t| log.iter().any(|(_, r)| r.tag == *t))
         })
         .await;
         check(&ctx, pl2_count(&h) == pl2_before, "L2 batch needs no table read".into());
         let mut per_cycle: HashMap<u64, usize> = HashMap::new();
         let mut l2_answers = 0usize;
-        for (cyc, r) in sh.d_resp.borrow().iter() {
+        for (cyc, r) in sh.d_resp.items().iter() {
             if tags.contains(&r.tag) && !r.l1_hit {
                 *per_cycle.entry(*cyc).or_insert(0) += 1;
                 l2_answers += 1;
@@ -1832,7 +1828,7 @@ fn random_concurrent(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> 
                 mem.set_leaf(page, flags);
             }
         }
-        let mut rng = ctx.rng("mmu_random");
+        let mut rng = ctx.rng_scoped("mmu_random");
         let mut tag = 1000usize;
         let mut txn = 100u16;
         // Rounds of concurrent lanes + fetch, fence at quiescence.
@@ -1870,10 +1866,10 @@ fn random_concurrent(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> 
                 }
             }
             wait_until(&ctx, "random round drain", 4000, || {
-                let log = sh.d_resp.borrow();
+                let log = sh.d_resp.items();
                 tags.iter().all(|t| log.iter().any(|(_, r)| r.tag == *t))
                     && round_txn
-                        .map(|tx| sh.i_resp.borrow().iter().any(|(_, r)| r.txn_id == tx))
+                        .map(|tx| sh.i_resp.items().iter().any(|(_, r)| r.txn_id == tx))
                         .unwrap_or(true)
             })
             .await;
