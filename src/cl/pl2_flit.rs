@@ -39,6 +39,12 @@
 //! while the link stays `Active` and deactivates here
 //! only on PL2 done; this handshake then guarantees no
 //! new offers plus drain of accepted wire work.
+//! Address space (spec 0/2.1): REQ/SNP flits carry the
+//! CHI-E.b NS bit (0 Secure, 1 Non-secure); every port
+//! form carries it as `space`, the duplicate-transaction
+//! rule keys on (space, line), endpoint ranges classify
+//! per space, and a DVM flit with NS set refuses (DVM
+//! carries no address space in this profile).
 //! Residue (named): none in this adapter; the remaining
 //! B3 residue lives outside it (see the landing record).
 
@@ -597,6 +603,7 @@ impl<const N: usize> Unpacker<N> {
 /// retry (AllowRetry = 0) or a PCrdReturn (5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ReqFlit {
+    pub ns: bool,
     pub qos: u8,
     pub tgt_node: u16,
     pub src_node: u16,
@@ -618,6 +625,7 @@ pub struct ReqFlit {
 impl ReqFlit {
     pub fn lcrd_return(src_node: u16, tgt_node: u16) -> Self {
         ReqFlit {
+            ns: false,
             qos: 0,
             tgt_node,
             src_node,
@@ -667,6 +675,7 @@ impl ReqFlit {
         let p = pure::Packer::<2>::put_step(p, self.pcrd_type as u64, 4)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.exp_comp_ack)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.excl)?;
+        let p = pure::Packer::<2>::put_bool_step(p, self.ns)?;
         Ok(p.words)
     }
     pub fn decode(words: [u64; 2]) -> Result<Self, FlitError> {
@@ -690,11 +699,13 @@ impl ReqFlit {
         let (u, pcrd_type) = pure::Unpacker::<2>::get_step(u, 4);
         let (u, exp_comp_ack) = pure::Unpacker::<2>::get_bool_step(u);
         let (u, excl) = pure::Unpacker::<2>::get_bool_step(u);
+        let (u, ns) = pure::Unpacker::<2>::get_bool_step(u);
         pure::Unpacker::<2>::finish_step(u)?;
         if size > 6 {
             return Err(FlitError::BadFlit);
         }
         Ok(ReqFlit {
+            ns,
             qos: qos as u8,
             tgt_node: tgt_node as u16,
             src_node: src_node as u16,
@@ -894,6 +905,7 @@ impl DatFlit {
 /// no SnoopOp form; `snoop_op` interprets the rest.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct SnpFlit {
+    pub ns: bool,
     pub qos: u8,
     pub tgt_node: u16,
     pub src_node: u16,
@@ -910,6 +922,7 @@ pub struct SnpFlit {
 impl SnpFlit {
     pub fn lcrd_return(src_node: u16, tgt_node: u16) -> Self {
         SnpFlit {
+            ns: false,
             qos: 0,
             tgt_node,
             src_node,
@@ -948,6 +961,7 @@ impl SnpFlit {
             return Err(FlitError::BadFlit);
         }
         Ok(SnpFlit {
+            ns: false,
             qos,
             tgt_node,
             src_node,
@@ -970,6 +984,7 @@ impl SnpFlit {
             || self.fwd_node != 0
             || self.ret_to_src
             || self.do_not_go_to_sd
+            || self.ns
             || self.fwd_txn >> 10 != 0
         {
             return None;
@@ -996,6 +1011,7 @@ impl SnpFlit {
         let p = pure::Packer::<2>::put_step(p, self.fwd_node as u64, NODE_ID_BITS)?;
         let p = pure::Packer::<2>::put_step(p, self.fwd_txn as u64, TXN_ID_BITS)?;
         let p = pure::Packer::<2>::put_bool_step(p, self.do_not_go_to_sd)?;
+        let p = pure::Packer::<2>::put_bool_step(p, self.ns)?;
         Ok(p.words)
     }
     pub fn decode(words: [u64; 2]) -> Result<Self, FlitError> {
@@ -1010,6 +1026,7 @@ impl SnpFlit {
         let (u, fwd_node) = pure::Unpacker::<2>::get_step(u, NODE_ID_BITS);
         let (u, fwd_txn) = pure::Unpacker::<2>::get_step(u, TXN_ID_BITS);
         let (u, do_not_go_to_sd) = pure::Unpacker::<2>::get_bool_step(u);
+        let (u, ns) = pure::Unpacker::<2>::get_bool_step(u);
         pure::Unpacker::<2>::finish_step(u)?;
         // Unknown snoop opcodes are protocol errors; credit
         // return and DVM are the two non-SnoopOp forms.
@@ -1021,6 +1038,7 @@ impl SnpFlit {
             return Err(FlitError::BadFlit);
         }
         Ok(SnpFlit {
+            ns,
             qos: qos as u8,
             tgt_node: tgt_node as u16,
             src_node: src_node as u16,
@@ -1042,6 +1060,7 @@ impl SnpFlit {
         let opcode = req.op.opcode(req.fwd.is_some())?;
         let (fwd_node, fwd_txn) = req.fwd.unwrap_or((0, 0));
         Some(SnpFlit {
+            ns: req.key.space != 0,
             qos,
             tgt_node,
             src_node: req.src_node,
@@ -1197,7 +1216,8 @@ impl<const N: usize> EndpointMap<N> {
     /// one endpoint, so a range cannot split across records
     /// for one source (6.2).
     pub fn add_step(self, range: EndpointRange) -> (Self, Result<usize, FlitError>) {
-        if range.base >= range.limit
+        if range.space > 1
+            || range.base >= range.limit
             || range.limit > (1u64 << PA_BITS)
             || range.home_node >= (1u16 << NODE_ID_BITS)
             || range.max_width == 0
@@ -1636,6 +1656,12 @@ pub const WIRE_TX_REQ_DEPTH: usize = 64;
 /// transaction; a slot is retained until its completion pops,
 /// so this queue cannot overflow.
 pub const WIRE_DONE_DEPTH: usize = 64;
+/// Critical-beat bypass queue (spec 3.4): early-delivery
+/// events drain one per cycle into PL2 and arrive at most
+/// one per RXDAT/RXRSP intake, so a shallow queue covers
+/// the common case; overflow drops the event counted and
+/// the demand settles at completion (never a lost result).
+pub const WIRE_CRIT_DEPTH: usize = 8;
 /// Default home node until the platform map supplies node IDs
 /// (1.5/7.2).
 pub const WIRE_DEFAULT_HOME: u16 = 0;
@@ -1725,6 +1751,7 @@ pub const WIRE_DVM_RESP_EMPTY: WireDvmResp = WireDvmResp { dvm_id: 0, op: 0 };
 /// the snoop path is otherwise unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireSnoopReq {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
     pub op: SnoopOp,
@@ -1770,6 +1797,7 @@ pub struct WireSnoopResp {
 /// configured default home. Coherent forms never set it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireTxnReq {
+    pub space: u8,
     pub op: ChiReqOp,
     pub line_addr: u64,
     pub data: [u8; 64],
@@ -1792,6 +1820,7 @@ pub struct WireTxnReq {
 /// carries the platform verdict (EXOK distinct from error).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct WireTxnDone {
+    pub space: u8,
     pub txn_id: u16,
     pub upgrade_id: u16,
     pub owner_id: u16,
@@ -1809,7 +1838,47 @@ pub struct WireTxnDone {
     pub read_receipt: bool,
 }
 
+/// Critical-data bypass event (spec 3.4): one partial fill
+/// return whose completion form has arrived, so the returned
+/// permission and the error verdict for the beats in
+/// `beat_mask` are final, while the remaining beat and the
+/// exactly-once `WireTxnDone` are still owed. `line_data`
+/// carries the received beats at their line offsets; bytes
+/// outside `beat_mask` are not valid. Queued only for an
+/// owner-correlated allocating read (`ReadClean`/
+/// `ReadUnique`) with a non-Invalid state and no error, and
+/// only while the line is still incomplete: a return that
+/// completes the transaction is covered by the completion
+/// alone. A later beat carrying an error faults the
+/// unresolved remainder and suppresses installation; it
+/// cannot retract a sector already delivered from a good
+/// beat (spec 3.9: the fault reaches each affected
+/// unresolved demand).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct WireCritBeat {
+    pub space: u8,
+    pub owner_id: u16,
+    pub op: ChiReqOp,
+    pub line_addr: u64,
+    pub beat_mask: u8,
+    pub state: CohState,
+    pub dirty_transfer: bool,
+    pub line_data: [u8; 64],
+}
+
+pub const WIRE_CRIT_BEAT_EMPTY: WireCritBeat = WireCritBeat {
+    space: 0,
+    owner_id: 0,
+    op: ChiReqOp::ReadClean,
+    line_addr: 0,
+    beat_mask: 0,
+    state: CohState::Invalid,
+    dirty_transfer: false,
+    line_data: [0; 64],
+};
+
 pub const WIRE_TXN_REQ_EMPTY: WireTxnReq = WireTxnReq {
+    space: 0,
     op: ChiReqOp::ReadClean,
     line_addr: 0,
     data: [0; 64],
@@ -1827,6 +1896,7 @@ pub const WIRE_TXN_REQ_EMPTY: WireTxnReq = WireTxnReq {
 };
 
 pub const WIRE_TXN_DONE_EMPTY: WireTxnDone = WireTxnDone {
+    space: 0,
     txn_id: 0,
     upgrade_id: 0,
     owner_id: 0,
@@ -1927,6 +1997,7 @@ const WIRE_DVM_SLOT_EMPTY: WireDvmSlot = WireDvmSlot {
 };
 
 const REQ_FLIT_EMPTY: ReqFlit = ReqFlit {
+    ns: false,
     qos: 0,
     tgt_node: 0,
     src_node: 0,
@@ -1970,6 +2041,7 @@ const TX_REQ_ENTRY_EMPTY: TxReqEntry = TxReqEntry {
 /// DBID data phase and the assembled fill afterwards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 struct WireTxnSlot {
+    space: u8,
     valid: bool,
     txn_id: u16,
     upgrade_id: u16,
@@ -1994,6 +2066,7 @@ struct WireTxnSlot {
     resp_err: RespErr,
     comp_received: bool,
     data_mask: u8,
+    crit_queued_mask: u8,
     line_data: [u8; 64],
     dbid_valid: bool,
     dbid: u16,
@@ -2016,6 +2089,7 @@ struct WireTxnSlot {
     done_popped: bool,
 }
 const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
+    space: 0,
     valid: false,
     txn_id: 0,
     upgrade_id: 0,
@@ -2040,6 +2114,7 @@ const WIRE_TXN_SLOT_EMPTY: WireTxnSlot = WireTxnSlot {
     resp_err: RespErr::Ok,
     comp_received: false,
     data_mask: 0,
+    crit_queued_mask: 0,
     line_data: [0; 64],
     dbid_valid: false,
     dbid: 0,
@@ -2079,6 +2154,9 @@ pub struct ChiSnoopWire {
     done_q: [WireTxnDone; WIRE_DONE_DEPTH],
     done_head: usize,
     done_len: usize,
+    crit_q: [WireCritBeat; WIRE_CRIT_DEPTH],
+    crit_head: usize,
+    crit_len: usize,
     tx_rsp: [RspFlit; WIRE_TX_RSP_DEPTH],
     tx_rsp_head: usize,
     tx_rsp_len: usize,
@@ -2108,6 +2186,10 @@ pub struct ChiSnoopWire {
     pub rx_rsp_accepted: u64,
     pub rx_dat_accepted: u64,
     pub txn_completed: u64,
+    /// Critical-beat events queued / dropped on a full
+    /// bypass queue (the fill then settles at completion).
+    pub crit_queued: u64,
+    pub crit_dropped: u64,
     pub retries_queued: u64,
     pub pcrd_returns_queued: u64,
     pub comp_acks_queued: u64,
@@ -2141,6 +2223,9 @@ impl ChiSnoopWire {
         done_q: [WIRE_TXN_DONE_EMPTY; WIRE_DONE_DEPTH],
         done_head: 0,
         done_len: 0,
+        crit_q: [WIRE_CRIT_BEAT_EMPTY; WIRE_CRIT_DEPTH],
+        crit_head: 0,
+        crit_len: 0,
         tx_rsp: [RSP_FLIT_EMPTY; WIRE_TX_RSP_DEPTH],
         tx_rsp_head: 0,
         tx_rsp_len: 0,
@@ -2166,6 +2251,8 @@ impl ChiSnoopWire {
         rx_rsp_accepted: 0,
         rx_dat_accepted: 0,
         txn_completed: 0,
+        crit_queued: 0,
+        crit_dropped: 0,
         retries_queued: 0,
         pcrd_returns_queued: 0,
         comp_acks_queued: 0,
@@ -2206,6 +2293,7 @@ impl ChiSnoopWire {
             && self.tx_rsp_len == 0
             && self.tx_dat_len == 0
             && self.done_len == 0
+            && self.crit_len == 0
             && self.rx_snp_returns_owed == 0
             && self.rx_rsp_returns_owed == 0
             && self.rx_dat_returns_owed == 0
@@ -2408,6 +2496,7 @@ impl ChiSnoopWire {
             self.home_node
         };
         ReqFlit {
+            ns: slot.space != 0,
             qos: slot.qos,
             tgt_node: home,
             src_node: self.local_node,
@@ -2518,6 +2607,74 @@ impl ChiSnoopWire {
             && (!pure::ChiReqOp::expects_dbid(slot.op) || slot.data_queued)
     }
 
+    /// Queue the critical-data bypass event for a partial
+    /// fill whose verdict is final (spec 3.4): completion
+    /// form received (CompData beat, RespSepData, or the
+    /// Comp owing after forwarded data), non-Invalid state,
+    /// no error on any beat received so far, and the line
+    /// still incomplete. DataSepResp beats ahead of their
+    /// RespSepData queue nothing: permission and error are
+    /// not final until the separate response lands, at
+    /// which point this runs again from the RXRSP intake.
+    /// One event per transaction (the first final partial
+    /// mask); a full bypass queue drops the event counted
+    /// and the demand settles at completion instead.
+    fn maybe_queue_crit_step(self, idx: usize) -> Self {
+        let mut w = self;
+        let slot = w.txns[idx];
+        if !slot.valid
+            || !slot.owner_valid
+            || (slot.op != ChiReqOp::ReadClean && slot.op != ChiReqOp::ReadUnique)
+            || !slot.comp_received
+            || !slot.state_valid
+            || slot.state == CohState::Invalid
+            || (slot.resp_err != RespErr::Ok && slot.resp_err != RespErr::ExOk)
+            || slot.data_mask == 0
+            || slot.data_mask == slot.crit_queued_mask
+            || pure::ChiSnoopWire::txn_complete(w, idx)
+        {
+            return w;
+        }
+        w.txns[idx].crit_queued_mask = slot.data_mask;
+        if w.crit_len >= WIRE_CRIT_DEPTH {
+            w.crit_dropped += 1;
+            return w;
+        }
+        let tail = (w.crit_head + w.crit_len) % WIRE_CRIT_DEPTH;
+        w.crit_q[tail] = WireCritBeat {
+            space: slot.space,
+            owner_id: slot.owner_id,
+            op: slot.op,
+            line_addr: slot.line_addr,
+            beat_mask: slot.data_mask,
+            state: slot.state,
+            dirty_transfer: slot.dirty_transfer,
+            line_data: slot.line_data,
+        };
+        w.crit_len += 1;
+        w.crit_queued += 1;
+        w
+    }
+
+    /// Pop the oldest queued critical-beat event. The
+    /// consumer holds it under backpressure; the event is
+    /// an early-delivery hint with exactly-once effect at
+    /// the waiter, never a second completion.
+    pub fn pop_crit_step(self) -> (Self, Option<WireCritBeat>) {
+        let mut w = self;
+        if w.crit_len == 0 {
+            return (w, None);
+        }
+        let crit = w.crit_q[w.crit_head];
+        w.crit_head = (w.crit_head + 1) % WIRE_CRIT_DEPTH;
+        w.crit_len -= 1;
+        (w, Some(crit))
+    }
+
+    pub fn crit_pending(self) -> usize {
+        self.crit_len
+    }
+
     /// Queue the exactly-once completion once every obligation
     /// is discharged: completion form received, both data
     /// beats assembled for an allocating read, write data
@@ -2550,6 +2707,7 @@ impl ChiSnoopWire {
         }
         let tail = (w.done_head + w.done_len) % WIRE_DONE_DEPTH;
         w.done_q[tail] = WireTxnDone {
+            space: slot.space,
             txn_id: slot.txn_id,
             upgrade_id: slot.upgrade_id,
             owner_id: slot.owner_id,
@@ -2726,6 +2884,7 @@ impl ChiSnoopWire {
                 };
                 let entry = TxReqEntry {
                     flit: ReqFlit {
+                        ns: false,
                         qos: slot.qos,
                         tgt_node: home,
                         src_node: w.local_node,
@@ -2798,6 +2957,7 @@ impl ChiSnoopWire {
         // inside the profile node space; a coherent form or
         // an out-of-profile node is a malformed shape.
         if !shape_ok
+            || req.space > 1
             || req.line_addr >> PA_BITS != 0
             || (req.tgt_valid && (!nc || req.tgt_node >= (1u16 << NODE_ID_BITS)))
         {
@@ -2807,7 +2967,10 @@ impl ChiSnoopWire {
         let mut slot_idx = WIRE_TXN_SLOTS;
         let mut i = 0usize;
         while i < WIRE_TXN_SLOTS {
-            if w.txns[i].valid && (w.txns[i].line_addr & !63) == (req.line_addr & !63) {
+            if w.txns[i].valid
+                && w.txns[i].space == req.space
+                && (w.txns[i].line_addr & !63) == (req.line_addr & !63)
+            {
                 return (w, Err(WireError::DuplicateTxn));
             }
             if !w.txns[i].valid && slot_idx == WIRE_TXN_SLOTS {
@@ -2828,6 +2991,7 @@ impl ChiSnoopWire {
         }
         w.next_txn_id = id.wrapping_add(1) & id_mask;
         w.txns[slot_idx] = WireTxnSlot {
+            space: req.space,
             valid: true,
             txn_id: id,
             upgrade_id: req.upgrade_id,
@@ -2852,6 +3016,7 @@ impl ChiSnoopWire {
             resp_err: RespErr::Ok,
             comp_received: false,
             data_mask: 0,
+            crit_queued_mask: 0,
             line_data: req.data,
             dbid_valid: false,
             dbid: 0,
@@ -3318,6 +3483,7 @@ impl ChiSnoopWire {
         (
             w,
             Ok(WireSnoopReq {
+                space: flit.ns as u8,
                 line_addr: flit.addr & !63,
                 snoop_id: id,
                 op,
@@ -3397,6 +3563,7 @@ impl ChiSnoopWire {
                 return (
                     w,
                     Ok(WireSnoopReq {
+                        space: 0,
                         line_addr: flit.addr,
                         snoop_id: dvm_id,
                         op: SnoopOp::Query,
@@ -3479,6 +3646,7 @@ impl ChiSnoopWire {
         (
             pure::ChiSnoopWire::rx_credit_return_step(w, RxChannel::Snp),
             Ok(WireSnoopReq {
+                space: 0,
                 line_addr: flit.addr,
                 snoop_id: id,
                 op: SnoopOp::Query,
@@ -4009,6 +4177,7 @@ impl ChiSnoopWire {
             );
         }
         w.rx_rsp_accepted += 1;
+        w = pure::ChiSnoopWire::maybe_queue_crit_step(w, idx);
         w = pure::ChiSnoopWire::finalize_step(w, idx);
         w = pure::ChiSnoopWire::pump_step(w);
         (
@@ -4163,6 +4332,7 @@ impl ChiSnoopWire {
             w.txns[idx].comp_src = flit.src_node;
         }
         w.rx_dat_accepted += 1;
+        w = pure::ChiSnoopWire::maybe_queue_crit_step(w, idx);
         w = pure::ChiSnoopWire::finalize_step(w, idx);
         w = pure::ChiSnoopWire::pump_step(w);
         (
@@ -4246,6 +4416,11 @@ impl ChiSnoopWire {
     }
     pub fn pop_tx_req(&mut self) -> Option<[u64; 2]> {
         let (w, r) = self.pop_tx_req_step();
+        *self = w;
+        r
+    }
+    pub fn pop_crit(&mut self) -> Option<WireCritBeat> {
+        let (w, r) = self.pop_crit_step();
         *self = w;
         r
     }

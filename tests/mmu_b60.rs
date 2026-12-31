@@ -81,6 +81,7 @@ sink!(
     Pl2ReqSink,
     MMUPL2Req,
     MMUPL2Req {
+        space: 0,
         paddr: 0,
         size: 0,
         id: 0
@@ -90,6 +91,7 @@ sink!(
     AdWriteSink,
     MMUADWrite,
     MMUADWrite {
+        space: 0,
         paddr: 0,
         expected_pte: 0,
         new_pte: 0,

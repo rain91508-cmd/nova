@@ -375,6 +375,7 @@ fn simultaneous_lsq_and_pl2_async_faults_both_recorded() {
             priv_mode: 1,
         });
         pl2_in.call(AsyncFault {
+            space: 0,
             kind: PL2_ASYNC_STORE_WRITEBACK,
             line_addr: 0x8000,
             hart: usize::MAX,

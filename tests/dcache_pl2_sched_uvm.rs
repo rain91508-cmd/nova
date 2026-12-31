@@ -349,6 +349,7 @@ impl H {
 
 fn load_req(addr: u64, idx: usize, mem: u8) -> L1DPL2LoadReq {
     L1DPL2LoadReq {
+        space: 0,
         phys_addr: addr,
         size: 8,
         idx,
@@ -514,9 +515,10 @@ fn sched_service_ports_per_cluster() {
         h.dpf_in.clone(),
     );
     h.sim.tick_with(|| {
-        ic.call(ICacheMemReq { valid: true, paddr: A, size: 64, mshr_id: 7, tid: 0 });
-        mmu.call(MMUPL2Req { paddr: D, size: 8, id: 8 });
+        ic.call(ICacheMemReq { space: 0, valid: true, paddr: A, size: 64, mshr_id: 7, tid: 0 });
+        mmu.call(MMUPL2Req { space: 0, paddr: D, size: 8, id: 8 });
         ipf.call(PrefetchReq {
+            space: 0,
             line_addr: F,
             destination: PF_DEST_PL2,
             attributes: PF_ATTR_CACHEABLE,
@@ -524,6 +526,7 @@ fn sched_service_ports_per_cluster() {
             epoch: 0,
         });
         dpf.call(PrefetchReq {
+            space: 0,
             line_addr: B,
             destination: PF_DEST_PL2,
             attributes: PF_ATTR_CACHEABLE,
@@ -551,6 +554,7 @@ fn sched_service_ports_per_cluster() {
     let ad = h.ad_in.clone();
     h.sim.tick_with(|| {
         ad.call(MMUADWrite {
+            space: 0,
             paddr: A,
             expected_pte: pte,
             new_pte: pte | 0xC0,
@@ -586,6 +590,7 @@ fn sched_snoop_rank1_grant() {
     let (sc, lc) = (h.snoop_in.clone(), h.load_in.clone());
     h.sim.tick_with(|| {
         sc.call(ExtSnoopReq {
+            space: 0,
             line_addr: B,
             snoop_id: 42,
             op: SnoopOp::Query,
@@ -700,6 +705,7 @@ fn sched_speculative_subbank_grant() {
     h.fill(A, 1);
     h.fill(B, 2);
     let offer = |lane: usize, generation: u32, addr: u64, idx: usize| Pl2LookupOffer {
+        space: 0,
         lane,
         generation,
         tid: 0,
@@ -750,6 +756,7 @@ fn sched_speculative_subbank_grant() {
     h.sim.tick_with(|| {
         for (lane, generation, addr, idx) in [(0usize, 100u32, A, 10usize), (1, 101, B, 11)] {
             rc.call(Pl2Resolve {
+                space: 0,
                 lane,
                 generation,
                 keep: true,
@@ -794,6 +801,7 @@ fn sched_store_write_vs_hit_data_stage() {
     let sc = h.store_in.clone();
     h.sim.tick_with(|| {
         sc.call(L1DPL2StoreReq {
+            space: 0,
             phys_addr: D,
             size: 64,
             cbo_type: CBO_NONE,
@@ -817,7 +825,7 @@ fn sched_store_write_vs_hit_data_stage() {
     cov.hit("held_write_merges");
     // Maintenance ack path still completes under the ledger.
     let cc = h.ctrl_in.clone();
-    h.sim.tick_with(|| cc.call(CacheCtrlCmd { op: CBO_CLEAN, line_addr: A, tag: 7 }));
+    h.sim.tick_with(|| cc.call(CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: A, tag: 7 }));
     h.cyc += 1;
     h.collect();
     h.ticks(6);

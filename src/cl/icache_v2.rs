@@ -2094,6 +2094,7 @@ impl<
             if m.valid && !m.issued {
                 if self.mem_req.rdy() {
                     self.mem_req.call(ICacheMemReq {
+                        space: 0,
                         valid: true,
                         paddr: pure::line_base_paddr(m.paddr, LINE_BYTES),
                         size: LINE_BYTES,

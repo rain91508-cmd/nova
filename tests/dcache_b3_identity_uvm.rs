@@ -83,6 +83,7 @@ sink!(
     Pl2LoadRespSink,
     L1DPL2LoadResp,
     L1DPL2LoadResp {
+        space: 0,
         tid: 0,
         idx: 0,
         is_frag1: false,
@@ -146,6 +147,7 @@ sink!(
     Pl2LoadReqSink,
     L1DPL2LoadReq,
     L1DPL2LoadReq {
+        space: 0,
         tid: 0,
         order: 0,
         phys_addr: 0,
@@ -161,7 +163,7 @@ sink!(
     }
 );
 sink!(Pl2StoreReqSink, L1DPL2StoreReq, L1D_PL2_STORE_REQ_EMPTY);
-sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE });
+sink!(EvictSink, EvictNotify, EvictNotify { space: 0, line_addr: 0, snoop_id: RELEASE_ID_NONE });
 sink!(
     PairedStatusSink,
     PairedLoadStatus,
@@ -274,6 +276,7 @@ impl Pl2Rig {
         let li = self.load_in.clone();
         self.sim.tick_with(|| {
             li.call(L1DPL2LoadReq {
+                space: 0,
                 tid,
                 order,
                 phys_addr: addr,
@@ -322,6 +325,7 @@ fn pl2_identity_echo_and_barrier_gate() {
     let si = r.store_in.clone();
     r.sim.tick_with(|| {
         si.call(L1DPL2StoreReq {
+            space: 0,
             tid: 2,
             order: 5,
             barrier: true,
@@ -571,6 +575,7 @@ fn l1d_identity_order_barrier_carriage() {
     let li = r.load_in.clone();
     r.sim.tick_with(|| {
         li.call(LoadToDCacheReq {
+            space: 0,
             tid: 5,
             order: 42,
             paddr: 0x10_0000,
@@ -588,6 +593,7 @@ fn l1d_identity_order_barrier_carriage() {
     let pr = r.pl2_load_resp.clone();
     r.sim.tick_with(|| {
         pr.call(L1DPL2LoadResp {
+            space: 0,
             tid: 5,
             idx: 9,
             data: 0x1234,
@@ -605,6 +611,7 @@ fn l1d_identity_order_barrier_carriage() {
     let si = r.store_in.clone();
     r.sim.tick_with(|| {
         si.call(StoreToDCacheReq {
+            space: 0,
             tid: 6,
             order: 43,
             phys_addr: 0x20_0000,
@@ -645,6 +652,7 @@ fn l1d_identity_order_barrier_carriage() {
     let si = r.store_in.clone();
     r.sim.tick_with(|| {
         si.call(StoreToDCacheReq {
+            space: 0,
             tid: 7,
             order: 44,
             phys_addr: 0x40_0000,

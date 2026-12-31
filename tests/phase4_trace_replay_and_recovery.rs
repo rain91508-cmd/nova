@@ -297,7 +297,7 @@ fn phase4e_4f_recovery_matrix_and_event_log_reconciliation() {
         valid: true, tid: 0, redirect_pc: 0x1000, is_boundary_replay: true,
     });
     ftq.borrow_mut().squash(0);
-    ic.borrow_mut().ic_inv_req(IcInvReq { line_addr: 0x8000_1000, snoop_id: 1 });
+    ic.borrow_mut().ic_inv_req(IcInvReq { space: 0, line_addr: 0x8000_1000, snoop_id: 1 });
     dir.borrow_mut().invalidate(TraceDirInvKind::ByLineRef(chk.ext.line_ref));
     let mut rreq = PrefixRenameCommitReq::default();
     rreq.valid = true;

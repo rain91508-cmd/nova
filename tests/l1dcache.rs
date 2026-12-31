@@ -81,7 +81,7 @@ impl StoreRespSink {
 
 #[cl_component]
 struct PL2LoadSink {
-    #[state(default = [L1DPL2LoadReq {tid: 0, order: 0,  phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 16])]
+    #[state(default = [L1DPL2LoadReq { space: 0,tid: 0, order: 0,  phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 16])]
     pub items: [L1DPL2LoadReq; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -176,7 +176,7 @@ impl AckSink {
 
 #[cl_component]
 struct EvictSink {
-    #[state(default = [EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE }; 16])]
+    #[state(default = [EvictNotify { space: 0, line_addr: 0, snoop_id: RELEASE_ID_NONE }; 16])]
     pub items: [EvictNotify; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -350,6 +350,7 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
     // 1. Load miss to 0x1000 -> forwarded to PL2 with want_refill=true (no allocation).
     h.sim.tick_with(|| {
         li.call(LoadToDCacheReq {
+            space: 0,
             paddr: 0x1000,
             size: 4,
             idx: 3,
@@ -368,10 +369,12 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
     let line = mk_line(0x10);
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x1000,
             line_data: line,
         });
         li.call(LoadToDCacheReq {
+            space: 0,
             paddr: 0x1000,
             size: 4,
             idx: 4,
@@ -395,6 +398,7 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
     // 3. Fill set 0 (2-way) with 0x1100 and 0x1200 -> 3rd line evicts a clean victim with evict_notify!
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x1100,
             line_data: mk_line(0x20),
         })
@@ -402,6 +406,7 @@ fn test_load_miss_refill_hit_and_clean_evict_notify() {
     h.sim.tick();
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x1200,
             line_data: mk_line(0x30),
         })
@@ -426,6 +431,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
     // Absorb 4-byte store 0xAABBCCDD at 0x2004 -> completes immediately with fault=0!
     h.sim.tick_with(|| {
         si.call(StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2004,
             size: 4,
             data: 0xAABB_CCDD,
@@ -448,6 +454,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
     h.sim.tick_with(|| {
         empty = se.call(());
         li.call(LoadToDCacheReq {
+            space: 0,
             paddr: 0x2004,
             size: 4,
             idx: 6,
@@ -466,7 +473,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
 
     // PL2 load-miss response relay overlays buffered bytes on echoed span (0x2002..0x2006)!
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {tid: 0,
+        pr.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 7,
             is_frag1: false,
             data: 0x1122_3344, // bytes at +2,+3,+4,+5 -> +4,+5 overlaid by 0xDD, 0xCC!
@@ -497,6 +504,7 @@ fn test_sbuffer_absorb_freshest_overlay_drain_merge_and_nc_exclusion() {
     // NC load forwards with want_refill=false!
     h.sim.tick_with(|| {
         li.call(LoadToDCacheReq {
+            space: 0,
             paddr: 0x3000,
             size: 4,
             idx: 8,
@@ -521,6 +529,7 @@ fn test_cbo_maintenance_and_fst_trace() {
     // Load 0x4000 via refill push.
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x4000,
             line_data: mk_line(0x50),
         })
@@ -531,6 +540,7 @@ fn test_cbo_maintenance_and_fst_trace() {
     // second form; no separate probe port exists).
     h.sim.tick_with(|| {
         li.call(LoadToDCacheReq {
+            space: 0,
             paddr: 0x4000,
             size: 8,
             idx: 1,
@@ -549,6 +559,7 @@ fn test_cbo_maintenance_and_fst_trace() {
     // CacheCtrl INVAL on 0x4000 -> invalidates line, emits evict_notify + cache_ctrl_ack!
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x4000,
             tag: 0x12,
@@ -564,10 +575,12 @@ fn test_cbo_maintenance_and_fst_trace() {
     // Same-cycle CacheCtrl FLUSH suppresses refill push to same line (no eviction, ack emitted).
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x5000,
             line_data: mk_line(0x70),
         });
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_FLUSH,
             line_addr: 0x5000,
             tag: 0x34,
@@ -605,7 +618,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
 
     // 1. Issue bank-mapped load that misses L1D -> forwarded to PL2 with bank_map & excl.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq {tid: 0, order: 0,
+        ld.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 7,
@@ -627,7 +640,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     // 2. Stall PL2 store drain and absorb a store to byte offset 17 (0x6011) into Sbuffer.
     h.pl2_store.borrow_mut().stall = true;
     h.sim.tick_with(|| {
-        st.call(StoreToDCacheReq {tid: 0, order: 0,
+        st.call(StoreToDCacheReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x6011,
             size: 1,
             data: 0xEE,
@@ -651,7 +664,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     pl2_beat[1] = 0x22;
     pl2_beat[2] = 0x33;
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {tid: 0,
+        pr.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 7,
             is_frag1: false,
             data: 0,
@@ -680,7 +693,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     // 4. Same span as an ordinary cacheable miss: §3.5 overlay applies,
     // so the Sbuffer-fresh byte replaces bank 1 (offset 17) -> 0xEE.
     h.sim.tick_with(|| {
-        ld.call(LoadToDCacheReq {tid: 0, order: 0,
+        ld.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
             paddr: 0x6000,
             size: 16,
             idx: 8,
@@ -696,7 +709,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
     assert_eq!(h.pl2_load.borrow().len, 2);
     assert!(h.pl2_load.borrow().items[1].want_refill);
     h.sim.tick_with(|| {
-        pr.call(L1DPL2LoadResp {tid: 0,
+        pr.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 8,
             is_frag1: false,
             data: 0,
@@ -723,6 +736,7 @@ fn test_bank_map_load_miss_pl2_relay_and_sbuf_overlay() {
 
 fn store_req(addr: u64, data: u64, idx: usize) -> StoreToDCacheReq {
     StoreToDCacheReq {
+        space: 0,
         phys_addr: addr,
         size: 4,
         data,
@@ -735,6 +749,7 @@ fn store_req(addr: u64, data: u64, idx: usize) -> StoreToDCacheReq {
 
 fn load_req(addr: u64, idx: usize) -> LoadToDCacheReq {
     LoadToDCacheReq {
+        space: 0,
         paddr: addr,
         size: 4,
         idx,
@@ -862,6 +877,7 @@ fn test_s4_exclusive_bypasses_local_hit_and_absorb() {
     let ps = h.pl2_store_resp.clone();
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2000,
             line_data: mk_line(0x40),
         })
@@ -878,6 +894,7 @@ fn test_s4_exclusive_bypasses_local_hit_and_absorb() {
     assert!(!h.pl2_load.borrow().items[0].want_refill);
     h.sim.tick_with(|| {
         pr.call(L1DPL2LoadResp {
+            space: 0,
             idx: 1,
             data: 0x99,
             phys_addr: 0x2000,
@@ -941,6 +958,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     // points at 0x2000, then invalidate 0x2100.
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2000,
             line_data: mk_line(0x10),
         })
@@ -948,6 +966,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     h.sim.tick();
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2100,
             line_data: mk_line(0x20),
         })
@@ -958,6 +977,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     h.sim.tick();
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x2100,
             tag: 1,
@@ -969,6 +989,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     // §2.2: refill takes the invalid way, evicting nothing.
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2200,
             line_data: mk_line(0x30),
         })
@@ -986,10 +1007,12 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     let pl2_before = h.pl2_load.borrow().len;
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2000,
             line_data: mk_line(0x60),
         });
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x2000,
             tag: 2,
@@ -1003,6 +1026,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     // Unaligned push installs its aligned line.
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x3010,
             line_data: mk_line(0x70),
         })
@@ -1019,6 +1043,7 @@ fn test_s5_refill_lowest_invalid_suppressed_invisible_unaligned_and_fault_zero()
     // Fault relay supplies no usable data.
     h.sim.tick_with(|| {
         pr.call(L1DPL2LoadResp {
+            space: 0,
             idx: 9,
             data: 0xDEAD_BEEF,
             fault: 5,
@@ -1054,6 +1079,7 @@ fn test_s4_dual_inval_drops_both_sbuffer_entries() {
     h.sim.tick_with(|| {
         si.call(inval);
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x2100,
             tag: 7,

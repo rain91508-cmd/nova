@@ -240,7 +240,8 @@ pub enum ChiError {
 // ---------------------------------------------------------------- line key
 
 /// Line key: aligned PA + CHI address space (section 0). All local
-/// comparisons use the same key.
+/// comparisons use the same key. `space` is the CHI-E.b NS bit:
+/// 0 Secure, 1 Non-secure; no wider space is named by the spec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LineKey {
     pub space: u8,

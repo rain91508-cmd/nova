@@ -90,6 +90,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
 }
 fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -273,7 +274,7 @@ impl L1 {
     }
     fn refill(&mut self, line: u64) {
         let c = self.refill_in.clone();
-        self.tick_call(&c, PL2RefillPush { line_addr: line, line_data: line_seed(line) });
+        self.tick_call(&c, PL2RefillPush { space: 0, line_addr: line, line_data: line_seed(line) });
         self.ticks(2);
     }
     fn status_of(&self, cflow: usize) -> Option<(u64, PairedLoadStatus)> {
@@ -325,6 +326,7 @@ impl L1 {
         assert!(self.store_in.rdy(), "store port never ready");
         let c = self.store_in.clone();
         self.tick_call(&c, StoreToDCacheReq {
+            space: 0,
             phys_addr: addr,
             size,
             data,
@@ -356,6 +358,7 @@ fn fo4_front_schedule_matrix() {
     assert_eq!((cs, st.hit, st.data_on_time), (c0 + 3, false, false));
     let c = h.pl2_resp_in.clone();
     h.tick_call(&c, L1DPL2LoadResp {
+        space: 0,
         idx: 3, data: 0xABCD, phys_addr: 0x6000, size: 8, cflow_hint: 3,
         ..L1DPL2LoadResp::default()
     });
@@ -503,7 +506,7 @@ fn fo4_front_c0_fill_and_train_suppress() {
     let rc = h.refill_in.clone();
     h.sim.tick_with(|| {
         pc.call(p);
-        rc.call(PL2RefillPush { line_addr: 0x2400, line_data: line_seed(0x2400) });
+        rc.call(PL2RefillPush { space: 0, line_addr: 0x2400, line_data: line_seed(0x2400) });
     });
     h.cyc += 1;
     h.collect();

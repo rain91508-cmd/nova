@@ -35,6 +35,7 @@ const FWD: u16 = 9;
 
 fn snp_flit(opcode: u8, addr: u64, txn: u16, ret: bool, do_not_go_to_sd: bool) -> [u64; 2] {
     SnpFlit {
+        ns: false,
         qos: 0,
         tgt_node: LOCAL,
         src_node: HOME,
@@ -349,7 +350,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -380,9 +381,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(
@@ -619,7 +622,7 @@ impl Hier {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: line,
                 size: 8,
                 idx,
@@ -648,6 +651,7 @@ impl Hier {
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -665,6 +669,7 @@ impl Hier {
         let c = self.update_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpdate {
+                space: 0,
                 line_addr: line,
                 state: st,
             })
@@ -675,6 +680,7 @@ impl Hier {
         let c = self.grant_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpgradeGrant {
+                space: 0,
                 line_addr: req.line_addr,
                 granted_state: st,
                 upgrade_id: req.upgrade_id,
@@ -693,6 +699,7 @@ impl Hier {
         let c = self.snoop_in.clone();
         self.sim.tick_with(|| {
             c.call(ExtSnoopReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 op,

@@ -3,6 +3,13 @@
 //! PL2 refills, converted from `l1dcache_cl.py`
 //! (`L1DCache_Block_Spec.md`).
 //!
+//! Address space (PL2 spec 0/2.1): the CHI NS space rides
+//! every port form as `space` and participates in tag
+//! equality (one extra tag bit in the internal key form),
+//! so the same PA in the Secure and Non-secure spaces is
+//! two lines here exactly as in PL2; Sbuffer, staged fills
+//! and snoop matching compare the full key.
+//!
 //! The paired VA/PA load path of the spec (1.1/1.3/1.4/1.6,
 //! 2.4/2.5/2.9, 3.3, 4.2; ADR-0005) is the only probe form:
 //! the 1.1 prologue and 1.3 status slot are the spec ports the
@@ -636,6 +643,25 @@ pub mod pure {
 
     pub fn line_addr_of(addr: u64) -> u64 {
         addr & !((CACHE_BLK_SIZE as u64).wrapping_sub(1))
+    }
+
+    /// Internal line-key form (PL2 spec section 0/2.1): the
+    /// CHI address space rides bit 63 of every internal
+    /// address/line field, above PAWidth (50), so tag
+    /// extraction carries it as one extra tag bit and every
+    /// local comparison (tag, MSHR, victim, snoop, Sbuffer,
+    /// push, waiter) compares the full key. The set index
+    /// and byte offset are unchanged. This form never
+    /// crosses a port: intake folds `space` in, emission
+    /// splits it back out beside the clean PA.
+    pub fn key_addr(space: u8, addr: u64) -> u64 {
+        (addr & !(1u64 << 63)) | ((space as u64 & 1) << 63)
+    }
+    pub fn key_space(key: u64) -> u8 {
+        (key >> 63) as u8
+    }
+    pub fn key_pa(key: u64) -> u64 {
+        key & !(1u64 << 63)
     }
 
     pub fn byte_offset(addr: u64) -> usize {
@@ -1726,7 +1752,15 @@ impl<
     /// `(line_data, byte_cover_mask)` for out-of-band I-fill / MMU PTW reads.
     /// Read-only (no PLRU touch, no state mutation).
     pub fn peek_line(&self, line_addr: u64) -> Option<(CacheLineBytes, u64)> {
-        let la = pure::line_addr_of(line_addr);
+        self.peek_line_in_space(0, line_addr)
+    }
+    /// `peek_line` in one CHI address space (PL2 spec section 0).
+    pub fn peek_line_in_space(
+        &self,
+        space: u8,
+        line_addr: u64,
+    ) -> Option<(CacheLineBytes, u64)> {
+        let la = pure::key_addr(space, pure::line_addr_of(line_addr));
         let index = pure::extract_index(la, NUM_SETS);
         let tg = pure::extract_tag(la, self.index_bits);
         let mut arr_line: Option<CacheLineBytes> = None;
@@ -1753,8 +1787,12 @@ impl<
     /// updates any matching resident L1D line and Sbuffer entry so subsequent
     /// `peek_line` / cache reads observe the updated PTE.
     pub fn patch_word(&mut self, paddr: u64, val: u64) {
+        self.patch_word_in_space(0, paddr, val)
+    }
+    /// `patch_word` in one CHI address space (PL2 spec section 0).
+    pub fn patch_word_in_space(&mut self, space: u8, paddr: u64, val: u64) {
         self.state_patch_gen = self.state_patch_gen.wrapping_add(1);
-        let pa = paddr & !0x7u64;
+        let pa = pure::key_addr(space, paddr & !0x7u64);
         let la = pure::line_addr_of(pa);
         let off = pure::byte_offset(pa);
         let index = pure::extract_index(la, NUM_SETS);
@@ -2082,12 +2120,16 @@ impl<
     }
 
     #[callee(rdy = self.pending_load_req.len() < self.held_load_free_slots() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
-    pub fn lsq_dcache_load_pa_req(&mut self, msg: LoadToDCacheReq) {
+    pub fn lsq_dcache_load_pa_req(&mut self, mut msg: LoadToDCacheReq) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.paddr = pure::key_addr(msg.space, msg.paddr);
         self.pending_load_req.push(msg);
     }
 
     #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_store_fifo_count + 1 < L1D_STORE_RESP_DEPTH && self.evict_room(2), vis = bypass)]
-    pub fn lsq_dcache_store_pa_req(&mut self, msg: StoreToDCacheReq) {
+    pub fn lsq_dcache_store_pa_req(&mut self, mut msg: StoreToDCacheReq) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.phys_addr = pure::key_addr(msg.space, msg.phys_addr);
         self.pending_store_req.set(msg);
     }
 
@@ -2137,12 +2179,16 @@ impl<
     /// a late or key-mismatched continuation is dropped by the
     /// pipeline and cannot consume a later slot (ADR-0005).
     #[callee(rdy = self.pending_paired_cont.len() < N_RD, vis = bypass)]
-    pub fn lsq_dcache_paired_continuation(&mut self, msg: PairedLoadContinuation) {
+    pub fn lsq_dcache_paired_continuation(&mut self, mut msg: PairedLoadContinuation) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.paddr = pure::key_addr(msg.space, msg.paddr);
         self.pending_paired_cont.push(msg);
     }
 
     #[callee(rdy = self.pending_pl2_load_resp.len() < self.held_pl2_load_free_slots() && self.state_fifo_count < RESP_DEPTH, vis = bypass)]
-    pub fn l1d_pl2_load_resp(&mut self, msg: L1DPL2LoadResp) {
+    pub fn l1d_pl2_load_resp(&mut self, mut msg: L1DPL2LoadResp) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.phys_addr = pure::key_addr(msg.space, msg.phys_addr);
         self.pending_pl2_load_resp.push(msg);
     }
 
@@ -2152,12 +2198,16 @@ impl<
     }
 
     #[callee(rdy = !self.pending_refill.valid() && self.evict_room(1), vis = bypass)]
-    pub fn pl2_refill_push(&mut self, msg: PL2RefillPush) {
+    pub fn pl2_refill_push(&mut self, mut msg: PL2RefillPush) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.line_addr = pure::key_addr(msg.space, msg.line_addr);
         self.pending_refill.set(msg);
     }
 
     #[callee(rdy = !self.pending_ctrl_cmd.valid() && self.state_held_ctrl_cmd.is_none() && self.evict_room(3) && self.state_ack_count < L1D_ACK_Q_DEPTH, vis = bypass)]
-    pub fn cache_ctrl_cmd(&mut self, msg: CacheCtrlCmd) {
+    pub fn cache_ctrl_cmd(&mut self, mut msg: CacheCtrlCmd) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.line_addr = pure::key_addr(msg.space, msg.line_addr);
         self.pending_ctrl_cmd.set(msg);
     }
 
@@ -2167,7 +2217,9 @@ impl<
     /// (spec 3.10), so a stalled drain delays the acknowledgment
     /// and, through the one slot, further snoop acceptance.
     #[callee(rdy = !self.pending_snoop_req.valid() && !self.state_snoop.valid && self.state_snoop_ack_count < L1D_SNOOP_ACK_Q_DEPTH, vis = bypass)]
-    pub fn snoop_inv_req(&mut self, msg: SnoopInvReq) {
+    pub fn snoop_inv_req(&mut self, mut msg: SnoopInvReq) {
+        assert!(msg.space <= 1, "L1D: CHI space above NS width");
+        msg.line_addr = pure::key_addr(msg.space, msg.line_addr);
         self.pending_snoop_req.set(msg);
     }
 
@@ -2778,8 +2830,8 @@ impl<
                             }
                             if self.l1d_pl2_load_req.rdy() && bypass_slot.is_some() {
                                 if promoted_load && pl2_load_budget > 0 {
-                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: req.tid, order: req.order,
-                                        phys_addr: req.paddr,
+                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(req.paddr), tid: req.tid, order: req.order,
+                                        phys_addr: pure::key_pa(req.paddr),
                                         size: req.size,
                                         idx: req.idx,
                                         is_frag1: req.is_frag1,
@@ -2999,8 +3051,8 @@ impl<
                                 }
                             } else if self.l1d_pl2_load_req.rdy() {
                                 if promoted_load && pl2_load_budget > 0 {
-                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: req.tid, order: req.order,
-                                        phys_addr: req.paddr,
+                                    self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(req.paddr), tid: req.tid, order: req.order,
+                                        phys_addr: pure::key_pa(req.paddr),
                                         size: req.size,
                                         idx: req.idx,
                                         is_frag1: req.is_frag1,
@@ -3056,8 +3108,8 @@ impl<
                     si += 1;
                 }
                 if sbuf_clear && !drain_promoted && !snoop_drain_pending && self.l1d_pl2_store_req.rdy() {
-                    self.l1d_pl2_store_req.call(L1DPL2StoreReq {tid: st.tid, order: st.order, barrier: st.barrier,
-                        phys_addr: st.phys_addr,
+                    self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(st.phys_addr), tid: st.tid, order: st.order, barrier: st.barrier,
+                        phys_addr: pure::key_pa(st.phys_addr),
                         size: st.size,
                         // §3.6: an uncached ZERO carries explicit zero data.
                         data: if st.cbo_type == CBO_ZERO { 0 } else { st.data },
@@ -3127,8 +3179,8 @@ impl<
                             }
                             w += 1;
                         }
-                        self.l1d_pl2_store_req.call(L1DPL2StoreReq {tid: st.tid, order: st.order, barrier: st.barrier,
-                            phys_addr: st.phys_addr,
+                        self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(st.phys_addr), tid: st.tid, order: st.order, barrier: st.barrier,
+                            phys_addr: pure::key_pa(st.phys_addr),
                             size: st.size,
                             data: st.data,
                             cbo_type: st.cbo_type,
@@ -3181,8 +3233,8 @@ impl<
                                 w += 1;
                             }
                         }
-                        self.l1d_pl2_store_req.call(L1DPL2StoreReq {tid: st.tid, order: st.order, barrier: st.barrier,
-                            phys_addr: st.phys_addr,
+                        self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(st.phys_addr), tid: st.tid, order: st.order, barrier: st.barrier,
+                            phys_addr: pure::key_pa(st.phys_addr),
                             size: st.size,
                             data: st.data,
                             cbo_type: st.cbo_type,
@@ -3738,8 +3790,8 @@ impl<
                     }
                 }
             }
-            self.l1d_pl2_store_req.call(L1DPL2StoreReq {tid: e.tid, order: e.order, barrier: e.ordered,
-                phys_addr: e.line_addr,
+            self.l1d_pl2_store_req.call(L1DPL2StoreReq { space: pure::key_space(e.line_addr), tid: e.tid, order: e.order, barrier: e.ordered,
+                phys_addr: pure::key_pa(e.line_addr),
                 size: CACHE_BLK_SIZE as u8,
                 data: 0,
                 cbo_type: CBO_NONE,
@@ -4037,8 +4089,8 @@ impl<
                         continue;
                     }
                     if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
-                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: dem.tid, order: 0,
-                            phys_addr: dem.paddr,
+                        self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: 0,
+                            phys_addr: pure::key_pa(dem.paddr),
                             size: dem.size,
                             idx: dem.idx,
                             is_frag1: dem.is_frag1,
@@ -4410,8 +4462,8 @@ impl<
                     // Local retry found a miss: one PL2 demand with
                     // refill wanted (3.1). A fast promise revoked
                     // by a late invalidation lands here (1.3).
-                    self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: dem.tid, order: 0,
-                        phys_addr: dem.paddr,
+                    self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(dem.paddr), tid: dem.tid, order: 0,
+                        phys_addr: pure::key_pa(dem.paddr),
                         size: dem.size,
                         idx: dem.idx,
                         is_frag1: dem.is_frag1,
@@ -4530,11 +4582,12 @@ impl<
                             && slot.miss
                             && !slot.hazard_retry;
                         self.pl2_resolve.call(Pl2Resolve {
+                            space: pure::key_space(slot.paddr),
                             lane,
                             generation: slot.spec_generation,
                             keep,
                             tid: slot.tid,
-                            phys_addr: slot.paddr,
+                            phys_addr: pure::key_pa(slot.paddr),
                             size: slot.size,
                             idx: slot.idx,
                             is_frag1: slot.is_frag1,
@@ -4870,8 +4923,8 @@ impl<
                     }
                     if slot.miss && !slot.hazard_retry && !slot.pooled && !slot.spec_captured {
                         if pl2_load_budget > 0 && self.l1d_pl2_load_req.rdy() {
-                            self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: slot.tid, order: 0,
-                                phys_addr: slot.paddr,
+                            self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(slot.paddr), tid: slot.tid, order: 0,
+                                phys_addr: pure::key_pa(slot.paddr),
                                 size: slot.size,
                                 idx: slot.idx,
                                 is_frag1: slot.is_frag1,
@@ -5202,10 +5255,11 @@ impl<
                                 work_spec_gen[lane] = generation.wrapping_add(1);
                                 slot.spec_generation = generation;
                                 slot.spec_captured = match self.pl2_lookup.try_call(Pl2LookupOffer {
+                                        space: pure::key_space(c.paddr),
                                         lane,
                                         generation,
                                         tid: slot.tid,
-                                        phys_addr: c.paddr,
+                                        phys_addr: pure::key_pa(c.paddr),
                                         size: slot.size,
                                         idx: slot.idx,
                                         is_frag1: slot.is_frag1,
@@ -5395,8 +5449,8 @@ impl<
                         && self.l1d_pl2_load_req.rdy()
                         && (indep_issue_refill[li] || bypass_slot.is_some())
                     {
-                        self.l1d_pl2_load_req.call(L1DPL2LoadReq {tid: req.tid, order: req.order,
-                            phys_addr: req.paddr,
+                        self.l1d_pl2_load_req.call(L1DPL2LoadReq { space: pure::key_space(req.paddr), tid: req.tid, order: req.order,
+                            phys_addr: pure::key_pa(req.paddr),
                             size: req.size,
                             idx: req.idx,
                             is_frag1: req.is_frag1,
@@ -5462,7 +5516,8 @@ impl<
         let mut evict_pop_count = 0usize;
         if self.state_evict_count > 0 && self.evict_notify.rdy() {
             self.evict_notify.call(EvictNotify {
-                line_addr: self.state_evict_data[self.state_evict_head],
+                space: pure::key_space(self.state_evict_data[self.state_evict_head]),
+                line_addr: pure::key_pa(self.state_evict_data[self.state_evict_head]),
                 snoop_id: self.state_evict_id[self.state_evict_head],
             });
             evict_pop_count = 1;

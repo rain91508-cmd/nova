@@ -2,6 +2,16 @@
 //! `pl2_cache_cl.py` (`PL2_Block_Spec.md`, ADR 0044 / ADR 0045).
 //!
 //! Architecture & invariants:
+//! - Address space (spec 0/1.5/2.1): the line key is the
+//!   aligned PA plus the CHI NS space (0 Secure, 1
+//!   Non-secure). Ports carry `space` beside a clean PA;
+//!   internally the space folds into the key form above
+//!   PAWidth so tag/MSHR/victim/snoop comparisons are
+//!   full-key. NC classification passes the real space to
+//!   the endpoint map. No local producer presents
+//!   Non-secure yet (no spec source names one); carriage
+//!   and matching are live for inbound NS snoops and any
+//!   producer that presents space 1.
 //! - Organization (spec 2.1/7.1): `NUM_CLUSTERS` x `NUM_BANKS`
 //!   banks, `SETS_PER_BANK` sets per bank, `NUM_SUBBANKS` tag
 //!   subbanks of `TAG_ROWS` rows. Tag/metadata RAMs are
@@ -161,9 +171,18 @@
 //!   generic (ownerless) completion path relies on the join.
 //! - Demand wire routing (spec 5.1/5.2/6.1-6.3): composed
 //!   (`construct_demand_wire`), demand/service/prefetch fill
-//!   (ReadClean, ReadUnique for a store-merge acquisition),
-//!   victim/maintenance copyback (WriteBackFull, or
-//!   WriteCleanFull for a retained CLEAN) and exact-size NC
+//!   (ReadClean; ReadUnique for a partial store-merge
+//!   acquisition, MakeUnique when the held payload covers
+//!   the full line), victim/maintenance copyback
+//!   (WriteBackFull, or WriteCleanFull for a retained
+//!   CLEAN), maintenance CMOs (CleanShared/CleanInvalid,
+//!   MakeInvalid only under explicit destructive
+//!   permission; a dirty resident copybacks first and the
+//!   CMO follows from the same record, a clean/absent line
+//!   issues the CMO directly, and the ack waits for the
+//!   final completion), Evict for a clean victim drop
+//!   when a record slot is free (silent removal otherwise,
+//!   never an install deferral), and exact-size NC
 //!   (ReadNoSnp/WriteNoSnp to the mapped endpoint home
 //!   node where the platform map supplies one, the default
 //!   home otherwise; normal-NC spans partitioned into
@@ -325,7 +344,8 @@
 use crate::cl::params::{CACHE_BLK_SIZE, DCACHE_READ_PORTS, L1_HIT_LAT, L2_HIT_LAT};
 use crate::cl::pl2_chi::{ChiReqOp, CohState, SnoopOp, SnoopRespKind};
 use crate::cl::pl2_flit::{
-    EndpointMap, EndpointRange, RespErr, WireTxnDone, WireTxnReq, MEM_ATTR_DEVICE, PA_BITS,
+    EndpointMap, EndpointRange, RespErr, WireCritBeat, WireTxnDone, WireTxnReq, MEM_ATTR_DEVICE,
+    PA_BITS,
 };
 use crate::cl::types::{
     BTBFlushReq, CacheCtrlAck, CacheCtrlCmd, CacheLineBytes, DcacheBankByte, ICacheFlushAck,
@@ -333,7 +353,7 @@ use crate::cl::types::{
     L1DPL2StoreReq, L1DPL2StoreResp, MMUADResp, MMUADWrite, MMUPL2Req, MMUPL2Resp, PL2MemReq,
     PL2MemResp, PL2RefillPush, Pl2LookupOffer, Pl2Resolve, Pl2ReturnHint, ReleaseAck, ReleaseEvent,
     SnoopInvAck, SnoopInvReq, UndrainedProbeResp, CACHE_LINE_ZERO, CBO_CLEAN, CBO_FLUSH, CBO_INVAL,
-    CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FLUSH_INVALIDATE_ALL,
+    CBO_INVAL_DESTRUCTIVE, CBO_NONE, CBO_ZERO, DCACHE_BANK_MAP_EMPTY, DCACHE_BEAT_ZERO, FLUSH_INVALIDATE_ALL,
     FLUSH_INVALIDATE_BY_VA, MEM_ACCESS_DATA, MEM_ACCESS_FETCH, MEM_ACCESS_STORE, MEM_ACCESS_WALKER,
     MEM_TYPE_CACHEABLE, MEM_TYPE_NC, RELEASE_ID_NONE,
 };
@@ -489,6 +509,7 @@ pub const PL2_ASYNC_STORE_MERGE_FILL: u8 = 1;
 /// Prefetch request (§1.4 plus the ICache flush epoch of §1.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PrefetchReq {
+    pub space: u8,
     pub line_addr: u64,
     pub destination: u8,
     pub attributes: u8,
@@ -506,11 +527,13 @@ pub struct PrefetchFeedback {
 /// Epoch-qualified ICache prefetch delivery (§1.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct IcPrefetchPush {
+    pub space: u8,
     pub line_addr: u64,
     pub line_data: CacheLineBytes,
     pub epoch: u64,
 }
 pub const IC_PREFETCH_PUSH_EMPTY: IcPrefetchPush = IcPrefetchPush {
+    space: 0,
     line_addr: 0,
     line_data: CACHE_LINE_ZERO,
     epoch: 0,
@@ -541,6 +564,7 @@ pub struct OrderDone {
 /// machine privilege (3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct AsyncFault {
+    pub space: u8,
     pub kind: u8,
     pub line_addr: u64,
     pub hart: usize,
@@ -568,6 +592,7 @@ pub struct AsyncFault {
 /// state is SharedClean).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct ExtSnoopReq {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
     pub op: SnoopOp,
@@ -577,6 +602,7 @@ pub struct ExtSnoopReq {
 }
 
 pub const EXT_SNOOP_REQ_EMPTY: ExtSnoopReq = ExtSnoopReq {
+    space: 0,
     line_addr: 0,
     snoop_id: 0,
     op: SnoopOp::Query,
@@ -668,13 +694,21 @@ pub const EXT_SNOOP_RESP_EMPTY: ExtSnoopResp = ExtSnoopResp {
 ///   issued transaction remain the adapter's (5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpgradeReq {
+    pub space: u8,
     pub line_addr: u64,
     pub resident_state: CohState,
     pub upgrade_id: u16,
+    /// Full-overwrite form (spec 5.1): the held write
+    /// supplies every byte, so the adapter issues
+    /// MakeUnique (unique without data) instead of
+    /// CleanUnique. The grant contract is unchanged: the
+    /// returned state, never the opcode, grants Unique.
+    pub make_unique: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpgradeGrant {
+    pub space: u8,
     pub line_addr: u64,
     pub granted_state: CohState,
     pub upgrade_id: u16,
@@ -698,21 +732,26 @@ pub struct PermUpgradeGrant {
 /// later fill; CLEAN discharges only its dirty bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpdate {
+    pub space: u8,
     pub line_addr: u64,
     pub state: CohState,
 }
 
 pub const PERM_UPGRADE_REQ_EMPTY: PermUpgradeReq = PermUpgradeReq {
+    space: 0,
     line_addr: 0,
     resident_state: CohState::Invalid,
     upgrade_id: 0,
+    make_unique: false,
 };
 pub const PERM_UPGRADE_GRANT_EMPTY: PermUpgradeGrant = PermUpgradeGrant {
+    space: 0,
     line_addr: 0,
     granted_state: CohState::Invalid,
     upgrade_id: 0,
 };
 pub const PERM_UPDATE_EMPTY: PermUpdate = PermUpdate {
+    space: 0,
     line_addr: 0,
     state: CohState::Invalid,
 };
@@ -779,6 +818,9 @@ pub struct PermUpgSlot {
     pub line_addr: u64,
     pub sent: bool,
     pub upgrade_id: u16,
+    /// A held full-overwrite write coalesced into this
+    /// slot before presentation: present MakeUnique.
+    pub make_unique: bool,
 }
 
 pub const PERM_UPG_SLOT_EMPTY: PermUpgSlot = PermUpgSlot {
@@ -786,6 +828,7 @@ pub const PERM_UPG_SLOT_EMPTY: PermUpgSlot = PermUpgSlot {
     line_addr: 0,
     sent: false,
     upgrade_id: 0,
+    make_unique: false,
 };
 
 /// Concurrent CleanUnique upgrades presented to the adapter.
@@ -1012,6 +1055,15 @@ pub struct MSHREntry<const MAX_W: usize = 8> {
     pub push_done: bool,
     pub push_enq_cycle: u64,
     pub fill_done_cycle: u64,
+    /// Critical-data bypass (spec 3.4): CHI beats received
+    /// with a final verdict before the line completes
+    /// (bit per 32-byte beat); their bytes are merged into
+    /// `fill_data` and a covered load waiter may return
+    /// from `crit_cycle + 1` without waiting for the
+    /// remaining beat or the install. Installation, push
+    /// and retirement still wait for the full fill.
+    pub crit_mask: u8,
+    pub crit_cycle: u64,
     pub num_waiters: usize,
     pub waiters: [PL2Waiter; MAX_W],
     /// Prefetch provenance (§3.7): 0 demand, 1 IPF, 2 DPF; a demand
@@ -1063,6 +1115,23 @@ pub struct WbEntry {
     pub copyback_id: u64,
     pub resv_generation: u8,
     pub resv_valid: bool,
+    /// External transaction this record issues on the
+    /// demand wire (spec 5.1): WriteBackFull/WriteCleanFull
+    /// copyback, CleanShared/CleanInvalid/MakeInvalid
+    /// maintenance, or Evict for a clean victim drop. Only
+    /// the copyback forms carry authoritative `line_data`;
+    /// the maintenance/Evict forms carry no data phase.
+    pub chi_op: ChiReqOp,
+    /// Maintenance form owed after a successful local
+    /// copyback (spec 3.8: the external maintenance
+    /// operation follows local work): 0 = none, else the
+    /// `CBO_*` maintenance op whose CHI form
+    /// (CleanShared/CleanInvalid) issues from this same
+    /// record once the copyback completes, so the gated
+    /// ack waits for both exactly-once completions. A
+    /// failed copyback suppresses it: the ack faults and
+    /// no maintenance completion can certify the line.
+    pub cmo_after: u8,
 }
 
 pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
@@ -1081,6 +1150,8 @@ pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
     copyback_id: 0,
     resv_generation: 0,
     resv_valid: false,
+    chi_op: ChiReqOp::WriteBackFull,
+    cmo_after: 0,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -1277,7 +1348,7 @@ pub const KEEP_ENTRY_EMPTY: KeepEntry = KeepEntry {
     tid: 0,
     base_cycle: 0,
     pred_correct: false,
-    req: L1DPL2LoadReq {tid: 0, order: 0,
+    req: L1DPL2LoadReq { space: 0,tid: 0, order: 0,
         phys_addr: 0,
         size: 0,
         idx: 0,
@@ -1711,6 +1782,7 @@ struct PL2StepDelta<
     sched_ret_cluster0_count: usize,
     sched_ret_cluster1_count: usize,
     sched_ret_nc_count: usize,
+    crit_early_count: usize,
     next_endpoint_map: EndpointMap<16>,
     next_endpoint_cfg_refused: u64,
     next_ws_phase: u8,
@@ -1742,7 +1814,34 @@ pub mod pure {
     };
     use crate::cl::params::CACHE_BLK_SIZE;
     pub use crate::cl::pl2_flit::EndpointMap;
-    use crate::cl::types::{CacheLineBytes, DcacheBankByte, CACHE_LINE_ZERO, DCACHE_BEAT_ZERO};
+    use crate::cl::types::{
+        CacheLineBytes, DcacheBankByte, CACHE_LINE_ZERO, CBO_CLEAN, CBO_INVAL_DESTRUCTIVE,
+        DCACHE_BEAT_ZERO,
+    };
+
+    /// External maintenance form for a CBO command (spec
+    /// 3.8/5.1): CLEAN cleans to the required point and may
+    /// retain a Shared copy (CleanShared); FLUSH and plain
+    /// INVAL (flush semantics, no destructive permission)
+    /// clean and remove every copy (CleanInvalid); only an
+    /// INVAL carrying explicit destructive permission may
+    /// discard dirty bytes (MakeInvalid).
+    pub fn maint_chi_op(cbo: u8) -> super::ChiReqOp {
+        if cbo == CBO_CLEAN {
+            super::ChiReqOp::CleanShared
+        } else if cbo == CBO_INVAL_DESTRUCTIVE {
+            super::ChiReqOp::MakeInvalid
+        } else {
+            super::ChiReqOp::CleanInvalid
+        }
+    }
+
+    /// Copyback forms carry the authoritative dirty
+    /// snapshot and a DBID data phase; maintenance/Evict
+    /// records carry neither (spec 5.1/5.2).
+    pub fn is_copyback_op(op: super::ChiReqOp) -> bool {
+        op == super::ChiReqOp::WriteBackFull || op == super::ChiReqOp::WriteCleanFull
+    }
 
     pub fn mshr_entry_empty<const MAX_W: usize>() -> MSHREntry<MAX_W> {
         MSHREntry {
@@ -1761,6 +1860,8 @@ pub mod pure {
             push_done: false,
             push_enq_cycle: PUSH_ENQ_NONE,
             fill_done_cycle: 0,
+            crit_mask: 0,
+            crit_cycle: 0,
             num_waiters: 0,
             waiters: [PL2_WAITER_EMPTY; MAX_W],
             pf_kind: 0,
@@ -1876,6 +1977,25 @@ pub mod pure {
     pub fn line_addr_of(addr: u64) -> u64 {
         let mask: u64 = 63u64;
         addr & !mask
+    }
+
+    /// Internal line-key form (PL2 spec section 0/2.1): the
+    /// CHI address space rides bit 63 of every internal
+    /// address/line field, above PAWidth (50), so tag
+    /// extraction carries it as one extra tag bit and every
+    /// local comparison (tag, MSHR, victim, snoop, Sbuffer,
+    /// push, waiter) compares the full key. The set index
+    /// and byte offset are unchanged. This form never
+    /// crosses a port: intake folds `space` in, emission
+    /// splits it back out beside the clean PA.
+    pub fn key_addr(space: u8, addr: u64) -> u64 {
+        (addr & !(1u64 << 63)) | ((space as u64 & 1) << 63)
+    }
+    pub fn key_space(key: u64) -> u8 {
+        (key >> 63) as u8
+    }
+    pub fn key_pa(key: u64) -> u64 {
+        key & !(1u64 << 63)
     }
 
     pub fn byte_offset(addr: u64) -> usize {
@@ -2593,7 +2713,7 @@ pub struct PL2CacheCL<
     pub state_victim_dirty_again_count: ProbeState<u64>,
 
     // Miss / writeback / uncached / refill-push / response-token tables.
-    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0, resv: RESERVED_WAY_EMPTY, victim: VICTIM_SNAPSHOT_EMPTY }; NUM_MSHRS])]
+    #[state(default = [MSHREntry { valid: false, state: ST_ALLOCATED, line_addr: 0, index: 0, tag: 0, access_class: CLS_LOAD, mem_id: 0, fill_data: CACHE_LINE_ZERO, fill_state: CohState::Invalid, fill_state_valid: false, fault: 0, push_needed: false, push_done: false, push_enq_cycle: PUSH_ENQ_NONE, fill_done_cycle: 0, crit_mask: 0, crit_cycle: 0, num_waiters: 0, waiters: [PL2_WAITER_EMPTY; MAX_W], pf_kind: 0, pf_src: 0, pf_promoted: false, wseq: 0, resv: RESERVED_WAY_EMPTY, victim: VICTIM_SNAPSHOT_EMPTY }; NUM_MSHRS])]
     pub state_mshr: [MSHREntry<MAX_W>; NUM_MSHRS],
     #[state(default = [WB_ENTRY_EMPTY; NUM_WB])]
     pub state_wb_buf: [WbEntry; NUM_WB],
@@ -2808,6 +2928,10 @@ pub struct PL2CacheCL<
     pub state_sched_ret_cluster1: ProbeState<u64>,
     #[probe(state, layer = "debug", default = 0)]
     pub state_sched_ret_nc: ProbeState<u64>,
+    /// Load waiters returned from a critical beat before
+    /// the full line landed (spec 3.4).
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_crit_early_count: ProbeState<u64>,
 
     // Layer-1 pending buffers (`vis = bypass`).
     #[pending(vis = bypass)]
@@ -2820,6 +2944,8 @@ pub struct PL2CacheCL<
     pending_mem_resp: Pending<PL2MemResp>,
     #[pending(vis = bypass)]
     pending_chi_done: Pending<WireTxnDone>,
+    #[pending(vis = bypass)]
+    pending_chi_crit: Pending<WireCritBeat>,
     #[pending(vis = bypass)]
     pending_ic_req: Pending<ICacheMemReq>,
     #[pending(vis = bypass)]
@@ -2896,8 +3022,10 @@ pub struct PL2CacheCL<
     #[caller]
     pub pl2_mem_req: Caller<PL2MemReq, ()>,
     /// Demand transaction issue to the CHI RN-F adapter
-    /// (spec 5.1/5.2/6.1): ReadClean/ReadUnique fill,
-    /// WriteBackFull/WriteCleanFull copyback, exact-size
+    /// (spec 5.1/5.2/6.1): ReadClean/ReadUnique/MakeUnique
+    /// fill, WriteBackFull/WriteCleanFull copyback,
+    /// CleanShared/CleanInvalid/MakeInvalid maintenance,
+    /// Evict clean-victim drop, exact-size
     /// ReadNoSnp/WriteNoSnp. `owner_id` is the PL2 mem-id
     /// correlating the MSHR/writeback/NC slot; the adapter
     /// returns exactly one `chi_txn_done` echoing it, with
@@ -3085,7 +3213,15 @@ impl<
     /// resident arrays, STORE-class MSHR waiters, and held store intake.
     /// Read-only (no PLRU touch, no state mutation).
     pub fn peek_fresh(&self, line_addr: u64) -> Option<(CacheLineBytes, u64)> {
-        let la = line_addr & !(CACHE_BLK_SIZE as u64 - 1);
+        self.peek_fresh_in_space(0, line_addr)
+    }
+    /// `peek_fresh` in one CHI address space (section 0).
+    pub fn peek_fresh_in_space(
+        &self,
+        space: u8,
+        line_addr: u64,
+    ) -> Option<(CacheLineBytes, u64)> {
+        let la = pure::key_addr(space, line_addr & !(CACHE_BLK_SIZE as u64 - 1));
         let index = ((la >> 6) as usize) & (NUM_SETS - 1);
         let tag = la >> (6 + self.index_bits);
 
@@ -3094,7 +3230,7 @@ impl<
 
         // 1. Evicted dirty lines awaiting memory writeback (oldest resident layer).
         for wb in &self.state_wb_buf {
-            if wb.valid && wb.line_addr == la {
+            if wb.valid && wb.line_addr == la && pure::is_copyback_op(wb.chi_op) {
                 data = wb.line_data;
                 cover = u64::MAX;
                 break;
@@ -3170,7 +3306,11 @@ impl<
     /// Host/TB stable coherence state of a resident line
     /// (spec 5.1); Invalid when absent.
     pub fn peek_coh_state(&self, line_addr: u64) -> CohState {
-        let la = line_addr & !(CACHE_BLK_SIZE as u64 - 1);
+        self.peek_coh_state_in_space(0, line_addr)
+    }
+    /// `peek_coh_state` in one CHI address space (section 0).
+    pub fn peek_coh_state_in_space(&self, space: u8, line_addr: u64) -> CohState {
+        let la = pure::key_addr(space, line_addr & !(CACHE_BLK_SIZE as u64 - 1));
         let index = ((la >> 6) as usize) & (NUM_SETS - 1);
         let tag = la >> (6 + self.index_bits);
         for w in 0..ASSOC {
@@ -3264,7 +3404,11 @@ impl<
     /// Host/TB coherent 8-byte update for Svadu A/D CAS writes (`mmu_pl2_ad_write`):
     /// updates any matching resident PL2 line, writeback buffer entry, or STORE MSHR waiter.
     pub fn patch_word(&mut self, paddr: u64, val: u64) {
-        let pa = paddr & !0x7u64;
+        self.patch_word_in_space(0, paddr, val)
+    }
+    /// `patch_word` in one CHI address space (section 0).
+    pub fn patch_word_in_space(&mut self, space: u8, paddr: u64, val: u64) {
+        let pa = pure::key_addr(space, paddr & !0x7u64);
         let la = pa & !(CACHE_BLK_SIZE as u64 - 1);
         let off = (pa - la) as usize;
         let index = ((la >> 6) as usize) & (NUM_SETS - 1);
@@ -3272,7 +3416,7 @@ impl<
         let bytes = val.to_le_bytes();
 
         for wb in &mut self.state_wb_buf {
-            if wb.valid && wb.line_addr == la {
+            if wb.valid && wb.line_addr == la && pure::is_copyback_op(wb.chi_op) {
                 wb.line_data[off..off + 8].copy_from_slice(&bytes);
             }
         }
@@ -3937,7 +4081,7 @@ impl<
         let tg = pure::extract_tag(la, self.index_bits);
         let mut wi = 0;
         while wi < wbs.len() {
-            if wbs[wi].valid && wbs[wi].line_addr == la {
+            if wbs[wi].valid && wbs[wi].line_addr == la && pure::is_copyback_op(wbs[wi].chi_op) {
                 data = wbs[wi].line_data;
                 cover = u64::MAX;
                 break;
@@ -4455,12 +4599,12 @@ impl<
     /// platform endpoint map (§§6.1/6.2), returning
     /// `(endpoint_key, chi_order, home_node, home_valid,
     /// max_width, fault)`. The PL2 NC intake carries no
-    /// address-space identity and no hart identity (private
-    /// L2, one ordering source), so classification uses
-    /// space 0 and hart 0; the key still folds the ordering
-    /// source in, so a future multi-source intake only
-    /// changes the hart argument. An unmapped span keeps
-    /// the exact fallback seam key/order with no home and
+    /// hart identity (private L2, one ordering source), so
+    /// classification uses the demand CHI space and hart 0;
+    /// the key still folds the ordering source in, so a
+    /// future multi-source intake only changes the hart
+    /// argument. An unmapped span keeps the fallback seam
+    /// key/order (space-folded) with no home and
     /// no width cap. A mapped span takes the range domain,
     /// home and cap. An unsupported target/shape faults:
     /// the caller completes the slot with an error before
@@ -4479,7 +4623,14 @@ impl<
         excl: bool,
         seq_beat: bool,
     ) -> (u64, u8, u16, bool, u8, bool) {
-        let fallback_key = pure::endpoint_key(pa, memory_type);
+        // `pa` arrives in internal key form; the map is
+        // keyed by (space, clean PA) and the fallback
+        // endpoint record stays distinct per space (bit 62,
+        // below the mapped-domain tag bit 63).
+        let space = pure::key_space(pa);
+        let pa = pure::key_pa(pa);
+        let fallback_key =
+            pure::endpoint_key(pa, memory_type) | ((space as u64) << 62);
         let fallback_order = pure::chi_order_of(memory_type);
         if span_size == 0 {
             return (fallback_key, fallback_order, 0, false, 0, false);
@@ -4487,7 +4638,7 @@ impl<
         let partitionable = memory_type == MT_NORMAL_NC && !excl;
         match pure::EndpointMap::<16>::lookup_span(
             &self.state_endpoint_map,
-            0,
+            space,
             pa,
             span_size,
             memory_type,
@@ -4526,17 +4677,23 @@ impl<
     }
 
     #[callee(rdy = self.pending_load_reqs.len() < self.free_load_slots() && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn l1d_pl2_load_req(&mut self, req: L1DPL2LoadReq) {
+    pub fn l1d_pl2_load_req(&mut self, mut req: L1DPL2LoadReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.phys_addr = pure::key_addr(req.space, req.phys_addr);
         self.pending_load_reqs.push(req);
     }
 
     #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_ws_phase != WS_DONE, vis = bypass)]
-    pub fn l1d_pl2_store_req(&mut self, req: L1DPL2StoreReq) {
+    pub fn l1d_pl2_store_req(&mut self, mut req: L1DPL2StoreReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.phys_addr = pure::key_addr(req.space, req.phys_addr);
         self.pending_store_req.set(req);
     }
 
     #[callee(rdy = !self.pending_ctrl_cmd.valid() && self.state_held_ctrl.is_none() && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn cache_ctrl_cmd(&mut self, cmd: CacheCtrlCmd) {
+    pub fn cache_ctrl_cmd(&mut self, mut cmd: CacheCtrlCmd) {
+        assert!(cmd.space <= 1, "PL2: CHI space above NS width");
+        cmd.line_addr = pure::key_addr(cmd.space, cmd.line_addr);
         self.pending_ctrl_cmd.set(cmd);
     }
 
@@ -4555,28 +4712,50 @@ impl<
         self.pending_chi_done.set(done);
     }
 
+    /// Critical-data bypass beat from the RN-F adapter
+    /// (spec 3.4): a partial fill whose permission and
+    /// error verdict are final. `state` is the final
+    /// permission (PassDirty folded). At most one per
+    /// demand transaction, ahead of its `chi_txn_done`;
+    /// an event matching no live issued load entry
+    /// (stale, duplicate, already settled) is ignored.
+    #[callee(rdy = !self.pending_chi_crit.valid(), vis = bypass)]
+    pub fn chi_crit_beat(&mut self, crit: WireCritBeat) {
+        self.pending_chi_crit.set(crit);
+    }
+
     #[callee(rdy = !self.pending_ic_req.valid() && self.svc_count(SVC_IC) < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn ic_mem_req(&mut self, req: ICacheMemReq) {
+    pub fn ic_mem_req(&mut self, mut req: ICacheMemReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.paddr = pure::key_addr(req.space, req.paddr);
         self.pending_ic_req.set(req);
     }
 
     #[callee(rdy = !self.pending_mmu_req.valid() && self.svc_count(SVC_MMU_RD) < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn mmu_pl2_req(&mut self, req: MMUPL2Req) {
+    pub fn mmu_pl2_req(&mut self, mut req: MMUPL2Req) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.paddr = pure::key_addr(req.space, req.paddr);
         self.pending_mmu_req.set(req);
     }
 
     #[callee(rdy = !self.pending_ad_write.valid() && self.ad_count() < 2 && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn mmu_pl2_ad_write(&mut self, req: MMUADWrite) {
+    pub fn mmu_pl2_ad_write(&mut self, mut req: MMUADWrite) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.paddr = pure::key_addr(req.space, req.paddr);
         self.pending_ad_write.set(req);
     }
 
     #[callee(rdy = !self.pending_ipf_req.valid() && self.svc_count(SVC_IPF) < 8 && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn ipf_req(&mut self, req: PrefetchReq) {
+    pub fn ipf_req(&mut self, mut req: PrefetchReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.line_addr = pure::key_addr(req.space, req.line_addr);
         self.pending_ipf_req.set(req);
     }
 
     #[callee(rdy = !self.pending_dpf_req.valid() && self.svc_count(SVC_DPF) < 16 && self.state_ws_phase == WS_IDLE, vis = bypass)]
-    pub fn dpf_req(&mut self, req: PrefetchReq) {
+    pub fn dpf_req(&mut self, mut req: PrefetchReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.line_addr = pure::key_addr(req.space, req.line_addr);
         self.pending_dpf_req.set(req);
     }
 
@@ -4589,7 +4768,9 @@ impl<
     /// granted only for an available snoop slot; no ordinary
     /// miss resource is the sole path for a snoop response.
     #[callee(rdy = !self.pending_ext_snoop.valid() && self.snoop_free_slots() > 0, vis = bypass)]
-    pub fn ext_snoop_req(&mut self, req: ExtSnoopReq) {
+    pub fn ext_snoop_req(&mut self, mut req: ExtSnoopReq) {
+        assert!(req.space <= 1, "PL2: CHI space above NS width");
+        req.line_addr = pure::key_addr(req.space, req.line_addr);
         self.pending_ext_snoop.set(req);
     }
 
@@ -4636,7 +4817,9 @@ impl<
     /// one per presented `perm_upgrade_req`, echoing its
     /// `line_addr`/`upgrade_id` (see `PermUpgradeReq`).
     #[callee(rdy = !self.pending_perm_grant.valid(), vis = bypass)]
-    pub fn perm_upgrade_grant(&mut self, grant: PermUpgradeGrant) {
+    pub fn perm_upgrade_grant(&mut self, mut grant: PermUpgradeGrant) {
+        assert!(grant.space <= 1, "PL2: CHI space above NS width");
+        grant.line_addr = pure::key_addr(grant.space, grant.line_addr);
         self.pending_perm_grant.set(grant);
     }
 
@@ -4646,7 +4829,9 @@ impl<
     /// entry applies or is superseded, never a silent drop
     /// (see `PermUpdate`).
     #[callee(rdy = !self.pending_perm_update.valid() && self.perm_join_occupancy() < PL2_PERM_JOIN_SLOTS, vis = bypass)]
-    pub fn perm_update_req(&mut self, upd: PermUpdate) {
+    pub fn perm_update_req(&mut self, mut upd: PermUpdate) {
+        assert!(upd.space <= 1, "PL2: CHI space above NS width");
+        upd.line_addr = pure::key_addr(upd.space, upd.line_addr);
         self.pending_perm_update.set(upd);
     }
 
@@ -4668,7 +4853,9 @@ impl<
     /// An uncached or ineligible offer is never captured (3.1);
     /// refusal creates no obligation.
     #[callee(rdy = self.pending_spec_offer.len() < N_RD, vis = bypass)]
-    pub fn pl2_lookup(&mut self, offer: Pl2LookupOffer) -> bool {
+    pub fn pl2_lookup(&mut self, mut offer: Pl2LookupOffer) -> bool {
+        assert!(offer.space <= 1, "PL2: CHI space above NS width");
+        offer.phys_addr = pure::key_addr(offer.space, offer.phys_addr);
         if self.state_ws_phase != WS_IDLE
             || offer.lane >= N_RD
             || offer.memory_type != MEM_TYPE_CACHEABLE
@@ -4730,7 +4917,9 @@ impl<
     /// accepted into the cycle batch; a resolution naming no live
     /// capture is dropped by identity check in `up_process`.
     #[callee(rdy = self.pending_spec_resolve.len() < N_RD, vis = bypass)]
-    pub fn pl2_resolve(&mut self, resolve: Pl2Resolve) {
+    pub fn pl2_resolve(&mut self, mut resolve: Pl2Resolve) {
+        assert!(resolve.space <= 1, "PL2: CHI space above NS width");
+        resolve.phys_addr = pure::key_addr(resolve.space, resolve.phys_addr);
         self.pending_spec_resolve.push(resolve);
     }
 
@@ -4853,6 +5042,7 @@ impl<
         let mut sched_ret_cluster0_count = 0usize;
         let mut sched_ret_cluster1_count = 0usize;
         let mut sched_ret_nc_count = 0usize;
+        let mut crit_early_count = 0usize;
         // Hit stages due this cycle advance before intake, so
         // a same-cycle merge/install/snoop decision patches
         // the captured line instead of racing the data read.
@@ -5025,7 +5215,7 @@ impl<
                 Some(done) if done.owner_valid => {
                     resp_state = Some(done.state);
                     resp_op = Some(done.op);
-                    resp_addr = done.line_addr;
+                    resp_addr = pure::key_addr(done.space, done.line_addr);
                     resp_size = done.size;
                     Some(PL2MemResp {
                         id: done.owner_id,
@@ -5040,6 +5230,58 @@ impl<
         } else {
             legacy_resp
         };
+
+        // Critical-data bypass intake (spec 3.4): merge the
+        // final-verdict beats into the live load entry's
+        // fill buffer and stamp the early-return edge.
+        // The entry stays ST_MEM_ISSUED: installation, the
+        // L1 push and retirement still wait for the full
+        // line, and a snoop for the key still orders behind
+        // the unsettled entry, so an early return is
+        // ordered before any later snoop decision. Only
+        // load entries record it; a store acquisition
+        // merges at install and its waiters never return
+        // from a partial line.
+        if let Some(crit) = self.pending_chi_crit.try_consume() {
+            if self.chi_demand_wire
+                && crit.op == ChiReqOp::ReadClean
+                && crit.state != CohState::Invalid
+                && crit.beat_mask != 0
+            {
+                let mut k = 0;
+                while k < NUM_MSHRS {
+                    if mshrs[k].valid
+                        && mshrs[k].state == ST_MEM_ISSUED
+                        && mshrs[k].access_class == CLS_LOAD
+                        && mshrs[k].mem_id == crit.owner_id
+                        && crit.space == pure::key_space(mshrs[k].line_addr)
+                        && (crit.line_addr & ((1u64 << PA_BITS) - 1))
+                            == (mshrs[k].line_addr & ((1u64 << PA_BITS) - 1))
+                    {
+                        let mut byte_mask = 0u64;
+                        if crit.beat_mask & 0b01 != 0 {
+                            byte_mask |= 0xFFFF_FFFF;
+                        }
+                        if crit.beat_mask & 0b10 != 0 {
+                            byte_mask |= 0xFFFF_FFFF_0000_0000;
+                        }
+                        mshrs[k].fill_data = pure::merge_masked(
+                            &mshrs[k].fill_data,
+                            byte_mask,
+                            &crit.line_data,
+                        );
+                        if crit.beat_mask & !mshrs[k].crit_mask != 0 {
+                            mshrs[k].crit_cycle = cyc;
+                        }
+                        mshrs[k].crit_mask |= crit.beat_mask;
+                        mshrs[k].fill_state = crit.state;
+                        mshrs[k].fill_state_valid = true;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+        }
 
         // Joined returned-state drain (spec 5.1): an older
         // joined report applies before this tick's grant,
@@ -5269,6 +5511,7 @@ impl<
                         let si = slot
                             .expect("PL2CacheCL: perm update intake granted without join capacity");
                         perm_join[si] = Some(PermUpdate {
+                            space: pure::key_space(la),
                             line_addr: la,
                             state: upd.state,
                         });
@@ -5492,7 +5735,10 @@ impl<
                 }
                 let mut wk2 = 0usize;
                 while wk2 < NUM_WB {
-                    if wbs[wk2].valid && wbs[wk2].line_addr == la2 {
+                    if wbs[wk2].valid
+                        && wbs[wk2].line_addr == la2
+                        && pure::is_copyback_op(wbs[wk2].chi_op)
+                    {
                         hazard = true;
                     }
                     wk2 += 1;
@@ -5711,13 +5957,13 @@ impl<
             let mut revoke_lines = [0u64; 2];
             let mut revoke_count = 0usize;
             if let Some(st) = work_store {
-                if st.cbo_type == CBO_INVAL || st.cbo_type == CBO_FLUSH {
+                if st.cbo_type == CBO_INVAL || st.cbo_type == CBO_INVAL_DESTRUCTIVE || st.cbo_type == CBO_FLUSH {
                     revoke_lines[revoke_count] = pure::line_addr_of(st.phys_addr);
                     revoke_count += 1;
                 }
             }
             if let Some(cmd) = work_ctrl {
-                if cmd.op == CBO_INVAL || cmd.op == CBO_FLUSH {
+                if cmd.op == CBO_INVAL || cmd.op == CBO_INVAL_DESTRUCTIVE || cmd.op == CBO_FLUSH {
                     revoke_lines[revoke_count] = pure::line_addr_of(cmd.line_addr);
                     revoke_count += 1;
                 }
@@ -5909,7 +6155,7 @@ impl<
                                     tid: res.tid,
                                     base_cycle,
                                     pred_correct,
-                                    req: L1DPL2LoadReq {tid: res.tid, order: 0,
+                                    req: L1DPL2LoadReq { space: pure::key_space(res.phys_addr), tid: res.tid, order: 0,
                                         phys_addr: res.phys_addr,
                                         size: res.size,
                                         idx: res.idx,
@@ -5983,7 +6229,7 @@ impl<
         if let Some(st0) = work_store {
             if st0.memory_type == MEM_TYPE_CACHEABLE
                 && st0.line_mask == 0
-                && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL)
+                && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL || st0.cbo_type == CBO_INVAL_DESTRUCTIVE)
             {
                 let la0 = pure::line_addr_of(st0.phys_addr);
                 if !self.snoop_blocked(&snoops, la0) {
@@ -6037,6 +6283,7 @@ impl<
                 } else if st0.cbo_type == CBO_CLEAN
                     || st0.cbo_type == CBO_FLUSH
                     || st0.cbo_type == CBO_INVAL
+                    || st0.cbo_type == CBO_INVAL_DESTRUCTIVE
                 {
                     0xF
                 } else {
@@ -6117,6 +6364,7 @@ impl<
                         store_resp_needed = true;
                     }
                 } else if st.cbo_type != CBO_INVAL
+                    && st.cbo_type != CBO_INVAL_DESTRUCTIVE
                     && st.cbo_type != CBO_CLEAN
                     && st.cbo_type != CBO_FLUSH
                 {
@@ -6259,11 +6507,22 @@ impl<
                                 line_addr: la,
                                 sent: false,
                                 upgrade_id: next_perm_upg_id,
+                                make_unique: false,
                             };
                             next_perm_upg_id = next_perm_upg_id.wrapping_add(1);
                             if next_perm_upg_id == 0 {
                                 next_perm_upg_id = 1;
                             }
+                        }
+                        // Full overwrite of a Shared resident
+                        // (spec 5.1): the held payload covers
+                        // every byte, so the upgrade takes
+                        // the MakeUnique form (unique without
+                        // data) if it has not presented yet;
+                        // a partial write keeps CleanUnique
+                        // with its retained data source.
+                        if !perm_upgs[ui].sent && st.line_mask == u64::MAX {
+                            perm_upgs[ui].make_unique = true;
                         }
                         // Present no request while a snoop for
                         // the line is live: the snoop orders
@@ -6274,13 +6533,15 @@ impl<
                             && self.perm_upgrade_req.rdy()
                         {
                             self.perm_upgrade_req.call(PermUpgradeReq {
-                                line_addr: la,
+                                space: pure::key_space(la),
+                                line_addr: pure::key_pa(la),
                                 resident_state: if dirty_hit {
                                     CohState::SharedDirty
                                 } else {
                                     CohState::SharedClean
                                 },
                                 upgrade_id: perm_upgs[ui].upgrade_id,
+                                make_unique: perm_upgs[ui].make_unique,
                             });
                             perm_upgs[ui].sent = true;
                         }
@@ -6526,8 +6787,16 @@ impl<
                             next_write_seq = next_write_seq.wrapping_add(1);
                             e.num_waiters = 1;
                             e.waiters[0] = dw;
-                            if st.line_mask == !0u64 {
-                                // R3 full-line overwrite: skip memory fetch!
+                            if st.line_mask == !0u64 && !self.chi_demand_wire {
+                                // Legacy port: no permission
+                                // form exists, so a full-line
+                                // overwrite installs from the
+                                // held payload alone. On the
+                                // demand wire it first acquires
+                                // Unique without data
+                                // (MakeUnique, spec 5.1): the
+                                // entry issues below and the
+                                // returned state installs.
                                 e.state = ST_FILL_DONE;
                                 e.fill_done_cycle = cyc;
                             } else {
@@ -6554,6 +6823,7 @@ impl<
                     }
                 }
             } else if st.cbo_type == CBO_INVAL
+                || st.cbo_type == CBO_INVAL_DESTRUCTIVE
                 || st.cbo_type == CBO_CLEAN
                 || st.cbo_type == CBO_FLUSH
             {
@@ -6620,22 +6890,35 @@ impl<
                         }
                         w += 1;
                     }
-                    let is_inval = st.cbo_type == CBO_INVAL;
+                    let is_destructive = st.cbo_type == CBO_INVAL_DESTRUCTIVE;
+                    let is_inval = st.cbo_type == CBO_INVAL || is_destructive;
                     let is_flush = st.cbo_type == CBO_FLUSH;
                     let is_clean = st.cbo_type == CBO_CLEAN;
                     // §3.8: INVAL discards dirty bytes only with
-                    // explicit destructive permission. The legacy
-                    // command carries none, so a dirty INVAL takes
+                    // explicit destructive permission. Plain
+                    // INVAL carries none, so a dirty INVAL takes
                     // flush semantics: write back first, ack gated on
-                    // writeback completion like CLEAN/FLUSH.
+                    // writeback completion like CLEAN/FLUSH. A
+                    // destructive INVAL discards the dirty copy
+                    // with no copyback and issues MakeInvalid.
                     let need_wb = match way_opt {
                         Some(wy) => {
-                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && (is_clean || is_flush || is_inval)
+                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy] && (is_clean || is_flush || is_inval) && !is_destructive
                         }
                         None => false,
                     };
+                    // §3.8/5.1: an absent or clean private copy
+                    // does not suppress the external maintenance
+                    // request. On the demand wire every
+                    // maintenance command owns one record: a
+                    // dirty resident copybacks first and the
+                    // CMO follows from the same record; a
+                    // clean/absent line issues the CMO
+                    // directly. The legacy port has no CMO
+                    // form, so only a dirty copyback records.
+                    let need_rec = need_wb || self.chi_demand_wire;
                     let mut wb_slot: Option<usize> = None;
-                    if need_wb {
+                    if need_rec {
                         let mut wi = 0;
                         while wi < NUM_WB {
                             if !wbs[wi].valid {
@@ -6681,7 +6964,7 @@ impl<
                         mtk = mtk.wrapping_add(1) % RESP_SLOTS;
                         scanned_mtk += 1;
                     }
-                    if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
+                    if !maint_hazard && maint_tok.is_some() && (!need_rec || wb_slot.is_some()) {
                         // Maintenance supersedes a joined
                         // returned-state report for the line:
                         // FLUSH/INVAL retire it, CLEAN
@@ -6695,6 +6978,7 @@ impl<
                                             perm_join[ji] = None;
                                         } else if is_clean {
                                             perm_join[ji] = Some(PermUpdate {
+                                                space: pure::key_space(la),
                                                 line_addr: la,
                                                 state: match joined.state {
                                                     CohState::SharedDirty => CohState::SharedClean,
@@ -6734,37 +7018,74 @@ impl<
                                 }
                             }
                         }
-                        if let (Some(wy), Some(ws)) = (way_opt, wb_slot) {
+                        if let Some(ws) = wb_slot {
                             // The clean/copyback owns this
                             // snapshot and its dirty generation
-                            // before issue (spec 3.3).
-                            let mut se = 0usize;
-                            while se < PL2_NUM_SECTORS {
-                                sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
-                                se += 1;
+                            // before issue (spec 3.3). A direct
+                            // CMO record owns no data snapshot.
+                            let wy = match way_opt {
+                                Some(wy) => wy,
+                                None => 0,
+                            };
+                            if need_wb {
+                                let mut se = 0usize;
+                                while se < PL2_NUM_SECTORS {
+                                    sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                                    se += 1;
+                                }
                             }
                             wbs[ws] = WbEntry {
                                 valid: true,
                                 line_addr: la,
-                                line_data: pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][wy], PL2_SECTOR_MASK_ALL),
+                                line_data: if need_wb {
+                                    pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][wy], PL2_SECTOR_MASK_ALL)
+                                } else {
+                                    CACHE_LINE_ZERO
+                                },
                                 mem_id: 0,
                                 issued: false,
-                                wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                wseq: if way_opt.is_some() {
+                                    self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
+                                } else {
+                                    0
+                                },
                                 retain: is_clean,
-                                dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                dirty_generation: if way_opt.is_some() {
+                                    self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
+                                } else {
+                                    0
+                                },
                                 loc_index: index,
                                 loc_way: wy,
-                                permission: pure::coh_state_of(
-                                    self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
-                                    self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
-                                ),
+                                permission: if way_opt.is_some() {
+                                    pure::coh_state_of(
+                                        self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                        self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                    )
+                                } else {
+                                    CohState::Invalid
+                                },
                                 release_phase: VICTIM_RELEASE_CAPTURED,
                                 copyback_id: next_copyback_seq,
                                 resv_generation: 0,
                                 resv_valid: false,
+                                chi_op: if need_wb {
+                                    if is_clean {
+                                        ChiReqOp::WriteCleanFull
+                                    } else {
+                                        ChiReqOp::WriteBackFull
+                                    }
+                                } else {
+                                    pure::maint_chi_op(st.cbo_type)
+                                },
+                                cmo_after: if need_wb && self.chi_demand_wire {
+                                    st.cbo_type
+                                } else {
+                                    0
+                                },
                             };
                             next_copyback_seq = next_copyback_seq.wrapping_add(1);
-                            if dirty_clear_count < 4 {
+                            if need_wb && dirty_clear_count < 4 {
                                 dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                                 dirty_clear_count = dirty_clear_count.wrapping_add(1);
                             }
@@ -7173,7 +7494,7 @@ impl<
                 let req_la = pure::line_addr_of(req.phys_addr);
                 let maint_pending_for_line = match work_ctrl {
                     Some(cmd0) => {
-                        (cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL)
+                        (cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL || cmd0.op == CBO_INVAL_DESTRUCTIVE)
                             && pure::line_addr_of(cmd0.line_addr) == req_la
                     }
                     None => false,
@@ -7181,7 +7502,7 @@ impl<
                     Some(st0) => {
                         st0.memory_type == MEM_TYPE_CACHEABLE
                             && st0.line_mask == 0
-                            && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL)
+                            && (st0.cbo_type == CBO_FLUSH || st0.cbo_type == CBO_INVAL || st0.cbo_type == CBO_INVAL_DESTRUCTIVE)
                             && pure::line_addr_of(st0.phys_addr) == req_la
                     }
                     None => false,
@@ -7772,7 +8093,7 @@ impl<
         // FLUSH/INVAL withdraws L1 copies first (spec 3.8); any
         // maintenance for a snoop key holds behind the snoop.
         if let Some(cmd0) = work_ctrl {
-            if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL {
+            if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL || cmd0.op == CBO_INVAL_DESTRUCTIVE {
                 let la0 = pure::line_addr_of(cmd0.line_addr);
                 if !self.snoop_blocked(&snoops, la0) {
                     let index0 = pure::extract_index(la0, NUM_SETS);
@@ -7809,7 +8130,7 @@ impl<
         // capture at the next tick start lands first, then
         // maintenance serializes behind it as before.
         let ctrl_tag_hold = match work_ctrl {
-            Some(cmd0) if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL => {
+            Some(cmd0) if cmd0.op == CBO_FLUSH || cmd0.op == CBO_INVAL || cmd0.op == CBO_INVAL_DESTRUCTIVE => {
                 let la0 = pure::line_addr_of(cmd0.line_addr);
                 let mut hold = false;
                 let mut ti = 0;
@@ -7872,7 +8193,8 @@ impl<
                 }
                 w += 1;
             }
-            let is_inval = cmd.op == CBO_INVAL;
+            let is_destructive = cmd.op == CBO_INVAL_DESTRUCTIVE;
+            let is_inval = cmd.op == CBO_INVAL || is_destructive;
             let is_flush = cmd.op == CBO_FLUSH;
             let is_clean = cmd.op == CBO_CLEAN;
             let mut dirty_now = match way_opt {
@@ -7896,12 +8218,18 @@ impl<
                     dirty_now = true;
                 }
             }
-            // §3.8: as store-channel INVAL above, no destructive
-            // permission exists on the legacy command, so a dirty
-            // INVAL writes back (flush semantics) before the ack.
-            let need_wb = dirty_now && (is_clean || is_flush || is_inval);
+            // §3.8: as store-channel INVAL above, plain INVAL
+            // carries no destructive permission, so a dirty
+            // INVAL writes back (flush semantics) before the
+            // ack; a destructive INVAL discards with no
+            // copyback and issues MakeInvalid.
+            let need_wb = dirty_now && (is_clean || is_flush || is_inval) && !is_destructive;
+            // §3.8/5.1: absent/clean does not suppress the
+            // external maintenance request (see the
+            // store-channel form above).
+            let need_rec = need_wb || self.chi_demand_wire;
             let mut wb_slot: Option<usize> = None;
-            if need_wb {
+            if need_rec {
                 let mut wi = 0;
                 while wi < NUM_WB {
                     if !wbs[wi].valid {
@@ -7969,7 +8297,7 @@ impl<
                 mtk = mtk.wrapping_add(1) % RESP_SLOTS;
                 scanned_mtk += 1;
             }
-            if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
+            if !maint_hazard && maint_tok.is_some() && (!need_rec || wb_slot.is_some()) {
                 // Maintenance supersedes a joined
                 // returned-state report, as on the store
                 // channel above.
@@ -7982,6 +8310,7 @@ impl<
                                     perm_join[ji] = None;
                                 } else if is_clean {
                                     perm_join[ji] = Some(PermUpdate {
+                                        space: pure::key_space(la),
                                         line_addr: la,
                                         state: match joined.state {
                                             CohState::SharedDirty => CohState::SharedClean,
@@ -8021,29 +8350,63 @@ impl<
                         }
                     }
                 }
-                if let (Some(wy), Some(ws)) = (way_opt, wb_slot) {
+                if let Some(ws) = wb_slot {
+                    let wy = match way_opt {
+                        Some(wy) => wy,
+                        None => 0,
+                    };
                     wbs[ws] = WbEntry {
                         valid: true,
                         line_addr: la,
-                        line_data: line_now,
+                        line_data: if need_wb {
+                            line_now
+                        } else {
+                            CACHE_LINE_ZERO
+                        },
                         mem_id: 0,
                         issued: false,
-                        wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                        wseq: if way_opt.is_some() {
+                            self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
+                        } else {
+                            0
+                        },
                         retain: is_clean,
-                        dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                        dirty_generation: if way_opt.is_some() {
+                            self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy]
+                        } else {
+                            0
+                        },
                         loc_index: index,
                         loc_way: wy,
-                        permission: pure::coh_state_of(
-                            self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
-                            self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
-                        ),
+                        permission: if way_opt.is_some() {
+                            pure::coh_state_of(
+                                self.state_shared[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                                self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][wy],
+                            )
+                        } else {
+                            CohState::Invalid
+                        },
                         release_phase: VICTIM_RELEASE_CAPTURED,
                         copyback_id: next_copyback_seq,
                         resv_generation: 0,
                         resv_valid: false,
+                        chi_op: if need_wb {
+                            if is_clean {
+                                ChiReqOp::WriteCleanFull
+                            } else {
+                                ChiReqOp::WriteBackFull
+                            }
+                        } else {
+                            pure::maint_chi_op(cmd.op)
+                        },
+                        cmo_after: if need_wb && self.chi_demand_wire {
+                            cmd.op
+                        } else {
+                            0
+                        },
                     };
                     next_copyback_seq = next_copyback_seq.wrapping_add(1);
-                    if dirty_clear_count < 4 {
+                    if need_wb && dirty_clear_count < 4 {
                         dirty_clears[dirty_clear_count] = SetWay { index, way: wy };
                         dirty_clear_count = dirty_clear_count.wrapping_add(1);
                     }
@@ -8300,9 +8663,11 @@ impl<
                     && match resp_op {
                         None => true,
                         Some(op) => {
-                            (op == ChiReqOp::ReadClean || op == ChiReqOp::ReadUnique)
-                                && (resp_addr & ((1u64 << PA_BITS) - 1))
-                                    == (mshrs[k].line_addr & ((1u64 << PA_BITS) - 1))
+                            (op == ChiReqOp::ReadClean
+                                || op == ChiReqOp::ReadUnique
+                                || op == ChiReqOp::MakeUnique)
+                                && (resp_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
+                                    == (mshrs[k].line_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
                         }
                     }
                 {
@@ -8325,8 +8690,9 @@ impl<
                             // §3.9 store_merge_fill platform event.
                             if async_merge.is_none() {
                                 async_merge = Some(AsyncFault {
+                                    space: pure::key_space(mshrs[k].line_addr),
                                     kind: PL2_ASYNC_STORE_MERGE_FILL,
-                                    line_addr: mshrs[k].line_addr,
+                                    line_addr: pure::key_pa(mshrs[k].line_addr),
                                     hart: usize::MAX,
                                     priv_mode: 3,
                                 });
@@ -8355,27 +8721,30 @@ impl<
                         && match resp_op {
                             None => true,
                             Some(op) => {
-                                ((op == ChiReqOp::WriteCleanFull && wbs[wk].retain)
-                                    || (op == ChiReqOp::WriteBackFull && !wbs[wk].retain))
-                                    && (resp_addr & ((1u64 << PA_BITS) - 1))
-                                        == (wbs[wk].line_addr & ((1u64 << PA_BITS) - 1))
+                                op == wbs[wk].chi_op
+                                    && (resp_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
+                                        == (wbs[wk].line_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
                             }
                         }
                     {
                         matched = true;
                         // A5: cover is about to disappear; staged
-                        // consumers take the writeback version first.
+                        // consumers take the writeback version
+                        // first. A maintenance/Evict record owns
+                        // no data version to patch from.
                         let wb_la = wbs[wk].line_addr;
                         let wb_data = wbs[wk].line_data;
-                        self.patch_consumers(
-                            wb_la,
-                            &wb_data,
-                            u64::MAX,
-                            &mut toks,
-                            &mut push_q,
-                            &mut mshrs,
-                            &mut svcs,
-                        );
+                        if pure::is_copyback_op(wbs[wk].chi_op) {
+                            self.patch_consumers(
+                                wb_la,
+                                &wb_data,
+                                u64::MAX,
+                                &mut toks,
+                                &mut push_q,
+                                &mut mshrs,
+                                &mut svcs,
+                            );
+                        }
                         // A retained clean (WriteCleanFull)
                         // confirms the resident permission from
                         // the returned state; a failed clean
@@ -8430,7 +8799,20 @@ impl<
                                         break;
                                     }
                                     let (sh, di) = if wb_error {
-                                        (self.state_shared[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw], true)
+                                        // A failed copyback restores
+                                        // the dirty obligation; a
+                                        // failed CleanShared changes
+                                        // no resident state (it
+                                        // certifies nothing, and
+                                        // fabricates no dirty bit).
+                                        (
+                                            self.state_shared[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw],
+                                            if pure::is_copyback_op(wbs[wk].chi_op) {
+                                                true
+                                            } else {
+                                                self.state_dirty[pure::cluster_of(r_index, NUM_CLUSTERS)][pure::bank_of(r_index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(r_index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][rw]
+                                            },
+                                        )
                                     } else {
                                         match resp_state {
                                             Some(CohState::SharedClean) => (true, false),
@@ -8454,16 +8836,36 @@ impl<
                                 rw += 1;
                             }
                         }
-                        if wb_error {
+                        if wb_error && pure::is_copyback_op(wbs[wk].chi_op) {
+                            // §3.9 store_writeback platform
+                            // event: failed copyback of visible
+                            // dirty bytes only. A failed
+                            // CMO/Evict loses no dirty bytes;
+                            // it faults the gated maintenance
+                            // token below instead.
                             set_wb_err = true;
                             if async_wb.is_none() {
                                 async_wb = Some(AsyncFault {
+                                    space: pure::key_space(wb_la),
                                     kind: PL2_ASYNC_STORE_WRITEBACK,
-                                    line_addr: wb_la,
+                                    line_addr: pure::key_pa(wb_la),
                                     hart: usize::MAX,
                                     priv_mode: 3,
                                 });
                             }
+                        }
+                        if !wb_error && wbs[wk].cmo_after != 0 {
+                            // Local work done: the external
+                            // maintenance operation follows from
+                            // the same record (spec 3.8). The
+                            // gated ack stays gated for its
+                            // exactly-once completion; a failed
+                            // copyback above suppresses it.
+                            wbs[wk].chi_op = pure::maint_chi_op(wbs[wk].cmo_after);
+                            wbs[wk].cmo_after = 0;
+                            wbs[wk].issued = false;
+                            wbs[wk].line_data = CACHE_LINE_ZERO;
+                            break;
                         }
                         wbs[wk] = WB_ENTRY_EMPTY;
                         // Maintenance completion: the ack waits for the
@@ -8500,8 +8902,8 @@ impl<
                                 (op == ChiReqOp::ReadNoSnp
                                     || op == ChiReqOp::WriteNoSnpFull
                                     || op == ChiReqOp::WriteNoSnpPtl)
-                                    && (resp_addr & ((1u64 << PA_BITS) - 1))
-                                        == (ncs[nk].cur_addr & ((1u64 << PA_BITS) - 1))
+                                    && (resp_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
+                                        == (ncs[nk].cur_addr & (((1u64 << PA_BITS) - 1) | (1u64 << 63)))
                                     && resp_size == ncs[nk].cur_size
                             }
                         }
@@ -8966,8 +9368,20 @@ impl<
             let victim_dirty = existing.is_none()
                 && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
                 && self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim];
+            // Clean victim drop (spec 5.1): a UniqueClean or
+            // SharedClean victim leaves with an Evict
+            // transaction so the home directory drops the
+            // sharer exactly once, when a record slot is
+            // free. Silent removal remains permitted for a
+            // clean copy, so a full record pool never defers
+            // the install (no common-case deferral); the
+            // legacy port has no Evict form and stays silent.
+            let victim_clean = existing.is_none()
+                && self.chi_demand_wire
+                && self.state_valid[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
+                && !self.state_dirty[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim];
             let mut wb_slot: Option<usize> = None;
-            if victim_dirty {
+            if victim_dirty || victim_clean {
                 let mut wi = 0;
                 while wi < NUM_WB {
                     if !wbs[wi].valid {
@@ -8992,20 +9406,36 @@ impl<
                     // sector write never overwrites a live
                     // victim: this capture precedes the
                     // destructive install write in the same
-                    // exclusive grant.
-                    let mut se = 0usize;
-                    while se < PL2_NUM_SECTORS {
-                        sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
-                        se += 1;
+                    // exclusive grant. A clean victim's Evict
+                    // record owns no snapshot: the install
+                    // proceeds in parallel and a snoop for
+                    // the old line answers from its absent
+                    // state while the Evict completes.
+                    if victim_dirty {
+                        let mut se = 0usize;
+                        while se < PL2_NUM_SECTORS {
+                            sector_rd_en[se] = sector_rd_en[se].wrapping_add(1);
+                            se += 1;
+                        }
                     }
                     let v_la = pure::line_addr_from(self.state_tag[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim], index, idx_bits);
                     wbs[ws] = WbEntry {
                         valid: true,
                         line_addr: v_la,
-                        line_data: pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][victim], PL2_SECTOR_MASK_ALL),
+                        line_data: if victim_dirty {
+                            pure::assemble_sectors(&self.state_data[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::set_in_bank_of(index, NUM_CLUSTERS, NUM_BANKS)][victim], PL2_SECTOR_MASK_ALL)
+                        } else {
+                            CACHE_LINE_ZERO
+                        },
                         mem_id: 0,
                         issued: false,
-                        wseq: self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
+                        wseq: if victim_dirty {
+                            self.state_line_wseq[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim]
+                        } else {
+                            // An Evict is not a write: it never
+                            // holds an order cut (spec 6.3).
+                            u64::MAX
+                        },
                         retain: false,
                         dirty_generation: self.state_dirty_gen[pure::cluster_of(index, NUM_CLUSTERS)][pure::bank_of(index, NUM_CLUSTERS, NUM_BANKS)][pure::subbank_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][pure::tag_row_of(index, NUM_CLUSTERS, NUM_BANKS, NUM_SUBBANKS)][victim],
                         loc_index: index,
@@ -9018,6 +9448,12 @@ impl<
                         copyback_id: next_copyback_seq,
                         resv_generation: m.resv.generation,
                         resv_valid: m.resv.valid,
+                        chi_op: if victim_dirty {
+                            ChiReqOp::WriteBackFull
+                        } else {
+                            ChiReqOp::Evict
+                        },
+                        cmo_after: 0,
                     };
                     next_copyback_seq = next_copyback_seq.wrapping_add(1);
                 }
@@ -9602,6 +10038,7 @@ impl<
                                             line_addr: la,
                                             sent: false,
                                             upgrade_id: next_perm_upg_id,
+                                            make_unique: false,
                                         };
                                         next_perm_upg_id = next_perm_upg_id.wrapping_add(1);
                                         if next_perm_upg_id == 0 {
@@ -9613,13 +10050,24 @@ impl<
                                         && self.perm_upgrade_req.rdy()
                                     {
                                         self.perm_upgrade_req.call(PermUpgradeReq {
-                                            line_addr: la,
+                                            space: pure::key_space(la),
+                                            line_addr: pure::key_pa(la),
                                             resident_state: if dirty {
                                                 CohState::SharedDirty
                                             } else {
                                                 CohState::SharedClean
                                             },
                                             upgrade_id: perm_upgs[ui].upgrade_id,
+                                            // A PTE update is a
+                                            // partial write: it
+                                            // needs the retained
+                                            // data source, so the
+                                            // CleanUnique form
+                                            // stands unless a
+                                            // coalesced full
+                                            // overwrite already
+                                            // selected MakeUnique.
+                                            make_unique: perm_upgs[ui].make_unique,
                                         });
                                         perm_upgs[ui].sent = true;
                                     }
@@ -9714,7 +10162,10 @@ impl<
                             // the new word in the same atomic step.
                             let mut wk = 0;
                             while wk < NUM_WB {
-                                if wbs[wk].valid && wbs[wk].line_addr == la {
+                                if wbs[wk].valid
+                                    && wbs[wk].line_addr == la
+                                    && pure::is_copyback_op(wbs[wk].chi_op)
+                                {
                                     wbs[wk].line_data = pure::merge_masked(
                                         &wbs[wk].line_data,
                                         word_mask,
@@ -10098,7 +10549,10 @@ impl<
                         let mut wb_owns = false;
                         let mut wk = 0;
                         while wk < NUM_WB {
-                            if wbs[wk].valid && wbs[wk].line_addr == la {
+                            if wbs[wk].valid
+                                && wbs[wk].line_addr == la
+                                && pure::is_copyback_op(wbs[wk].chi_op)
+                            {
                                 wb_owns = true;
                                 break;
                             }
@@ -10611,12 +11065,9 @@ impl<
                     if let Some(ws) = wb_first {
                         if self.chi_demand_wire {
                             self.chi_txn_req.call(WireTxnReq {
-                                op: if wbs[ws].retain {
-                                    ChiReqOp::WriteCleanFull
-                                } else {
-                                    ChiReqOp::WriteBackFull
-                                },
-                                line_addr: wbs[ws].line_addr,
+                                space: pure::key_space(wbs[ws].line_addr),
+                                op: wbs[ws].chi_op,
+                                line_addr: pure::key_pa(wbs[ws].line_addr),
                                 data: wbs[ws].line_data,
                                 exp_comp_ack: false,
                                 qos: 0,
@@ -10632,7 +11083,8 @@ impl<
                             });
                         } else {
                             self.pl2_mem_req.call(PL2MemReq {
-                                paddr: wbs[ws].line_addr,
+                                space: pure::key_space(wbs[ws].line_addr),
+                                paddr: pure::key_pa(wbs[ws].line_addr),
                                 size: CACHE_BLK_SIZE as u8,
                                 is_write: true,
                                 access_class: MEM_ACCESS_STORE,
@@ -10687,19 +11139,39 @@ impl<
                             adi += 1;
                         }
                         if self.chi_demand_wire {
-                            // Store-merge/PTE acquisition needs
-                            // Unique with data (ReadUnique);
-                            // demand/service/prefetch read is
-                            // ReadClean (5.1). The returned
-                            // state, not this opcode, installs
-                            // permission.
+                            // Store-merge acquisition needs
+                            // Unique: with data (ReadUnique)
+                            // for a partial overwrite, without
+                            // data (MakeUnique) when the held
+                            // waiter payloads cover every byte
+                            // (full overwrite, spec 5.1; the
+                            // selection rechecks the mask union
+                            // at issue). Demand/service/
+                            // prefetch read is ReadClean. The
+                            // returned state, not this opcode,
+                            // installs permission: a Shared
+                            // return installs SharedDirty with
+                            // the held bytes preserved, an
+                            // error/Invalid return faults the
+                            // merge with no install.
+                            let mut cover = 0u64;
+                            let mut cwi = 0;
+                            while cwi < mshrs[fs].num_waiters && cwi < MAX_W {
+                                cover |= mshrs[fs].waiters[cwi].drain_mask;
+                                cwi += 1;
+                            }
                             self.chi_txn_req.call(WireTxnReq {
+                                space: pure::key_space(mshrs[fs].line_addr),
                                 op: if mshrs[fs].access_class == CLS_STORE {
-                                    ChiReqOp::ReadUnique
+                                    if cover == u64::MAX {
+                                        ChiReqOp::MakeUnique
+                                    } else {
+                                        ChiReqOp::ReadUnique
+                                    }
                                 } else {
                                     ChiReqOp::ReadClean
                                 },
-                                line_addr: mshrs[fs].line_addr,
+                                line_addr: pure::key_pa(mshrs[fs].line_addr),
                                 data: CACHE_LINE_ZERO,
                                 exp_comp_ack: false,
                                 qos: 0,
@@ -10715,7 +11187,8 @@ impl<
                             });
                         } else {
                             self.pl2_mem_req.call(PL2MemReq {
-                                paddr: mshrs[fs].line_addr,
+                                space: pure::key_space(mshrs[fs].line_addr),
+                                paddr: pure::key_pa(mshrs[fs].line_addr),
                                 size: CACHE_BLK_SIZE as u8,
                                 is_write: false,
                                 access_class,
@@ -10832,6 +11305,7 @@ impl<
                     };
                     if self.chi_demand_wire {
                         self.chi_txn_req.call(WireTxnReq {
+                            space: pure::key_space(wire_addr),
                             op: if nc.is_load {
                                 ChiReqOp::ReadNoSnp
                             } else if wire_size as usize == CACHE_BLK_SIZE && wire_addr & 63 == 0 {
@@ -10839,7 +11313,7 @@ impl<
                             } else {
                                 ChiReqOp::WriteNoSnpPtl
                             },
-                            line_addr: wire_addr,
+                            line_addr: pure::key_pa(wire_addr),
                             data: wire_data,
                             exp_comp_ack: false,
                             qos: 0,
@@ -10860,7 +11334,8 @@ impl<
                         });
                     } else {
                         self.pl2_mem_req.call(PL2MemReq {
-                            paddr: req_paddr,
+                            space: pure::key_space(req_paddr),
+                            paddr: pure::key_pa(req_paddr),
                             size: req_size,
                             is_write: !nc.is_load,
                             access_class: if nc.is_load {
@@ -10920,7 +11395,8 @@ impl<
                     work_store,
                 );
                 self.pl2_refill_push.call(PL2RefillPush {
-                    line_addr: pe.line_addr,
+                    space: pure::key_space(pe.line_addr),
+                    line_addr: pure::key_pa(pe.line_addr),
                     line_data: fresh,
                 });
                 push_q[bp] = PUSH_ENTRY_EMPTY;
@@ -10956,7 +11432,13 @@ impl<
         // Ready age is token `ready_cycle`, NC `ready_cycle`
         // (done cycle), MSHR waiter ready edge
         // max(accept+L2_LAT, fill_done+1) for loads and
-        // fill_done+1 for ordered-store waiters. Equal ages
+        // fill_done+1 for ordered-store waiters. A load
+        // waiter whose complete byte selection lies in a
+        // critical beat already received (spec 3.4) uses
+        // crit_cycle+1 in place of fill_done+1 and returns
+        // before the remaining beat and the install; the
+        // shared output admits it as a critical return
+        // under the same cluster budget. Equal ages
         // use rotating source priority (`ret_rr_load` /
         // `ret_rr_store`); a grant advances the cursor past
         // the winner. Within a source, token queue order
@@ -11024,24 +11506,80 @@ impl<
             {
                 let mut mk = 0;
                 while mk < NUM_MSHRS {
-                    if mshrs[mk].valid && mshrs[mk].state >= ST_FILL_DONE {
+                    // Settled fill, or a critical beat with a
+                    // final verdict on a still-issued load
+                    // entry (spec 3.4). A faulted entry never
+                    // returns data early: the crit intake
+                    // records only error-free returns, and
+                    // the fault settlement is ST_PUSH_PENDING.
+                    let crit_live = mshrs[mk].valid
+                        && mshrs[mk].state == ST_MEM_ISSUED
+                        && mshrs[mk].access_class == CLS_LOAD
+                        && mshrs[mk].crit_mask != 0
+                        && mshrs[mk].fault == 0;
+                    if mshrs[mk].valid && (mshrs[mk].state >= ST_FILL_DONE || crit_live) {
                         let cluster = pure::sched_cluster(mshrs[mk].index);
                         if cluster_budget[cluster] > 0 {
+                            // Byte cover of the received beats.
+                            let mut crit_cover = 0u64;
+                            if mshrs[mk].crit_mask & 0b01 != 0 {
+                                crit_cover |= 0xFFFF_FFFF;
+                            }
+                            if mshrs[mk].crit_mask & 0b10 != 0 {
+                                crit_cover |= 0xFFFF_FFFF_0000_0000;
+                            }
                             let mut wi = 0;
                             while wi < mshrs[mk].num_waiters && wi < MAX_W {
                                 let wt = mshrs[mk].waiters[wi];
                                 if wt.is_load && !wt.resp_issued {
-                                    let floor1 =
-                                        wt.accept_cycle.wrapping_add(l2_lat_u64);
-                                    let floor2 =
-                                        mshrs[mk].fill_done_cycle.wrapping_add(1);
-                                    let ready = if floor1 > floor2 {
-                                        floor1
-                                    } else {
-                                        floor2
-                                    };
-                                    if cyc >= ready && ready < cand[cluster].0 {
-                                        cand[cluster] = (ready, 2, mk, wi);
+                                    // Early only when the complete
+                                    // byte selection (scalar span
+                                    // and any bank-map beat) lies
+                                    // in the received beats; a
+                                    // selection crossing into the
+                                    // owed beat waits for the fill.
+                                    let mut covered = true;
+                                    if crit_live && mshrs[mk].state < ST_FILL_DONE {
+                                        let mut need = pure::span_mask(
+                                            pure::byte_offset(wt.phys_addr),
+                                            wt.size as usize,
+                                        );
+                                        if wt.use_bank_map {
+                                            let mut bn = 0usize;
+                                            while bn < 16 {
+                                                if wt.bank_map[bn].present {
+                                                    let bo = bn.wrapping_add(
+                                                        16usize.wrapping_mul(
+                                                            wt.bank_map[bn].bankaddr as usize,
+                                                        ),
+                                                    );
+                                                    if bo < CACHE_BLK_SIZE {
+                                                        need |= 1u64.wrapping_shl(bo as u32);
+                                                    } else {
+                                                        covered = false;
+                                                    }
+                                                }
+                                                bn += 1;
+                                            }
+                                        }
+                                        covered = covered && need & !crit_cover == 0;
+                                    }
+                                    if covered {
+                                        let floor1 =
+                                            wt.accept_cycle.wrapping_add(l2_lat_u64);
+                                        let floor2 = if mshrs[mk].state >= ST_FILL_DONE {
+                                            mshrs[mk].fill_done_cycle.wrapping_add(1)
+                                        } else {
+                                            mshrs[mk].crit_cycle.wrapping_add(1)
+                                        };
+                                        let ready = if floor1 > floor2 {
+                                            floor1
+                                        } else {
+                                            floor2
+                                        };
+                                        if cyc >= ready && ready < cand[cluster].0 {
+                                            cand[cluster] = (ready, 2, mk, wi);
+                                        }
                                     }
                                 }
                                 wi += 1;
@@ -11127,13 +11665,13 @@ impl<
                         }
                     }
                 }
-                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: t.tid,
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp { space: pure::key_space(t.phys_addr), tid: t.tid,
                     idx: t.idx,
                     is_frag1: t.is_frag1,
                     data: resp_data,
                     fault: t.fault,
                     cflow_hint: t.cflow_hint,
-                    phys_addr: t.phys_addr,
+                    phys_addr: pure::key_pa(t.phys_addr),
                     size: t.size,
                     beat_data: resp_beat,
                     bank_map: t.bank_map,
@@ -11146,13 +11684,13 @@ impl<
                 let nk = cand[win].2;
                 let nc = ncs[nk];
                 let fault = if nc.resp_error { 1u16 } else { 0u16 };
-                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: nc.tid,
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp { space: pure::key_space(nc.phys_addr), tid: nc.tid,
                     idx: nc.idx,
                     is_frag1: nc.is_frag1,
                     data: nc.resp_data,
                     fault,
                     cflow_hint: nc.cflow_hint,
-                    phys_addr: nc.phys_addr,
+                    phys_addr: pure::key_pa(nc.phys_addr),
                     size: nc.size,
                     beat_data: nc.resp_beat_data,
                     bank_map: nc.bank_map,
@@ -11164,13 +11702,31 @@ impl<
                 let mk = cand[win].2;
                 let wi = cand[win].3;
                 let wt = mshrs[mk].waiters[wi];
+                if mshrs[mk].state < ST_FILL_DONE {
+                    crit_early_count = crit_early_count.wrapping_add(1);
+                }
                 // Fresh-at-response: a drain that landed after
                 // the fill is in the waiter response, not the
-                // latched fill version.
+                // latched fill version. An early critical
+                // return bases on the received beats only;
+                // the candidate check proved the waiter's
+                // complete selection inside them, and the
+                // overlay can only freshen those bytes.
+                let mut crit_cover = 0u64;
+                if mshrs[mk].crit_mask & 0b01 != 0 {
+                    crit_cover |= 0xFFFF_FFFF;
+                }
+                if mshrs[mk].crit_mask & 0b10 != 0 {
+                    crit_cover |= 0xFFFF_FFFF_0000_0000;
+                }
                 let (fresh, _cover) = self.fresh_line(
                     mshrs[mk].line_addr,
                     mshrs[mk].fill_data,
-                    u64::MAX,
+                    if mshrs[mk].state >= ST_FILL_DONE {
+                        u64::MAX
+                    } else {
+                        crit_cover
+                    },
                     &mshrs,
                     &wbs,
                     arr_install,
@@ -11191,13 +11747,13 @@ impl<
                 } else {
                     pure::extract_beat_bytes(&fresh, &wt.bank_map)
                 };
-                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: wt.tid,
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp { space: pure::key_space(wt.phys_addr), tid: wt.tid,
                     idx: wt.idx,
                     is_frag1: wt.is_frag1,
                     data: val,
                     fault: mshrs[mk].fault,
                     cflow_hint: wt.cflow_hint,
-                    phys_addr: wt.phys_addr,
+                    phys_addr: pure::key_pa(wt.phys_addr),
                     size: wt.size,
                     beat_data,
                     bank_map: wt.bank_map,
@@ -11574,7 +12130,8 @@ impl<
                         }
                     }
                     self.ic_prefetch_push.call(IcPrefetchPush {
-                        line_addr: pure::line_addr_of(sv.paddr),
+                        space: pure::key_space(sv.paddr),
+                        line_addr: pure::key_pa(pure::line_addr_of(sv.paddr)),
                         line_data: fresh,
                         epoch: sv.epoch,
                     });
@@ -11841,7 +12398,10 @@ impl<
                     }
                     let mut wk = 0;
                     while wk < NUM_WB {
-                        if wbs[wk].valid && wbs[wk].line_addr == la {
+                        if wbs[wk].valid
+                            && wbs[wk].line_addr == la
+                            && pure::is_copyback_op(wbs[wk].chi_op)
+                        {
                             hazard = true;
                         }
                         wk += 1;
@@ -12085,7 +12645,8 @@ impl<
                         && self.snoop_inv_req.rdy()
                     {
                         self.snoop_inv_req.call(SnoopInvReq {
-                            line_addr: la,
+                            space: pure::key_space(la),
+                            line_addr: pure::key_pa(la),
                             snoop_id: snoops[sidx].snoop_id,
                             // Acknowledgment owed when an
                             // external invalidation event is
@@ -12105,7 +12666,8 @@ impl<
                         && self.ic_inv_req.rdy()
                     {
                         self.ic_inv_req.call(IcInvReq {
-                            line_addr: la,
+                            space: pure::key_space(la),
+                            line_addr: pure::key_pa(la),
                             snoop_id: snoops[sidx].snoop_id,
                         });
                         snoops[sidx].sent_i = true;
@@ -12308,7 +12870,8 @@ impl<
                     && self.release_event.rdy()
                 {
                     self.release_event.call(ReleaseEvent {
-                        line_addr: la,
+                        space: pure::key_space(la),
+                        line_addr: pure::key_pa(la),
                         snoop_id: snoops[sidx].snoop_id,
                     });
                     snoops[sidx].release_sent = true;
@@ -12697,6 +13260,8 @@ impl<
                                             copyback_id: next_copyback_seq,
                                             resv_generation: 0,
                                             resv_valid: false,
+                                            chi_op: ChiReqOp::WriteCleanFull,
+                                            cmo_after: 0,
                                         };
                                         next_copyback_seq =
                                             next_copyback_seq.wrapping_add(1);
@@ -12868,6 +13433,7 @@ impl<
             sched_ret_cluster0_count,
             sched_ret_cluster1_count,
             sched_ret_nc_count,
+            crit_early_count,
             next_endpoint_map: endpoint_map,
             next_endpoint_cfg_refused: endpoint_cfg_refused,
             next_ws_phase: ws_phase,
@@ -13176,6 +13742,9 @@ impl<
             if d.sched_ret_nc_count > 0 {
                 probe!(self.state_sched_ret_nc += d.sched_ret_nc_count as u64);
             }
+            if d.crit_early_count > 0 {
+                probe!(self.state_crit_early_count += d.crit_early_count as u64);
+            }
             self.state_endpoint_map = d.next_endpoint_map;
             self.state_endpoint_cfg_refused = d.next_endpoint_cfg_refused;
             self.state_ws_phase = d.next_ws_phase;
@@ -13376,6 +13945,7 @@ impl PL2ServiceSinkCL {
     pub fn perm_upgrade_req_in(&mut self, m: PermUpgradeReq) {
         self.q.push(14);
         self.pending_perm_grant.set(PermUpgradeGrant {
+            space: m.space,
             line_addr: m.line_addr,
             granted_state: if m.resident_state == CohState::SharedDirty
                 || m.resident_state == CohState::UniqueDirty

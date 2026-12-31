@@ -76,12 +76,12 @@ sink!(IRespSink, ITLBResp, ITLB_RESP_EMPTY);
 sink!(
     Pl2ReqSink,
     MMUPL2Req,
-    MMUPL2Req { paddr: 0, size: 0, id: 0 }
+    MMUPL2Req { space: 0, paddr: 0, size: 0, id: 0 }
 );
 sink!(
     AdWriteSink,
     MMUADWrite,
-    MMUADWrite { paddr: 0, expected_pte: 0, new_pte: 0, id: 0 }
+    MMUADWrite { space: 0, paddr: 0, expected_pte: 0, new_pte: 0, id: 0 }
 );
 sink!(ItlbMemReqSink, ItlbMemReq, ItlbMemReq { paddr: 0 });
 

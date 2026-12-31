@@ -161,7 +161,7 @@ impl<T: PartialEq + Debug> Board<T> {
 // ---------------------------------------------------------------- harness
 #[cl_component]
 struct PushSink {
-    #[state(default = [PL2RefillPush { line_addr: 0, line_data: CACHE_LINE_ZERO }; 32])]
+    #[state(default = [PL2RefillPush { space: 0, line_addr: 0, line_data: CACHE_LINE_ZERO }; 32])]
     pub items: [PL2RefillPush; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -356,6 +356,7 @@ fn bits_of(line: &CacheLineBytes) -> Bits<512> {
 }
 fn load_req(addr: u64, size: u8, idx: usize) -> L1DPL2LoadReq {
     L1DPL2LoadReq {
+        space: 0,
         tid: idx % 2,
         order: idx as u64 + 1,
         phys_addr: addr,
@@ -368,6 +369,7 @@ fn load_req(addr: u64, size: u8, idx: usize) -> L1DPL2LoadReq {
 }
 fn drain_req(addr: u64, mask: u64, line: CacheLineBytes, idx: usize) -> L1DPL2StoreReq {
     L1DPL2StoreReq {
+        space: 0,
         tid: 0,
         order: idx as u64 + 1,
         phys_addr: addr,
@@ -382,6 +384,7 @@ fn drain_req(addr: u64, mask: u64, line: CacheLineBytes, idx: usize) -> L1DPL2St
 }
 fn scalar_store(addr: u64, size: u8, data: u64, idx: usize) -> L1DPL2StoreReq {
     L1DPL2StoreReq {
+        space: 0,
         tid: 0,
         order: idx as u64 + 1,
         phys_addr: addr,
@@ -395,6 +398,7 @@ fn scalar_store(addr: u64, size: u8, data: u64, idx: usize) -> L1DPL2StoreReq {
 }
 fn pf_req(la: u64, src: usize) -> PrefetchReq {
     PrefetchReq {
+        space: 0,
         line_addr: la,
         destination: PF_DEST_PL2,
         attributes: PF_ATTR_CACHEABLE,
@@ -426,6 +430,7 @@ impl H {
         let c = self.ic_in.clone();
         self.sim.tick_with(|| {
             c.call(ICacheMemReq {
+                space: 0,
                 valid: true,
                 paddr,
                 size: 64,
@@ -437,12 +442,13 @@ impl H {
     fn mmu(&mut self, paddr: u64, id: usize) {
         let c = self.mmu_in.clone();
         self.sim
-            .tick_with(|| c.call(MMUPL2Req { paddr, size: 8, id }));
+            .tick_with(|| c.call(MMUPL2Req { space: 0, paddr, size: 8, id }));
     }
     fn ad(&mut self, paddr: u64, expected: u64, new: u64, id: usize) {
         let c = self.ad_in.clone();
         self.sim.tick_with(|| {
             c.call(MMUADWrite {
+                space: 0,
                 paddr,
                 expected_pte: expected,
                 new_pte: new,

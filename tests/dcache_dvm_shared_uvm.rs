@@ -73,7 +73,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -104,9 +104,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(
@@ -449,7 +451,7 @@ impl Hier {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: line,
                 size: 8,
                 idx,
@@ -479,6 +481,7 @@ impl Hier {
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -497,6 +500,7 @@ impl Hier {
         let c = self.snoop_in.clone();
         self.sim.tick_with(|| {
             c.call(ExtSnoopReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 op,
@@ -540,6 +544,7 @@ impl Hier {
         let c = self.grant_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpgradeGrant {
+                space: 0,
                 line_addr: line,
                 granted_state: st,
                 upgrade_id,
@@ -645,6 +650,7 @@ fn perm_update_shared_clean_scalar_store_and_cas_hold() {
     let c = h.update_in.clone();
     h.sim.tick_with(|| {
         c.call(PermUpdate {
+            space: 0,
             line_addr: 0x2000,
             state: CohState::SharedClean,
         })
@@ -670,6 +676,7 @@ fn perm_update_shared_clean_scalar_store_and_cas_hold() {
     let c = h.store_in.clone();
     h.sim.tick_with(|| {
         c.call(L1DPL2StoreReq {
+            space: 0,
             phys_addr: 0x2008,
             size: 8,
             data: 0x1122_3344_5566_7788,
@@ -707,6 +714,7 @@ fn perm_update_shared_clean_scalar_store_and_cas_hold() {
     let c = h.update_in.clone();
     h.sim.tick_with(|| {
         c.call(PermUpdate {
+            space: 0,
             line_addr: 0x2000,
             state: CohState::SharedClean,
         })
@@ -717,6 +725,7 @@ fn perm_update_shared_clean_scalar_store_and_cas_hold() {
     let c = h.ad_in.clone();
     h.sim.tick_with(|| {
         c.call(MMUADWrite {
+            space: 0,
             paddr: 0x2000,
             expected_pte: pte,
             new_pte: pte | 0xC0,
@@ -947,6 +956,7 @@ fn shared_state_scoreboard_sweep() {
                 let c = h.update_in.clone();
                 h.sim.tick_with(|| {
                     c.call(PermUpdate {
+                        space: 0,
                         line_addr: line,
                         state: CohState::SharedClean,
                     })

@@ -160,7 +160,7 @@ impl<T: PartialEq + Debug> Board<T> {
 struct PushSink {
     #[state(default = false)]
     pub stall: bool,
-    #[state(default = [PL2RefillPush { line_addr: 0, line_data: CACHE_LINE_ZERO }; 32])]
+    #[state(default = [PL2RefillPush { space: 0, line_addr: 0, line_data: CACHE_LINE_ZERO }; 32])]
     pub items: [PL2RefillPush; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -332,20 +332,20 @@ fn bits_of(line: &CacheLineBytes) -> Bits<512> {
     out
 }
 fn load_req(addr: u64, size: u8, idx: usize, mem: u8) -> L1DPL2LoadReq {
-    L1DPL2LoadReq { phys_addr: addr, size, idx, memory_type: mem, cflow_hint: idx,
+    L1DPL2LoadReq { space: 0, phys_addr: addr, size, idx, memory_type: mem, cflow_hint: idx,
         ..L1DPL2LoadReq::default() }
 }
 fn drain_req(addr: u64, mask: u64, line: CacheLineBytes) -> L1DPL2StoreReq {
-    L1DPL2StoreReq { phys_addr: addr, size: 64, cbo_type: CBO_NONE,
+    L1DPL2StoreReq { space: 0, phys_addr: addr, size: 64, cbo_type: CBO_NONE,
         memory_type: MEM_TYPE_CACHEABLE, line_data: line, line_mask: mask,
         ..L1DPL2StoreReq::default() }
 }
 fn nc_store(addr: u64, size: u8, data: u64, idx: usize, mem: u8) -> L1DPL2StoreReq {
-    L1DPL2StoreReq { phys_addr: addr, size, data, idx, cbo_type: CBO_NONE,
+    L1DPL2StoreReq { space: 0, phys_addr: addr, size, data, idx, cbo_type: CBO_NONE,
         memory_type: mem, ..L1DPL2StoreReq::default() }
 }
 fn pf_req(la: u64, dest: u8, src: usize, epoch: u64) -> PrefetchReq {
-    PrefetchReq { line_addr: la, destination: dest, attributes: PF_ATTR_CACHEABLE,
+    PrefetchReq { space: 0, line_addr: la, destination: dest, attributes: PF_ATTR_CACHEABLE,
         source_id: src, epoch }
 }
 
@@ -365,20 +365,22 @@ impl H {
     }
     fn ctrl(&mut self, op: u8, la: u64, tag: u16) {
         let c = self.ctrl_in.clone();
-        self.sim.tick_with(|| c.call(CacheCtrlCmd { op, line_addr: la, tag }));
+        self.sim.tick_with(|| c.call(CacheCtrlCmd { space: 0, op, line_addr: la, tag }));
     }
     fn ic(&mut self, paddr: u64, size: usize, mshr_id: usize) {
         let c = self.ic_in.clone();
         self.sim.tick_with(|| c.call(ICacheMemReq {
+            space: 0,
             valid: true, paddr, size, mshr_id, tid: 0 }));
     }
     fn mmu(&mut self, paddr: u64, id: usize) {
         let c = self.mmu_in.clone();
-        self.sim.tick_with(|| c.call(MMUPL2Req { paddr, size: 8, id }));
+        self.sim.tick_with(|| c.call(MMUPL2Req { space: 0, paddr, size: 8, id }));
     }
     fn ad(&mut self, paddr: u64, expected: u64, new: u64, id: usize) {
         let c = self.ad_in.clone();
         self.sim.tick_with(|| c.call(MMUADWrite {
+            space: 0,
             paddr, expected_pte: expected, new_pte: new, id }));
     }
     fn ipf(&mut self, r: PrefetchReq) {

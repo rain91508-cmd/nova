@@ -385,6 +385,7 @@ fn dvm_duplicate_mismatch_slot_limit_and_identity_space() {
     // The wire identity space is shared with snoops: neither
     // form may reuse the other's live (src, txn) identity.
     let snp = SnpFlit {
+        ns: false,
         qos: 0,
         tgt_node: LOCAL,
         src_node: HOME,
@@ -437,6 +438,7 @@ fn dvm_completion_tx_queue_full_retains_for_retry() {
     // Fill the TXRSP queue with snoop completions.
     for i in 0..WIRE_TX_RSP_DEPTH as u16 {
         let snp = SnpFlit {
+            ns: false,
             qos: 0,
             tgt_node: LOCAL,
             src_node: HOME,

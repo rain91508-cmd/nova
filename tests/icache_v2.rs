@@ -1057,6 +1057,7 @@ fn fe7_set_trace_mask_and_backinv_emits_line_ref_revoke() {
     // Back-invalidate physical line 0x2000 -> ICache bumps gen and emits trace_revoke_out -> revokes TraceDirectoryCL entry.
     sim.tick_with(|| {
         call_ic_inv.call(IcInvReq {
+            space: 0,
             line_addr: 0x2000,
             snoop_id: 7,
         });

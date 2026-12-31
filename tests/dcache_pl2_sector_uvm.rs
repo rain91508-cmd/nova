@@ -85,6 +85,7 @@ sink!(
     LoadRespSink,
     L1DPL2LoadResp,
     L1DPL2LoadResp {
+        space: 0,
         tid: 0,
         idx: 0,
         is_frag1: false,
@@ -223,6 +224,7 @@ macro_rules! harness {
                 let line = mk_line(seed);
                 self.sim.tick_with(|| {
                     si.call(L1DPL2StoreReq {
+                        space: 0,
                         phys_addr: line_addr,
                         size: 64,
                         data: 0,
@@ -244,6 +246,7 @@ macro_rules! harness {
                 let line = mk_line(seed);
                 self.sim.tick_with(|| {
                     si.call(L1DPL2StoreReq {
+                        space: 0,
                         phys_addr: line_addr,
                         size: 64,
                         data: 0,
@@ -285,6 +288,7 @@ macro_rules! harness {
                 let idx = self.next_idx;
                 self.next_idx += 1;
                 self.load(L1DPL2LoadReq {
+                    space: 0,
                     phys_addr: addr,
                     size,
                     idx,
@@ -471,6 +475,7 @@ fn sector_enable_selectivity() {
     h.next_idx += 1;
     let rd0 = h.rd_en();
     let r = h.load(L1DPL2LoadReq {
+        space: 0,
         phys_addr: pa + 32,
         size: 8,
         idx,
@@ -541,6 +546,7 @@ fn full_line_flush_writeback() {
     let cc = h.ctrl_in.clone();
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_FLUSH,
             line_addr: pa,
             tag: 0x77,

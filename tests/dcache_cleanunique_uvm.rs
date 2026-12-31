@@ -73,7 +73,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -104,9 +104,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(
@@ -404,7 +406,7 @@ impl Hier {
     fn load_idx(&mut self, addr: u64, idx: usize) {
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 idx,
@@ -443,6 +445,7 @@ impl Hier {
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -460,6 +463,7 @@ impl Hier {
         let c = self.store_in.clone();
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr,
                 size: 8,
                 data,
@@ -494,6 +498,7 @@ impl Hier {
         let c = self.update_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpdate {
+                space: 0,
                 line_addr: line,
                 state: st,
             })
@@ -512,6 +517,7 @@ impl Hier {
         let c = self.snoop_in.clone();
         self.sim.tick_with(|| {
             c.call(ExtSnoopReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 op,
@@ -548,6 +554,7 @@ impl Hier {
         let c = self.grant_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpgradeGrant {
+                space: 0,
                 line_addr: line,
                 granted_state: st,
                 upgrade_id,
@@ -561,6 +568,7 @@ impl Hier {
         let c = self.ad_in.clone();
         self.sim.tick_with(|| {
             c.call(MMUADWrite {
+                space: 0,
                 paddr,
                 expected_pte: expected,
                 new_pte: new,
@@ -927,6 +935,7 @@ fn maintenance_serializes_behind_held_upgrade() {
     let c = h.ctrl_in.clone();
     h.sim.tick_with(|| {
         c.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_FLUSH,
             line_addr: 0x1000,
             tag: 0x42,

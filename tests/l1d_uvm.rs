@@ -730,6 +730,7 @@ fn bank_map(spec: &[(usize, u8)]) -> [DcacheBankByte; 16] {
 
 fn load_req(addr: u64, size: u8, idx: usize) -> LoadToDCacheReq {
     LoadToDCacheReq {
+        space: 0,
         paddr: addr,
         size,
         idx,
@@ -740,6 +741,7 @@ fn load_req(addr: u64, size: u8, idx: usize) -> LoadToDCacheReq {
 }
 fn store_req(addr: u64, size: u8, data: u64, idx: usize) -> StoreToDCacheReq {
     StoreToDCacheReq {
+        space: 0,
         phys_addr: addr,
         size,
         data,
@@ -778,7 +780,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         // A. Refill install + resident hit (spec 3.4, 3.1), peek (1.16),
         //    sbuf_empty (1.17).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
         sh.op("refill");
         ctx.wait_cycles(3).await;
         check(&ctx, h.sbuf_empty.call(()), "sbuf_empty must be true with no live entry".into());
@@ -801,6 +803,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         wait_pl2_load_req(&ctx, &h, 1).await;
         check(&ctx, sh.pl2_load_req.borrow()[0].want_refill, "cacheable miss must set want_refill".into());
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 2, data: extract(&line_seed(0x2100), 0, 4), phys_addr: 0x2100, size: 4,
             cflow_hint: 2, ..L1DPL2LoadResp::default()
         }).await;
@@ -812,11 +815,12 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         wait_pl2_load_req(&ctx, &h, 2).await;
         check(&ctx, sh.pl2_load_req.borrow()[1].is_frag1, "frag1 key must be preserved to PL2".into());
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 3, is_frag1: true, data: extract(&line_seed(0x2100), 0, 4),
             phys_addr: 0x2100, size: 4, cflow_hint: 3, ..L1DPL2LoadResp::default()
         }).await;
         wait_load_resp(&ctx, &h, 3).await;
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2100, line_data: line_seed(0x2100) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2100, line_data: line_seed(0x2100) }).await;
         ctx.wait_cycles(3).await;
         expect_load(&ctx, &h, 4, false, (extract(&line_seed(0x2100), 8, 8), 0, false, DCACHE_BEAT_ZERO));
         send(&ctx, h.load_seqr.clone(), load_req(0x2108, 8, 4)).await;
@@ -824,7 +828,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         // C. Third line in set 0 evicts a clean victim, one departure
         //    notice (3.7, 2.2 tree victim after touches above).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2200, line_data: line_seed(0x2200) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2200, line_data: line_seed(0x2200) }).await;
         sh.op("refill_evict");
         let sh2 = sh.clone();
         wait_until(&ctx, "evict notify", 100, move || sh2.evict.borrow().len() >= 1).await;
@@ -855,6 +859,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2302, 4, 12)).await;
         wait_pl2_load_req(&ctx, &h, reqs_before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 12, data: 0x1122_3344, phys_addr: 0x2302, size: 4, cflow_hint: 12,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -880,7 +885,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, h.sbuf_empty.call(()), "sbuffer must empty after drain".into());
 
         // E. Bank-mapped load hit and bank-mapped store absorb (3.1).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
         ctx.wait_cycles(3).await;
         let bm = bank_map(&[(0, 0), (1, 1), (2, 2)]);
         let mut bload = load_req(0x2040, 16, 20);
@@ -927,6 +932,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             check(&ctx, !fwd.want_refill && fwd.memory_type == mem,
                 "NC/IO load must forward with want_refill=0".into());
             send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                space: 0,
                 idx, data: 0xCAFE_0000 + idx as u64, phys_addr: 0x3000, size: 4,
                 cflow_hint: idx, ..L1DPL2LoadResp::default()
             }).await;
@@ -958,6 +964,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, fwd.excl && !fwd.want_refill,
             "exclusive load must bypass resident hit to PL2, want_refill=0".into());
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 26, data: 0x99, phys_addr: 0x2040, size: 4, cflow_hint: 26, exok: true,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -981,7 +988,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         wait_store_resp(&ctx, &h, 5).await;
 
         // G. Store-port CBO clean/flush and CacheCtrl ack/evict (3.6/3.7).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x20C0, line_data: line_seed(0x20C0) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x20C0, line_data: line_seed(0x20C0) }).await;
         ctx.wait_cycles(3).await;
         for (idx, cbo, label) in [(30usize, CBO_CLEAN, "cbo_clean"), (32, CBO_FLUSH, "cbo_flush")] {
             let mut s = store_req(0x20C0, 64, 0, idx);
@@ -1010,7 +1017,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         let acks_before = sh.ack.borrow().len();
         sh.op("cbo_inval");
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2040, tag: 7 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2040, tag: 7 }).await;
         let sh2 = sh.clone();
         wait_until(&ctx, "ctrl ack", 100, move || sh2.ack.borrow().len() > acks_before).await;
         check(&ctx, sh.ack.borrow()[acks_before].tag == 7, "ack must return command tag".into());
@@ -1018,7 +1025,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             "ctrl inval of resident line must emit departure".into());
         // Clean of an absent line: ack, no departure.
         let evicts_before = sh.evict.borrow().len();
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x2FC0, tag: 8 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x2FC0, tag: 8 }).await;
         let sh2 = sh.clone();
         wait_until(&ctx, "ctrl clean ack", 100, move || sh2.ack.borrow().len() > acks_before + 1).await;
         ctx.wait_cycles(3).await;
@@ -1040,7 +1047,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let beats_before = sh.pl2_store_req.borrow().len();
         let d1 = send_async(&ctx, h.store_seqr.clone(), inval);
         let d2 = send_async(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2540, tag: 9 });
+            CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2540, tag: 9 });
         h.pl2_store_sink.borrow_mut().stall = false;
         while !d1.get() || !d2.get() {
             ctx.next_cycle().await;
@@ -1065,6 +1072,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let mut beat = DCACHE_BEAT_ZERO;
         beat[0] = 0xEE;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 50, data: 0xDEAD_BEEF, fault: 5, phys_addr: 0x2600, size: 4,
             cflow_hint: 50, beat_data: beat, ..L1DPL2LoadResp::default()
         }).await;
@@ -1072,7 +1080,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         // J. Independent PA read hit/miss (spec 1.4 second form;
         // no separate probe port exists).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2640, line_data: line_seed(0x2640) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2640, line_data: line_seed(0x2640) }).await;
         ctx.wait_cycles(3).await;
         expect_load(&ctx, &h, 51, false,
             (extract(&line_seed(0x2640), 0, 8), 0, false, DCACHE_BEAT_ZERO));
@@ -1086,6 +1094,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2680, 8, 52)).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 52, data: extract(&line_seed(0x2680), 0, 8), phys_addr: 0x2680, size: 8,
             cflow_hint: 52, ..L1DPL2LoadResp::default()
         }).await;
@@ -1109,9 +1118,9 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.op("refill_suppressed");
         let acks_before = sh.ack.borrow().len();
         let d1 = send_async(&ctx, h.refill_seqr.clone(),
-            PL2RefillPush { line_addr: 0x2740, line_data: line_seed(0x2740) });
+            PL2RefillPush { space: 0, line_addr: 0x2740, line_data: line_seed(0x2740) });
         let d2 = send_async(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2740, tag: 10 });
+            CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2740, tag: 10 });
         while !d1.get() || !d2.get() {
             ctx.next_cycle().await;
         }
@@ -1123,6 +1132,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2740, 4, 62)).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 62, data: extract(&line_seed(0x2740), 0, 4), phys_addr: 0x2740, size: 4,
             cflow_hint: 62, ..L1DPL2LoadResp::default()
         }).await;
@@ -1225,7 +1235,7 @@ fn sbuffer_order(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let drains_before = sh.pl2_store_req.borrow().len();
         let acks_before = sh.ack.borrow().len();
         let ctrl_done = send_async(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x2640, tag: 3 });
+            CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x2640, tag: 3 });
         ctx.wait_cycles(4).await;
         h.pl2_store_sink.borrow_mut().stall = false;
         let sh2 = sh.clone();
@@ -1263,6 +1273,7 @@ fn spec_nc_relay_no_sbuf_overlay(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Out
         send(&ctx, h.load_seqr.clone(), r).await;
         wait_pl2_load_req(&ctx, &h, 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 2, data: 0x1122_3344, phys_addr: 0x2000, size: 4, cflow_hint: 2,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -1527,6 +1538,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         check(&ctx, fwd.want_refill && fwd.phys_addr == la + off as u64,
                             "random miss must forward want_refill with original address".into());
                         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                            space: 0,
                             idx,
                             data: extract(&mem[&la], off, size as usize),
                             phys_addr: la + off as u64,
@@ -1583,7 +1595,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     settle!();
                     let (fd, fm) = sbuf.get(&la).copied().unwrap_or((CACHE_LINE_ZERO, 0));
                     send(&ctx, h.refill_seqr.clone(),
-                        PL2RefillPush { line_addr: la, line_data: mem[&la] }).await;
+                        PL2RefillPush { space: 0, line_addr: la, line_data: mem[&la] }).await;
                     sh.op("refill");
                     ctx.wait_cycles(3).await;
                     resident.insert(la, overlay(&mem[&la], &fd, fm));
@@ -1609,6 +1621,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     check(&ctx, !sh.pl2_load_req.borrow()[reqs_before].want_refill,
                         "NC/IO random load must not want refill".into());
                     send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                        space: 0,
                         idx,
                         data: extract(&mem[&la], off, size as usize),
                         phys_addr: la + off as u64,
@@ -1637,7 +1650,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         _ => "cbo_flush",
                     });
                     send(&ctx, h.ctrl_seqr.clone(),
-                        CacheCtrlCmd { op, line_addr: la, tag }).await;
+                        CacheCtrlCmd { space: 0, op, line_addr: la, tag }).await;
                     let sh2 = sh.clone();
                     wait_until(&ctx, "random ctrl ack", 200,
                         move || sh2.ack.borrow().len() > acks_before).await;
@@ -1680,6 +1693,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     if !hit && !full {
                         wait_pl2_load_req(&ctx, &h, reqs_before + 1).await;
                         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                            space: 0,
                             idx,
                             data: extract(&mem[&la], 0, 16),
                             phys_addr: la,
@@ -1715,7 +1729,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
     Box::pin(async move {
         let sh = h.shared.clone();
         ctx.wait_cycles(2).await;
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
         ctx.wait_cycles(3).await;
         let mut lr = 0usize;
         // L1 local hit.
@@ -1728,6 +1742,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2100, 4, 2)).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 2, data: extract(&line_seed(0x2100), 0, 4), phys_addr: 0x2100, size: 4,
             cflow_hint: 2, ..L1DPL2LoadResp::default()
         }).await;
@@ -1741,6 +1756,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             send(&ctx, h.load_seqr.clone(), r).await;
             wait_pl2_load_req(&ctx, &h, before + 1).await;
             send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                space: 0,
                 idx, data: 0xDEAD, fault, phys_addr: 0x3000, size: 4,
                 cflow_hint: idx, ..L1DPL2LoadResp::default()
             }).await;
@@ -1754,6 +1770,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), r).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 5, data: 0xCAFE, phys_addr: 0x3004, size: 4, cflow_hint: 5,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -1767,6 +1784,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2200, 4, 7)).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 7, data: 0xBEEF, fault: 9, phys_addr: 0x2200, size: 4,
             cflow_hint: 7, ..L1DPL2LoadResp::default()
         }).await;
@@ -1786,6 +1804,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), r).await;
         wait_pl2_load_req(&ctx, &h, before + 1).await;
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 10, data: 0xF00D, phys_addr: 0x3008, size: 4, cflow_hint: 10,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -1807,6 +1826,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 "exclusive mapped load must forward excl + bank_map, want_refill=0 (1.8)".into());
         }
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 11, data: 0xA0, phys_addr: 0x2000, size: 16, cflow_hint: 11,
             beat_data: beat, bank_map: bm, use_bank_map: true, exok: true,
             ..L1DPL2LoadResp::default()
@@ -2001,6 +2021,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         if !serviced.contains(&r.idx) {
                             if let Some(&(_, la)) = pending_pl2.iter().find(|(i, _)| *i == r.idx) {
                                 send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                                    space: 0,
                                     idx: r.idx, data: extract(&mem[&la], 0, 8), phys_addr: la,
                                     size: 8, cflow_hint: r.idx, ..L1DPL2LoadResp::default()
                                 }).await;
@@ -2039,6 +2060,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         expect_load(&ctx, &h, idx, false, (expected, 0, false, DCACHE_BEAT_ZERO));
                     }
                     do_load!(load_req(la + off as u64, size, idx), L1DPL2LoadResp {
+                        space: 0,
                         idx, data: extract(&mem[&la], off, size as usize), fault,
                         phys_addr: la + off as u64, size, cflow_hint: idx,
                         ..L1DPL2LoadResp::default()
@@ -2072,7 +2094,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     settle!();
                     let (fd, fm) = sbuf.get(&la).copied().unwrap_or((CACHE_LINE_ZERO, 0));
                     send(&ctx, h.refill_seqr.clone(),
-                        PL2RefillPush { line_addr: la, line_data: mem[&la] }).await;
+                        PL2RefillPush { space: 0, line_addr: la, line_data: mem[&la] }).await;
                     sh.op("refill");
                     ctx.wait_cycles(4).await;
                     apply_observed!();
@@ -2097,6 +2119,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     }
                     sh.op(if excl { "load_excl" } else if r.memory_type == MEM_TYPE_NC { "load_nc" } else { "load_io" });
                     do_load!(r, L1DPL2LoadResp {
+                        space: 0,
                         idx, data: extract(&mem[&la], off, size as usize), fault, exok,
                         phys_addr: la + off as u64, size, cflow_hint: idx,
                         ..L1DPL2LoadResp::default()
@@ -2147,7 +2170,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     let evicts_before = sh.evict.borrow().len();
                     h.ack_sink.borrow_mut().stall = true;
                     let acks_before = sh.ack.borrow().len();
-                    send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op, line_addr: la, tag }).await;
+                    send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op, line_addr: la, tag }).await;
                     ctx.wait_cycles(5).await;
                     check(&ctx, sh.ack.borrow().len() == acks_before,
                         "stalled ack sink must see no ack transfer".into());
@@ -2182,6 +2205,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         (extract(&base, 0, 8), 0, false, DCACHE_BEAT_ZERO));
                     sh.op(if hit { "load_hit" } else { "load_miss" });
                     do_load!(load_req(la, 8, idx), L1DPL2LoadResp {
+                        space: 0,
                         idx, data: extract(&mem[&la], 0, 8), phys_addr: la, size: 8,
                         cflow_hint: idx, ..L1DPL2LoadResp::default()
                     });
@@ -2204,6 +2228,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         (extract(&fresh, 0, 16), 0, false, beat_of(&fresh, &bm)));
                     sh.op("load_bankmap");
                     do_load!(r, L1DPL2LoadResp {
+                        space: 0,
                         idx, data: extract(&mem[&la], 0, 16), phys_addr: la, size: 16,
                         cflow_hint: idx, beat_data: beat_of(&mem[&la], &bm),
                         bank_map: bm, use_bank_map: true, ..L1DPL2LoadResp::default()
@@ -2216,7 +2241,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     match rng.range_u64(0, 4) {
                         0 => {
                             send(&ctx, h.refill_seqr.clone(),
-                                PL2RefillPush { line_addr: la, line_data: mem[&la] }).await;
+                                PL2RefillPush { space: 0, line_addr: la, line_data: mem[&la] }).await;
                             ctx.wait_cycles(4).await;
                             apply_observed!();
                             resident.insert(la, mem[&la]);
@@ -2263,6 +2288,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                             h.pl2_load_sink.borrow_mut().stall = false;
                             wait_pl2_load_req(&ctx, &h, before + 1).await;
                             send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                                space: 0,
                                 idx, data: extract(&mem[&miss_la], 0, 4), phys_addr: miss_la,
                                 size: 4, cflow_hint: idx, ..L1DPL2LoadResp::default()
                             }).await;
@@ -2287,6 +2313,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                             ctx.wait_cycles(6).await;
                             if sh.pl2_load_req.borrow().len() > reqs_before {
                                 send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+                                    space: 0,
                                     idx, data: extract(&mem[&la], 0, 8), phys_addr: la,
                                     size: 8, cflow_hint: idx,
                                     ..L1DPL2LoadResp::default()
@@ -2302,7 +2329,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         _ => {
                             // Evict sink stall across a flush departure.
                             send(&ctx, h.refill_seqr.clone(),
-                                PL2RefillPush { line_addr: la, line_data: mem[&la] }).await;
+                                PL2RefillPush { space: 0, line_addr: la, line_data: mem[&la] }).await;
                             ctx.wait_cycles(4).await;
                             apply_observed!();
                             resident.insert(la, mem[&la]);
@@ -2311,7 +2338,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                             let acks_before = sh.ack.borrow().len();
                             let evicts_before = sh.evict.borrow().len();
                             send(&ctx, h.ctrl_seqr.clone(),
-                                CacheCtrlCmd { op: CBO_FLUSH, line_addr: la, tag }).await;
+                                CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: la, tag }).await;
                             let sh2 = sh.clone();
                             wait_until(&ctx, "breadth flush ack", 200,
                                 move || sh2.ack.borrow().len() > acks_before).await;
@@ -2363,7 +2390,7 @@ fn stall_stability(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
     Box::pin(async move {
         let sh = h.shared.clone();
         ctx.wait_cycles(2).await;
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2000, line_data: line_seed(0x2000) }).await;
         ctx.wait_cycles(3).await;
         // Two hit loads queued behind a stalled load-resp sink.
         h.load_resp_sink.borrow_mut().stall = true;
@@ -2381,7 +2408,7 @@ fn stall_stability(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // Ack + departure queued behind stalled sinks: exactly one each.
         h.ack_sink.borrow_mut().stall = true;
         h.evict_sink.borrow_mut().stall = true;
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2000, tag: 42 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2000, tag: 42 }).await;
         ctx.wait_cycles(8).await;
         check(&ctx, sh.ack.borrow().is_empty() && sh.evict.borrow().is_empty(),
             "no ack/departure transfer under stall".into());
@@ -2394,15 +2421,15 @@ fn stall_stability(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, sh.ack.borrow()[0].tag == 42 && sh.evict.borrow()[0].line_addr == 0x2000,
             "ack/departure payload must survive stall".into());
         // Absent-line flush: ack exactly once, no departure (3.7).
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2000, tag: 43 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2000, tag: 43 }).await;
         let sh2 = sh.clone();
         wait_until(&ctx, "absent flush ack", 100, move || sh2.ack.borrow().len() >= 2).await;
         ctx.wait_cycles(6).await;
         check(&ctx, sh.evict.borrow().len() == 1, "absent line must not depart twice".into());
         // Refresh causes no departure (3.7).
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
         ctx.wait_cycles(3).await;
-        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
+        send(&ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: 0x2040, line_data: line_seed(0x2040) }).await;
         ctx.wait_cycles(6).await;
         check(&ctx, sh.evict.borrow().len() == 1, "refresh must cause no departure".into());
         // Drain payload stability: two absorbed entries, oldest first,
@@ -2456,6 +2483,7 @@ fn reset_initial(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         wait_pl2_load_req(&ctx, &h, 1).await;
         check(&ctx, sh.pl2_load_req.borrow()[0].want_refill, "first load after reset must miss".into());
         send(&ctx, h.pl2_load_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 1, data: extract(&line_seed(0x2000), 0, 4), phys_addr: 0x2000, size: 4,
             cflow_hint: 1, ..L1DPL2LoadResp::default()
         }).await;
@@ -2658,7 +2686,7 @@ fn v3_reset_clears_state_mid_traffic() {
          load_resp_tap, pl2_load_tap, ack_tap, evict_tap,
          _lrs, _srs, pl2_store_sink) = mini_env!(Dut);
     pl2_store_sink.borrow_mut().stall = true;
-    sim.tick_with(|| refill_in.call(PL2RefillPush { line_addr: 0x2000, line_data: line_seed(0x2000) }));
+    sim.tick_with(|| refill_in.call(PL2RefillPush { space: 0, line_addr: 0x2000, line_data: line_seed(0x2000) }));
     for _ in 0..3 { sim.tick(); }
     sim.tick_with(|| store_in.call(store_req(0x2100, 4, 0x1234, 1)));
     for _ in 0..3 { sim.tick(); }
@@ -2697,9 +2725,9 @@ fn v3_default_geometry_smoke() {
     assert!(sbuf_empty.call(()));
     // Fill one line in set 0 and one aliasing set-0 line; both
     // resident in an 8-way set (no departure).
-    sim.tick_with(|| refill_in.call(PL2RefillPush { line_addr: 0x1_0000, line_data: line_seed(0x1_0000) }));
+    sim.tick_with(|| refill_in.call(PL2RefillPush { space: 0, line_addr: 0x1_0000, line_data: line_seed(0x1_0000) }));
     for _ in 0..3 { sim.tick(); }
-    sim.tick_with(|| refill_in.call(PL2RefillPush { line_addr: 0x2_0000, line_data: line_seed(0x2_0000) }));
+    sim.tick_with(|| refill_in.call(PL2RefillPush { space: 0, line_addr: 0x2_0000, line_data: line_seed(0x2_0000) }));
     for _ in 0..4 { sim.tick(); }
     assert!(evict_tap.try_recv().is_none(), "8-way set must hold both lines");
     sim.tick_with(|| load_in.call(load_req(0x1_0000, 8, 1)));
@@ -2715,7 +2743,7 @@ fn v3_default_geometry_smoke() {
     sim.tick_with(|| store_in.call(store_req(0x1_0040, 4, 0x99, 2)));
     for _ in 0..8 { sim.tick(); }
     assert!(sbuf_empty.call(()), "default-geometry Sbuffer drains");
-    sim.tick_with(|| ctrl_in.call(CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x1_0000, tag: 5 }));
+    sim.tick_with(|| ctrl_in.call(CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x1_0000, tag: 5 }));
     let (mut ack, mut evict) = (None, None);
     for _ in 0..8 {
         sim.tick();

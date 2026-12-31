@@ -19,7 +19,7 @@ type DUT = PL2CacheCL<4, 2, 4, 4, 4, 2, 4, 2, 4, 16, 2, 2, 1, 1, 1>;
 struct LoadRespSink {
     #[state(default = false)]
     pub stall: bool,
-    #[state(default = [L1DPL2LoadResp {tid: 0,  idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, phys_addr: 0, size: 0, beat_data: DCACHE_BEAT_ZERO, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, exok: false }; 64])]
+    #[state(default = [L1DPL2LoadResp { space: 0,tid: 0,  idx: 0, is_frag1: false, data: 0, fault: 0, cflow_hint: 0, phys_addr: 0, size: 0, beat_data: DCACHE_BEAT_ZERO, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, exok: false }; 64])]
     pub items: [L1DPL2LoadResp; 64],
     #[state(default = 0)]
     pub len: usize,
@@ -258,7 +258,7 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
 
     // Two same-line loads in one cycle -> coalesce into 1 MSHR, 1 memory read!
     h.sim.tick_with(|| {
-        li.call(L1DPL2LoadReq {tid: 0, order: 0,
+        li.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x1000,
             size: 4,
             idx: 1,
@@ -270,7 +270,7 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
             use_bank_map: false,
             excl: false,
         });
-        li.call(L1DPL2LoadReq {tid: 0, order: 0,
+        li.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x1004,
             size: 4,
             idx: 2,
@@ -320,7 +320,7 @@ fn test_load_miss_coalesce_fill_push_and_l2_hit_latency() {
 
     // Subsequent hit with want_refill=true -> refresh push + response at L2_LAT, zero mem traffic!
     h.sim.tick_with(|| {
-        li.call(L1DPL2LoadReq {tid: 0, order: 0,
+        li.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x1008,
             size: 4,
             idx: 3,
@@ -355,6 +355,7 @@ fn test_adr0045_drain_writes_full_overwrite_dirty_flush_and_wb() {
     let line = mk_line(0x80);
     h.sim.tick_with(|| {
         si.call(L1DPL2StoreReq {
+            space: 0,
             phys_addr: 0x2000,
             size: CACHE_BLK_SIZE as u8,
             data: 0,
@@ -379,6 +380,7 @@ fn test_adr0045_drain_writes_full_overwrite_dirty_flush_and_wb() {
     let mr = h.mem_resp_in.clone();
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_FLUSH,
             line_addr: 0x2000,
             tag: 0x55,
@@ -415,7 +417,7 @@ fn test_nc_oneshot_fault_propagation_seed_and_fst_trace() {
 
     // NC load -> 1 access-sized memory req, no push, error propagates as fault=1.
     h.sim.tick_with(|| {
-        li.call(L1DPL2LoadReq {tid: 0, order: 0,
+        li.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x3004,
             size: 4,
             idx: 9,
@@ -462,7 +464,7 @@ fn test_nc_oneshot_fault_propagation_seed_and_fst_trace() {
 
 
 fn load_req(addr: u64, size: u8, idx: usize, mem: u8) -> L1DPL2LoadReq {
-    L1DPL2LoadReq {tid: 0, order: 0,
+    L1DPL2LoadReq { space: 0,tid: 0, order: 0,
         phys_addr: addr,
         size,
         idx,
@@ -484,6 +486,7 @@ fn bank_load_req(
     bm: [DcacheBankByte; 16],
 ) -> L1DPL2LoadReq {
     L1DPL2LoadReq {
+        space: 0,
         bank_map: bm,
         use_bank_map: true,
         ..load_req(addr, size, idx, mem)
@@ -501,6 +504,7 @@ fn store_req(
     line: CacheLineBytes,
 ) -> L1DPL2StoreReq {
     L1DPL2StoreReq {
+        space: 0,
         phys_addr: addr,
         size,
         data,
@@ -916,7 +920,7 @@ fn test_maintenance_ack_completion_and_mshr_serialization() {
         }
         h.sim.tick();
     }
-    h.sim.tick_with(|| cc.call(CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x6000, tag: 0x66 }));
+    h.sim.tick_with(|| cc.call(CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x6000, tag: 0x66 }));
     for _ in 0..4 {
         h.sim.tick();
     }

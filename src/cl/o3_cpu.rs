@@ -77,8 +77,9 @@ use crate::cl::pl2_cache::{
 use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
-    pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireDvmResp, WireError, WireSnoopResp,
-    WireTxnDone, WireTxnReq, PA_BITS, SNP_OP_DVM, WIRE_TXN_DONE_EMPTY, WIRE_TXN_REQ_EMPTY,
+    pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireCritBeat, WireDvmResp, WireError,
+    WireSnoopResp, WireTxnDone, WireTxnReq, PA_BITS, SNP_OP_DVM, WIRE_CRIT_BEAT_EMPTY,
+    WIRE_TXN_DONE_EMPTY, WIRE_TXN_REQ_EMPTY,
 };
 use crate::cl::tlbi_controller::{TidSinkCL, TlbiControllerCL};
 use crate::cl::types::{
@@ -100,7 +101,7 @@ use ratchet::{
 
 pub const BRIDGE_Q: usize = 16;
 
-const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order: 0,
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq { space: 0,tid: 0, order: 0,
     paddr: 0,
     size: 0,
     idx: 0,
@@ -112,7 +113,7 @@ const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order
     excl: false,
 };
 
-const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {tid: 0, order: 0,
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq { space: 0,tid: 0, order: 0,
     phys_addr: 0,
     size: 0,
     data: 0,
@@ -224,7 +225,7 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     #[state(default = 0)]
     st_st_comp_count: usize,
 
-    #[state(default = [L1DPL2LoadResp {tid: 0,
+    #[state(default = [L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -658,7 +659,9 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
             if st.memory_type == MEM_TYPE_CACHEABLE
                 && !st.excl
                 && (st.cbo_type == CBO_NONE || st.cbo_type == CBO_ZERO)
-                && (st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1)) == la
+                && ((st.phys_addr & !(CACHE_BLK_SIZE as u64 - 1))
+                    | ((st.space as u64 & 1) << 63))
+                    == la
             {
                 if st.use_bank_map {
                     let mut n = 0usize;
@@ -806,6 +809,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
                 break;
             }
             self.lsq_snoop_inv.call(EvictNotify {
+                space: ev.space,
                 line_addr: ev.line_addr,
                 snoop_id: ev.snoop_id,
             });
@@ -1305,13 +1309,13 @@ pub const PF_FB_LOG_DEPTH: usize = 16;
 
 #[cl_component]
 pub struct PrefetchPortCL<const ENABLE: bool = true> {
-    #[state(default = [PrefetchReq { line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_IPF_DEPTH])]
+    #[state(default = [PrefetchReq { space: 0, line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_IPF_DEPTH])]
     st_ipf: [PrefetchReq; PF_PORT_IPF_DEPTH],
     #[state(default = 0)]
     st_ipf_head: usize,
     #[state(default = 0)]
     pub st_ipf_count: usize,
-    #[state(default = [PrefetchReq { line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_DPF_DEPTH])]
+    #[state(default = [PrefetchReq { space: 0, line_addr: 0, destination: 0, attributes: 0, source_id: 0, epoch: 0 }; PF_PORT_DPF_DEPTH])]
     st_dpf: [PrefetchReq; PF_PORT_DPF_DEPTH],
     #[state(default = 0)]
     st_dpf_head: usize,
@@ -1462,7 +1466,8 @@ const EXT_DVM_RESP_EMPTY: ExtDvmResp = ExtDvmResp { dvm_id: 0, op: 0 };
 /// link-credit gating, and RX credit-return pulses leave on
 /// the per-channel credit callers (the platform drives
 /// LCRDV). Outbound transactions issue on TXREQ: the PL2
-/// permission-upgrade seam becomes one CleanUnique per
+/// permission-upgrade seam becomes one CleanUnique (or
+/// MakeUnique for a full-overwrite held write) per
 /// accepted request whose completion returns exactly one
 /// grant echoing `upgrade_id`, with `granted_state` folded
 /// from the Resp state and PassDirty (an error completion
@@ -1552,6 +1557,8 @@ struct SnoopPortDelta {
     demand_req: WireTxnReq,
     done_valid: bool,
     done: WireTxnDone,
+    crit_valid: bool,
+    crit: WireCritBeat,
     grant_valid: bool,
     grant: PermUpgradeGrant,
     update_valid: bool,
@@ -1689,6 +1696,10 @@ pub struct SnoopPortCL {
     #[state(default = WIRE_TXN_DONE_EMPTY)]
     st_done: WireTxnDone,
     #[state(default = false)]
+    st_crit_valid: bool,
+    #[state(default = WIRE_CRIT_BEAT_EMPTY)]
+    st_crit: WireCritBeat,
+    #[state(default = false)]
     st_grant_valid: bool,
     #[state(default = PERM_UPGRADE_GRANT_EMPTY)]
     st_grant: PermUpgradeGrant,
@@ -1793,6 +1804,10 @@ pub struct SnoopPortCL {
     /// exactly once per accepted demand request.
     #[caller]
     pub demand_txn_done_out: Caller<WireTxnDone, ()>,
+    /// Critical-data bypass beat into PL2 (spec 3.4), ahead
+    /// of the demand completion; held while PL2 backpressures.
+    #[caller]
+    pub demand_crit_out: Caller<WireCritBeat, ()>,
     /// Link state at each change (5.1): `Deactivating` on an
     /// accepted deactivate request that must drain, `Down`
     /// when deactivation completes, `Active` on activation.
@@ -1946,6 +1961,8 @@ impl SnoopPortCL {
             demand_req: self.st_demand_req,
             done_valid: self.st_done_valid,
             done: self.st_done,
+            crit_valid: self.st_crit_valid,
+            crit: self.st_crit,
             grant_valid: self.st_grant_valid,
             grant: self.st_grant,
             update_valid: self.st_update_valid,
@@ -2200,6 +2217,7 @@ impl SnoopPortCL {
                 }
                 Ok(req) => {
                     delta.wire_req = ExtSnoopReq {
+                        space: req.space,
                         line_addr: req.line_addr,
                         snoop_id: req.snoop_id,
                         op: req.op,
@@ -2245,7 +2263,12 @@ impl SnoopPortCL {
             let (w, r) = pure::ChiSnoopWire::issue_txn_step(
                 wire,
                 WireTxnReq {
-                    op: ChiReqOp::CleanUnique,
+                    space: delta.perm_req.space,
+                    op: if delta.perm_req.make_unique {
+                        ChiReqOp::MakeUnique
+                    } else {
+                        ChiReqOp::CleanUnique
+                    },
                     line_addr: delta.perm_req.line_addr & ((1u64 << PA_BITS) - 1),
                     data: [0; 64],
                     exp_comp_ack: false,
@@ -2274,6 +2297,7 @@ impl SnoopPortCL {
                         delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
                         delta.last_wire_error = pure::wire_error_code(e);
                         delta.grant = PermUpgradeGrant {
+                            space: delta.perm_req.space,
                             line_addr: delta.perm_req.line_addr & ((1u64 << PA_BITS) - 1),
                             granted_state: CohState::Invalid,
                             upgrade_id: delta.perm_req.upgrade_id,
@@ -2308,6 +2332,7 @@ impl SnoopPortCL {
                         delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
                         delta.last_wire_error = pure::wire_error_code(e);
                         delta.done = WireTxnDone {
+                            space: demand_req.space,
                             txn_id: 0,
                             upgrade_id: 0,
                             owner_id: demand_req.owner_id,
@@ -2351,6 +2376,23 @@ impl SnoopPortCL {
                     delta.last_wire_error = pure::wire_error_code(e);
                     delta.txn_req_valid = false;
                 }
+            }
+        }
+        // Critical-beat drain, one per cycle into the held
+        // stash (spec 3.4): a partial fill with a final
+        // verdict forwards to PL2 ahead of its completion,
+        // with PassDirty folded into the state as for a
+        // completion. Backpressure holds the stash; the
+        // adapter queue holds the rest.
+        if !delta.crit_valid {
+            let (w, crit) = pure::ChiSnoopWire::pop_crit_step(wire);
+            wire = w;
+            if let Some(mut crit) = crit {
+                if crit.state == CohState::SharedClean && crit.dirty_transfer {
+                    crit.state = CohState::SharedDirty;
+                }
+                delta.crit = crit;
+                delta.crit_valid = true;
             }
         }
         // Exactly-once completion drain, one per cycle: the
@@ -2410,6 +2452,7 @@ impl SnoopPortCL {
                     // The one grant owed to this request,
                     // echoing its identity exactly once.
                     delta.grant = PermUpgradeGrant {
+                        space: done.space,
                         line_addr: done.line_addr,
                         granted_state: if failed {
                             CohState::Invalid
@@ -2428,6 +2471,7 @@ impl SnoopPortCL {
                     }
                     if final_state != CohState::Invalid && !failed {
                         delta.update = PermUpdate {
+                            space: done.space,
                             line_addr: done.line_addr,
                             state: final_state,
                         };
@@ -2447,6 +2491,10 @@ impl SnoopPortCL {
         if delta.done_valid && self.demand_txn_done_out.rdy() {
             self.demand_txn_done_out.call(delta.done);
             delta.done_valid = false;
+        }
+        if delta.crit_valid && self.demand_crit_out.rdy() {
+            self.demand_crit_out.call(delta.crit);
+            delta.crit_valid = false;
         }
         // One DVM part per cycle into PL2 while its intake
         // is ready; backpressure holds the part in the queue.
@@ -2599,6 +2647,8 @@ impl SnoopPortCL {
             self.st_demand_req = delta.demand_req;
             self.st_done_valid = delta.done_valid;
             self.st_done = delta.done;
+            self.st_crit_valid = delta.crit_valid;
+            self.st_crit = delta.crit;
             self.st_grant_valid = delta.grant_valid;
             self.st_grant = delta.grant;
             self.st_update_valid = delta.update_valid;
@@ -3875,6 +3925,7 @@ impl<
             bind(&mut sp.perm_update_out, &pl2, Pl2T::perm_update_req_ref());
             // Demand completion into PL2 by owner identity.
             bind(&mut sp.demand_txn_done_out, &pl2, Pl2T::chi_txn_done_ref());
+            bind(&mut sp.demand_crit_out, &pl2, Pl2T::chi_crit_beat_ref());
             // Platform NC endpoint map into PL2 (default
             // empty; ranges install only while NC is idle).
             bind(&mut sp.endpoint_cfg_out, &pl2, Pl2T::endpoint_cfg_in_ref());

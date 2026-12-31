@@ -1126,7 +1126,9 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 1. Forward E1 snoop_inv into LsqV2ParentCL.
         for ev in self.pending_snoop.iter() {
-            let _ = self.v2_snoop.try_call(ev.line_addr);
+            let _ = self
+                .v2_snoop
+                .try_call(ev.line_addr | ((ev.space as u64 & 1) << 63));
         }
 
         // TLBI notice mirrors into the parent; the sync
@@ -1610,7 +1612,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             } else {
                 (sr.phys_addr, 0u64)
             };
-            self.dcache_store_pa_req.call(StoreToDCacheReq {tid: sr.tid, order: sr_order,
+            self.dcache_store_pa_req.call(StoreToDCacheReq { space: 0,tid: sr.tid, order: sr_order,
                 phys_addr: exact_pa,
                 size: sr.size,
                 data: scalar_data,
@@ -1648,7 +1650,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             } else {
                 0
             };
-            self.dcache_load_req.call(LoadToDCacheReq {tid: lr.tid, order: lr_order,
+            self.dcache_load_req.call(LoadToDCacheReq { space: 0,tid: lr.tid, order: lr_order,
                 paddr: lr.paddr,
                 size: if lr.size > 0 { lr.size } else { 16 },
                 idx: V2_DC_IDX_BIT | (lr.idx & 0x7FFF),

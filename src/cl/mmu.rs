@@ -3648,6 +3648,7 @@ impl<
             if walkers[wi].active && walkers[wi].ad_pending {
                 if self.mmu_pl2_ad_write.rdy() {
                     self.mmu_pl2_ad_write.call(MMUADWrite {
+                        space: 0,
                         paddr: walkers[wi].leaf_pte_paddr,
                         expected_pte: walkers[wi].leaf_pte,
                         new_pte: walkers[wi].leaf_new_pte,
@@ -4224,6 +4225,7 @@ impl<
                 if w.ad_reread {
                     if self.mmu_pl2_req.rdy() {
                         self.mmu_pl2_req.call(MMUPL2Req {
+                            space: 0,
                             paddr: w.leaf_pte_paddr,
                             size: 8,
                             id: wi,
@@ -4416,6 +4418,7 @@ impl<
                         let idx = addr.wrapping_shr(shift) & 0x1FF;
                         let pte_pa = w.ptbase.wrapping_add(idx.wrapping_mul(8));
                         self.mmu_pl2_req.call(MMUPL2Req {
+                            space: 0,
                             paddr: pte_pa,
                             size: 8,
                             id: wi,

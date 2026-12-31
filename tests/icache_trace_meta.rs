@@ -91,7 +91,7 @@ fn check_only_no_data_read_or_miss_alloc_mask_or_and_aliases() {
     sim.tick();
     assert!(ic.borrow().held_valid && ic.borrow().held_ref_usable);
 
-    ic.borrow_mut().ic_inv_req(IcInvReq { line_addr: 0x8000_1000, snoop_id: 42 });
+    ic.borrow_mut().ic_inv_req(IcInvReq { space: 0, line_addr: 0x8000_1000, snoop_id: 42 });
     sim.tick();
     assert!(!ic.borrow().lines[3][1].valid);
     assert!(!ic.borrow().lines[19][0].valid);
@@ -117,7 +117,7 @@ fn generation_wrap_signals_directory_invalidation_and_same_edge_inv_blocks_insta
 
     // Concurrent install + ic_inv_req for the same physical line: invalidation wins!
     ic.borrow_mut().install_line(ICacheMetaInstallReq { set: 0, way: 0, paddr_line: 0x9000 });
-    ic.borrow_mut().ic_inv_req(IcInvReq { line_addr: 0x9000, snoop_id: 7 });
+    ic.borrow_mut().ic_inv_req(IcInvReq { space: 0, line_addr: 0x9000, snoop_id: 7 });
     sim.tick();
     assert!(!ic.borrow().lines[0][0].valid);
     assert_eq!(ic.borrow().last_inv_ack.unwrap().snoop_id, 7);

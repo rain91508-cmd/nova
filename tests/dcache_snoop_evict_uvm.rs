@@ -75,7 +75,7 @@ sink!(ReleaseAckSink, ReleaseAck);
 /// events that carry a snoop identity (PL2 spec 1.2).
 #[cl_component]
 struct ReleaseSink {
-    #[state(default = [ReleaseEvent { line_addr: 0, snoop_id: 0 }; 16])]
+    #[state(default = [ReleaseEvent { space: 0, line_addr: 0, snoop_id: 0 }; 16])]
     pub items: [ReleaseEvent; 16],
     #[state(default = 0)]
     pub len: usize,
@@ -352,6 +352,7 @@ impl Rig {
         self.tick_call(
             &c,
             PL2RefillPush {
+                space: 0,
                 line_addr: line,
                 line_data: line_seed(line),
             },
@@ -363,6 +364,7 @@ impl Rig {
         self.tick_call(
             &c,
             SnoopInvReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 event,
@@ -374,6 +376,7 @@ impl Rig {
         self.tick_call(
             &c,
             SnoopInvReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 event: true,
@@ -385,6 +388,7 @@ impl Rig {
         self.tick_call(
             &c,
             LoadToDCacheReq {
+                space: 0,
                 paddr: addr,
                 size: 8,
                 idx,
@@ -481,11 +485,13 @@ fn same_cycle_inval_and_snoop_one_notice() {
     let sn = h.snoop_in.clone();
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x2000,
             tag: 0x21,
         });
         sn.call(SnoopInvReq {
+            space: 0,
             line_addr: 0x2000,
             snoop_id: 9,
             event: true,
@@ -529,10 +535,12 @@ fn refill_replacement_and_snoop_share_notice() {
     let sn = h.snoop_in.clone();
     h.sim.tick_with(|| {
         rf.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2200,
             line_data: line_seed(0x2200),
         });
         sn.call(SnoopInvReq {
+            space: 0,
             line_addr: 0x2100,
             snoop_id: 11,
             event: true,
@@ -606,6 +614,7 @@ fn store_response_stall_does_not_block_load_response() {
     h.tick_call(
         &st,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 4,
             data: 0x77,
@@ -718,6 +727,7 @@ fn cachectrl_exactly_one_release_event() {
     }
     sim.tick_with(|| {
         refill_in.call(PL2RefillPush {
+            space: 0,
             line_addr: 0x2000,
             line_data: line_seed(0x2000),
         })
@@ -728,6 +738,7 @@ fn cachectrl_exactly_one_release_event() {
     // Resident snoop: departure notice is the one release event.
     sim.tick_with(|| {
         snoop_in.call(SnoopInvReq {
+            space: 0,
             line_addr: 0x2000,
             snoop_id: 21,
             event: true,
@@ -749,6 +760,7 @@ fn cachectrl_exactly_one_release_event() {
     // its acceptance acknowledgment returns toward PL2.
     sim.tick_with(|| {
         snoop_in.call(SnoopInvReq {
+            space: 0,
             line_addr: 0x2400,
             snoop_id: 22,
             event: true,
@@ -762,6 +774,7 @@ fn cachectrl_exactly_one_release_event() {
     assert_eq!(release_sink.borrow().len, 1, "L1D supplies no absent event");
     sim.tick_with(|| {
         release_in.call(ReleaseEvent {
+            space: 0,
             line_addr: 0x2400,
             snoop_id: 22,
         })
@@ -828,6 +841,7 @@ fn paired_and_independent_load_resp_share_width_r() {
     h.tick_call(
         &cont,
         PairedLoadContinuation {
+            space: 0,
             lane: 0, tid: 0, cflow_hint: 19, pa_valid: true,
             paddr: 0x2000, memory_type: MEM_TYPE_CACHEABLE,
         },
@@ -853,6 +867,7 @@ fn paired_and_independent_load_resp_share_width_r() {
     h.tick_call(
         &cont,
         PairedLoadContinuation {
+            space: 0,
             lane: 0, tid: 0, cflow_hint: 20, pa_valid: true,
             paddr: 0x2000, memory_type: MEM_TYPE_CACHEABLE,
         },
@@ -887,6 +902,7 @@ fn pl2_load_resp_intake_width_r() {
     h.sim.tick_with(|| {
         for (idx, data) in [(30usize, 0xaaaa_u64), (31, 0xbbbb)] {
             inp.call(L1DPL2LoadResp {
+                space: 0,
                 tid: 0,
                 idx,
                 is_frag1: false,
@@ -926,6 +942,7 @@ fn load_stall_does_not_block_store_response() {
     h.tick_call(
         &c,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 8,
             data: 0x1234,

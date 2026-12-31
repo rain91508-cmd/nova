@@ -96,6 +96,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
 }
 fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -306,6 +307,7 @@ impl L1 {
         self.tick_call(
             &c,
             PL2RefillPush {
+                space: 0,
                 line_addr: line,
                 line_data: line_seed(line),
             },
@@ -374,6 +376,7 @@ impl L1 {
         self.tick_call(
             &c,
             StoreToDCacheReq {
+                space: 0,
                 phys_addr: addr,
                 size,
                 data,
@@ -423,6 +426,7 @@ fn fo4_fast_overlay_rank2_and_rank1_at_c4() {
     let tc = h.tick_call(
         &c,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2002,
             size: 4,
             data: 0xAABB_CCDD,
@@ -473,6 +477,7 @@ fn fo4_recovery_overlay_maintenance_and_rank1_at_c5() {
     let tc = h.tick_call(
         &c,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2002,
             size: 2,
             data: 0xCAFE,
@@ -488,6 +493,7 @@ fn fo4_recovery_overlay_maintenance_and_rank1_at_c5() {
     let tc = h.tick_call(
         &c,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2004,
             size: 2,
             data: 0xF00D,
@@ -707,6 +713,7 @@ fn fo4_mapped_beat_overlay_rank1() {
     let tc = h.tick_call(
         &c,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2014,
             size: 1,
             data: 0x5A,
@@ -756,6 +763,7 @@ fn fo4_fast_store_absorbed_at_c2_and_c3_reaches_c4() {
         let tc = h.tick_call(
             &c,
             StoreToDCacheReq {
+                space: 0,
                 phys_addr: 0x2000,
                 size: 4,
                 data: 0x1122_3344,

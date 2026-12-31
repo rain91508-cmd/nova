@@ -588,6 +588,7 @@ fn prologue(lane: usize, tid: usize, idx: usize, cflow: usize, vaddr: u64, size:
 }
 fn continuation(p: &PairedLoadPrologue, paddr: u64, memory_type: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -638,7 +639,7 @@ async fn wait_resp(ctx: &Ctx, h: &Handles, p: &PairedLoadPrologue) {
     wait_until(ctx, "paired resp", 200, move || sh.resp_of(key).is_some()).await;
 }
 async fn refill(ctx: &Ctx, h: &Handles, line: u64) {
-    send(ctx, h.refill_seqr.clone(), PL2RefillPush { line_addr: line, line_data: line_seed(line) }).await;
+    send(ctx, h.refill_seqr.clone(), PL2RefillPush { space: 0, line_addr: line, line_data: line_seed(line) }).await;
     ctx.wait_cycles(3).await;
 }
 /// Cycle-delta checks against the monitor timestamps (spec 4.2).
@@ -704,6 +705,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.outcome("nc_no_demand");
         sh.prediction("none", "cancel_slow");
         let mut nc_load = LoadToDCacheReq {
+            space: 0,
             paddr: 0x5000, size: 4, idx: 900, memory_type: MEM_TYPE_NC, cflow_hint: 900,
             ..LoadToDCacheReq::default()
         };
@@ -714,6 +716,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, !sh.pl2_load_log.borrow()[0].1.want_refill,
             "independent NC read forwards want_refill=0 (3.1)".into());
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 900, data: 0xCAFE, phys_addr: 0x5000, size: 4, cflow_hint: 900,
             ..L1DPL2LoadResp::default()
         }).await;
@@ -739,6 +742,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 format!("miss demand must issue at C2 with want_refill, got {req:?} c0 {c0}"));
         }
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 12, data: extract(&line_seed(0x4040), 0, 4), phys_addr: 0x4040, size: 4,
             cflow_hint: 3, ..L1DPL2LoadResp::default()
         }).await;
@@ -799,7 +803,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.prediction("multi", "hit_slow");
         // Invalidating A clears way-0 prediction validity; the
         // way-1 candidate is unique again and returns fast.
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2000, tag: 1 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2000, tag: 1 }).await;
         ctx.wait_cycles(4).await;
         let p = prologue(0, 1, 17, 8, 0x2000, 4);
         expect_status(&ctx, &h, &p, true, true);
@@ -863,6 +867,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // coverage alone does not set `hit` (3.1).
         h.pl2_store_sink.borrow_mut().stall = true;
         send(&ctx, h.store_seqr.clone(), StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x3000, size: 4, data: 0xAABB_CCDD, cbo_type: CBO_NONE, idx: 800,
             memory_type: MEM_TYPE_CACHEABLE, ..StoreToDCacheReq::default()
         }).await;
@@ -891,7 +896,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(1).await;
         send_async(&ctx, h.cont_seqr.clone(), continuation(&p, 0x20C0, MEM_TYPE_CACHEABLE));
         ctx.wait_cycles(1).await;
-        send_async(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x20C0, tag: 2 });
+        send_async(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x20C0, tag: 2 });
         wait_status(&ctx, &h, &p).await;
         check_status_cycle(&ctx, &h, &p);
         let sh2 = sh.clone();
@@ -899,6 +904,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             sh2.pl2_load_log.borrow().iter().any(|(_, r)| r.cflow_hint == 15)
         }).await;
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 35, data: extract(&line_seed(0x20C0), 0, 4), phys_addr: 0x20C0, size: 4,
             cflow_hint: 15, ..L1DPL2LoadResp::default()
         }).await;
@@ -922,7 +928,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(1).await;
         send_async(&ctx, h.cont_seqr.clone(), continuation(&p, 0x2100, MEM_TYPE_CACHEABLE));
         ctx.wait_cycles(3).await;
-        send_async(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2100, tag: 3 });
+        send_async(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2100, tag: 3 });
         wait_status(&ctx, &h, &p).await;
         check_status_cycle(&ctx, &h, &p);
         let sh2 = sh.clone();
@@ -932,6 +938,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, sh.resp_of((1, 17)).is_none(),
             "revoked fast return must not present stale data (1.3/3.10)".into());
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 37, data: extract(&line_seed(0x2100), 0, 4), phys_addr: 0x2100, size: 4,
             cflow_hint: 17, ..L1DPL2LoadResp::default()
         }).await;
@@ -998,6 +1005,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // Free one reservation with a PL2 response.
         let (mp, mline) = misses[0];
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: mp.idx, data: extract(&line_seed(mline), 0, 4), phys_addr: mline, size: 4,
             cflow_hint: mp.cflow_hint, ..L1DPL2LoadResp::default()
         }).await;
@@ -1013,6 +1021,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.prediction("none", "cancel_slow");
         for (mp, mline) in misses.iter().skip(1) {
             send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+                space: 0,
                 idx: mp.idx, data: extract(&line_seed(*mline), 0, 4), phys_addr: *mline,
                 size: 4, cflow_hint: mp.cflow_hint, ..L1DPL2LoadResp::default()
             }).await;
@@ -1080,6 +1089,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         sh.outcome("miss_pl2");
         sh.prediction("none", "miss_slow");
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 401, data: extract(&line_seed(0x4400), 0, 4), phys_addr: 0x4400, size: 4,
             cflow_hint: 401, ..L1DPL2LoadResp::default()
         }).await;
@@ -1090,7 +1100,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // 17. Cross-closure residue: correct/wrong/multi
         // prediction against miss and cancel status classes.
         // Correct prediction, line invalidated before prologue.
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2040, tag: 4 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2040, tag: 4 }).await;
         ctx.wait_cycles(4).await;
         let p = prologue(0, 1, 403, 403, 0x2040, 4);
         expect_status(&ctx, &h, &p, false, false);
@@ -1098,6 +1108,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         paired_group(&ctx, &h, &[p], &[Some(continuation(&p, 0x2040, MEM_TYPE_CACHEABLE))]).await;
         wait_status(&ctx, &h, &p).await;
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 403, data: extract(&line_seed(0x2040), 0, 4), phys_addr: 0x2040, size: 4,
             cflow_hint: 403, ..L1DPL2LoadResp::default()
         }).await;
@@ -1119,6 +1130,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         paired_group(&ctx, &h, &[p], &[Some(continuation(&p, 0x12000, MEM_TYPE_CACHEABLE))]).await;
         wait_status(&ctx, &h, &p).await;
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 405, data: extract(&line_seed(0x12000), 0, 4), phys_addr: 0x12000, size: 4,
             cflow_hint: 405, ..L1DPL2LoadResp::default()
         }).await;
@@ -1146,6 +1158,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         paired_group(&ctx, &h, &[p], &[Some(continuation(&p, 0x12000, MEM_TYPE_CACHEABLE))]).await;
         wait_status(&ctx, &h, &p).await;
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 408, data: extract(&line_seed(0x12000), 0, 4), phys_addr: 0x12000, size: 4,
             cflow_hint: 408, ..L1DPL2LoadResp::default()
         }).await;
@@ -1168,6 +1181,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         paired_group(&ctx, &h, &[p], &[Some(continuation(&p, 0x4800, MEM_TYPE_CACHEABLE))]).await;
         wait_status(&ctx, &h, &p).await;
         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+            space: 0,
             idx: 410, data: 0xDEAD, fault: 7, phys_addr: 0x4800, size: 4,
             cflow_hint: 410, ..L1DPL2LoadResp::default()
         }).await;
@@ -1184,7 +1198,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send_async(&ctx, h.prologue_seqr.clone(), p);
         ctx.wait_cycles(1).await;
         send_async(&ctx, h.refill_seqr.clone(),
-            PL2RefillPush { line_addr: 0x2140, line_data: line_seed(0x2140) });
+            PL2RefillPush { space: 0, line_addr: 0x2140, line_data: line_seed(0x2140) });
         send_async(&ctx, h.cont_seqr.clone(), continuation(&p, 0x2140, MEM_TYPE_CACHEABLE));
         wait_status(&ctx, &h, &p).await;
         wait_resp(&ctx, &h, &p).await;
@@ -1195,6 +1209,7 @@ fn directed(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         // rank 2 over rank 3); hit stays set.
         h.pl2_store_sink.borrow_mut().stall = true;
         send(&ctx, h.store_seqr.clone(), StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2040, size: 2, data: 0xBEEF, cbo_type: CBO_NONE, idx: 801,
             memory_type: MEM_TYPE_CACHEABLE, ..StoreToDCacheReq::default()
         }).await;
@@ -1322,6 +1337,7 @@ fn random_paired(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                             sh2.pl2_load_log.borrow().iter().any(|(_, r)| r.cflow_hint == cf)
                         }).await;
                         send(&ctx, h.pl2_resp_seqr.clone(), L1DPL2LoadResp {
+                            space: 0,
                             idx: p.idx,
                             is_frag1: p.is_frag1,
                             data: extract(&line_seed(*line), (p.vaddr & 63) as usize, p.size as usize),
@@ -1411,7 +1427,7 @@ fn paired_default_geometry_fast_hit() {
     let cont_in = ext!(PairedLoadContinuation, lsq_dcache_paired_continuation_ref);
     sim.elaborate().expect("elaborate default-geometry paired env");
     sim.tick_with(|| {
-        refill_in.call(PL2RefillPush { line_addr: 0x1_0000, line_data: line_seed(0x1_0000) })
+        refill_in.call(PL2RefillPush { space: 0, line_addr: 0x1_0000, line_data: line_seed(0x1_0000) })
     });
     for _ in 0..3 {
         sim.tick();

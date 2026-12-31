@@ -113,11 +113,11 @@ macro_rules! sink {
 }
 sink!(DRespSink, TranslateResult, TRANSLATE_RESULT_EMPTY);
 sink!(IRespSink, ITLBResp, ITLB_RESP_EMPTY);
-sink!(Pl2ReqSink, MMUPL2Req, MMUPL2Req { paddr: 0, size: 0, id: 0 });
+sink!(Pl2ReqSink, MMUPL2Req, MMUPL2Req { space: 0, paddr: 0, size: 0, id: 0 });
 sink!(
     AdWriteSink,
     MMUADWrite,
-    MMUADWrite { paddr: 0, expected_pte: 0, new_pte: 0, id: 0 }
+    MMUADWrite { space: 0, paddr: 0, expected_pte: 0, new_pte: 0, id: 0 }
 );
 
 // ---------------------------------------------------------------- page-table memory + reference model

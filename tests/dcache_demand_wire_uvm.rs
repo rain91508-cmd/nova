@@ -51,6 +51,7 @@ impl Cov {
 
 fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
     WireTxnReq {
+        space: 0,
         op,
         line_addr: addr,
         data: [0; 64],
@@ -296,7 +297,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -327,9 +328,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(TxnReqSink, WireTxnReq, WIRE_TXN_REQ_EMPTY);
@@ -337,6 +340,7 @@ sink!(
     LegacySink,
     PL2MemReq,
     PL2MemReq {
+        space: 0,
         id: 0,
         paddr: 0,
         size: 0,
@@ -478,6 +482,7 @@ impl Rig {
         let c = self.done_in.clone();
         self.sim.tick_with(|| {
             c.call(WireTxnDone {
+                space: 0,
                 txn_id: 0,
                 upgrade_id: 0,
                 owner_id: req.owner_id,
@@ -505,7 +510,7 @@ impl Rig {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size,
                 idx,
@@ -542,6 +547,7 @@ impl Rig {
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -569,6 +575,7 @@ impl Rig {
         let c = self.store_in.clone();
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr,
                 size,
                 data,
@@ -651,6 +658,7 @@ fn pl2_demand_fill_returned_state_and_exactly_once() {
     let c = h.grant_in.clone();
     h.sim.tick_with(|| {
         c.call(PermUpgradeGrant {
+            space: 0,
             line_addr: 0x1000,
             granted_state: CohState::UniqueClean,
             upgrade_id: perm.upgrade_id,
@@ -760,12 +768,15 @@ fn pl2_clean_retain_write_clean_full_and_error_restores_dirty() {
     h.drain_byte(0x1000, 0xD1);
     assert_eq!(h.state(0x1000), CohState::UniqueDirty);
 
-    // CLEAN retains the copy: WriteCleanFull, retained
-    // UniqueClean return certifies the clean resident.
+    // CLEAN retains the copy: WriteCleanFull propagates the
+    // dirty bytes, then CleanShared follows for the
+    // maintenance scope (spec 3.8); the ack waits for the
+    // CMO and the copy is retained at its returned state.
     let n = h.reqs().len();
     let c = h.ctrl_in.clone();
     h.sim.tick_with(|| {
         c.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_CLEAN,
             line_addr: 0x1000,
             tag: 0x42,
@@ -775,6 +786,11 @@ fn pl2_clean_retain_write_clean_full_and_error_restores_dirty() {
     assert_eq!((req.op, req.line_addr), (ChiReqOp::WriteCleanFull, 0x1000));
     assert_eq!(req.data[0], 0xD1);
     h.complete(req, CohState::UniqueClean, RespErr::Ok, CACHE_LINE_ZERO);
+    let req = h.wait_req(n + 1);
+    assert_eq!((req.op, req.line_addr), (ChiReqOp::CleanShared, 0x1000));
+    h.ticks(10);
+    assert!(h.ctrl_ack.borrow().all().is_empty(), "ack waits for the CMO");
+    h.complete(req, CohState::SharedClean, RespErr::Ok, CACHE_LINE_ZERO);
     for _ in 0..200 {
         if !h.ctrl_ack.borrow().all().is_empty() {
             break;
@@ -782,17 +798,38 @@ fn pl2_clean_retain_write_clean_full_and_error_restores_dirty() {
         h.sim.tick();
     }
     assert_eq!(h.ctrl_ack.borrow().all()[0].tag, 0x42);
-    assert_eq!(h.state(0x1000), CohState::UniqueClean);
+    assert_eq!(h.state(0x1000), CohState::SharedClean);
     h.cov.hit("clean_retain_success");
 
-    // Dirty again; a faulted clean cannot certify the copy:
-    // the dirty obligation is restored on the resident.
+    // Dirty again (the retained copy is Shared after the
+    // CMO, so the write upgrades first); a faulted clean
+    // cannot certify the copy: the dirty obligation is
+    // restored on the resident.
     h.drain_byte(0x1000, 0xD2);
+    for _ in 0..200 {
+        if !h.perm_req.borrow().all().is_empty() {
+            break;
+        }
+        h.sim.tick();
+    }
+    let preq = h.perm_req.borrow().all()[0];
+    assert!(!preq.make_unique, "partial write upgrades via CleanUnique");
+    let c = h.grant_in.clone();
+    h.sim.tick_with(|| {
+        c.call(PermUpgradeGrant {
+            space: preq.space,
+            line_addr: preq.line_addr,
+            granted_state: CohState::UniqueClean,
+            upgrade_id: preq.upgrade_id,
+        })
+    });
+    h.ticks(10);
     assert_eq!(h.state(0x1000), CohState::UniqueDirty);
     let n = h.reqs().len();
     let c = h.ctrl_in.clone();
     h.sim.tick_with(|| {
         c.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_CLEAN,
             line_addr: 0x1000,
             tag: 0x43,

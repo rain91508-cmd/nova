@@ -28,6 +28,7 @@ const FWD: u16 = 9;
 
 fn snp(op: SnoopOp, fwd: bool, addr: u64, txn: u16, ret: bool) -> [u64; 2] {
     SnpFlit {
+        ns: false,
         qos: 0,
         tgt_node: LOCAL,
         src_node: HOME,
@@ -788,7 +789,8 @@ fn composed_cpu_chi_wire_snoop_credits_and_departure() {
             // pulse.
             let l = link_in.clone();
             sim.tick_with(|| l.call(false));
-            for _ in 0..2000 {
+            // Spec geometry scan: 2048 sets, two passes.
+            for _ in 0..12000 {
                 if !cpu.snoop_port.borrow().state_wire.link_up() {
                     break;
                 }

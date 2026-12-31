@@ -62,9 +62,9 @@ sink!(MemSink, ICacheMemReq, ICACHE_MEM_REQ_EMPTY);
 sink!(ItlbSink, ITLBReq, ITLB_REQ_EMPTY);
 sink!(AckSink, ICacheFlushAck, ICACHE_FLUSH_ACK_EMPTY);
 sink!(IRespSink, ITLBResp, ITLB_RESP_EMPTY);
-sink!(Pl2Sink, MMUPL2Req, MMUPL2Req { paddr: 0, size: 0, id: 0 });
+sink!(Pl2Sink, MMUPL2Req, MMUPL2Req { space: 0, paddr: 0, size: 0, id: 0 });
 sink!(DRespSink, TranslateResult, TRANSLATE_RESULT_EMPTY);
-sink!(AdSink, MMUADWrite, MMUADWrite { paddr: 0, expected_pte: 0, new_pte: 0, id: 0 });
+sink!(AdSink, MMUADWrite, MMUADWrite { space: 0, paddr: 0, expected_pte: 0, new_pte: 0, id: 0 });
 sink!(FenceSink, MMUFence, MMUFence { form: 0, scope: MMUFenceScope { addr: None, asid: None, vmid: None } });
 
 type DualIc = ICacheV2CL<4, 2, 64, 4, 8, 8, 40, 2, 4, 2>;

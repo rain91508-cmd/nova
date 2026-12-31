@@ -85,6 +85,7 @@ sink!(
     LoadRespSink,
     L1DPL2LoadResp,
     L1DPL2LoadResp {
+        space: 0,
         tid: 0,
         idx: 0,
         is_frag1: false,
@@ -215,6 +216,7 @@ impl<const A: usize> Rig<A> {
         let li = self.load_in.clone();
         self.sim.tick_with(|| {
             li.call(L1DPL2LoadReq {
+                space: 0,
                 phys_addr: addr,
                 size: 8,
                 idx,
@@ -234,6 +236,7 @@ impl<const A: usize> Rig<A> {
         let si = self.store_in.clone();
         self.sim.tick_with(|| {
             si.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr,
                 size: 8,
                 cbo_type: CBO_NONE,
@@ -249,6 +252,7 @@ impl<const A: usize> Rig<A> {
         let si = self.store_in.clone();
         self.sim.tick_with(|| {
             si.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr,
                 size: 8,
                 cbo_type: CBO_CLEAN,
@@ -263,6 +267,7 @@ impl<const A: usize> Rig<A> {
         let di = self.dpf_in.clone();
         self.sim.tick_with(|| {
             di.call(PrefetchReq {
+                space: 0,
                 line_addr: addr,
                 destination: PF_DEST_PL2,
                 attributes: PF_ATTR_CACHEABLE,
@@ -276,6 +281,7 @@ impl<const A: usize> Rig<A> {
         let pi = self.perm_in.clone();
         self.sim.tick_with(|| {
             pi.call(PermUpdate {
+                space: 0,
                 line_addr: addr,
                 state,
             })
@@ -348,6 +354,7 @@ impl<const A: usize> Rig<A> {
         let pi = self.perm_in.clone();
         self.sim.tick_with(|| {
             pi.call(PermUpdate {
+                space: 0,
                 line_addr: perm_addr,
                 state,
             });

@@ -77,7 +77,7 @@ impl IRespSink {
 
 #[cl_component]
 struct Pl2ReqSink {
-    #[state(default = [MMUPL2Req { paddr: 0, size: 0, id: 0 }; 8])]
+    #[state(default = [MMUPL2Req { space: 0, paddr: 0, size: 0, id: 0 }; 8])]
     pub items: [MMUPL2Req; 8],
     #[state(default = 0)]
     pub len: usize,

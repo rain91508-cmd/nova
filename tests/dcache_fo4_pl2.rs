@@ -197,6 +197,7 @@ impl H {
     }
     fn hit(&mut self, addr: u64, idx: usize) -> u64 {
         self.loads(&[L1DPL2LoadReq {
+            space: 0,
             phys_addr: addr,
             size: 8,
             idx,
@@ -209,6 +210,7 @@ impl H {
     fn hits3(&mut self, addr: u64, base: usize) -> u64 {
         let reqs: Vec<_> = (0..3)
             .map(|i| L1DPL2LoadReq {
+                space: 0,
                 phys_addr: addr,
                 size: 8,
                 idx: base + i,
@@ -234,6 +236,7 @@ impl H {
     }
     fn fill(&mut self, line: u64, idx: usize) {
         self.loads(&[L1DPL2LoadReq {
+            space: 0,
             phys_addr: line,
             size: 8,
             idx,
@@ -257,6 +260,7 @@ impl H {
         let c = self.store_in.clone();
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: line,
                 size: 8,
                 cbo_type: CBO_NONE,
@@ -291,6 +295,7 @@ fn fo4_pl2_hit_schedule_and_push_stage() {
     h.fill(0x2000, 1);
     let pushes0 = h.push_log.len();
     let t = h.loads(&[L1DPL2LoadReq {
+        space: 0,
         phys_addr: 0x2000,
         size: 8,
         idx: 2,
@@ -439,6 +444,7 @@ fn fo4_pl2_hit_freshness_across_stages() {
     let lc = h.load_in.clone();
     h.sim.tick_with(|| {
         sc.call(L1DPL2StoreReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 8,
             cbo_type: CBO_NONE,
@@ -448,6 +454,7 @@ fn fo4_pl2_hit_freshness_across_stages() {
             ..L1DPL2StoreReq::default()
         });
         lc.call(L1DPL2LoadReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 8,
             idx: 4,
@@ -477,6 +484,7 @@ fn fo4_pl2_bank_map_beat_select() {
         bank_map[n] = DcacheBankByte { present: true, bankaddr: ((n * 3) % 4) as u8 };
     }
     let t = h.loads(&[L1DPL2LoadReq {
+        space: 0,
         phys_addr: 0x2000,
         size: 8,
         idx: 2,
@@ -510,6 +518,7 @@ fn fo4_pl2_store_ack_ready_cycle_emission() {
     let sc = h.store_in.clone();
     h.sim.tick_with(|| {
         sc.call(L1DPL2StoreReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 8,
             data: 0x5A,
@@ -528,7 +537,7 @@ fn fo4_pl2_store_ack_ready_cycle_emission() {
         h.store_resp_log
     );
     let cc = h.ctrl_in.clone();
-    h.sim.tick_with(|| cc.call(CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x9000, tag: 7 }));
+    h.sim.tick_with(|| cc.call(CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x9000, tag: 7 }));
     h.cyc += 1;
     h.collect();
     let t = h.cyc;

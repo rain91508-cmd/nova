@@ -76,7 +76,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -107,9 +107,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(TxnReqSink, WireTxnReq, WIRE_TXN_REQ_EMPTY);
@@ -401,7 +403,7 @@ impl Hier {
     fn load_idx(&mut self, addr: u64, idx: usize) {
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 idx,
@@ -446,7 +448,7 @@ impl Hier {
         let mut line_data = CACHE_LINE_ZERO;
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
-            c.call(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+            c.call(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -464,6 +466,7 @@ impl Hier {
         let c = self.update_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpdate {
+                space: 0,
                 line_addr: line,
                 state: st,
             })
@@ -474,6 +477,7 @@ impl Hier {
         let c = self.snoop_in.clone();
         self.sim.tick_with(|| {
             c.call(ExtSnoopReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 op,
@@ -501,6 +505,7 @@ impl Hier {
         let c = self.grant_in.clone();
         self.sim.tick_with(|| {
             c.call(PermUpgradeGrant {
+                space: 0,
                 line_addr: req.line_addr,
                 granted_state: st,
                 upgrade_id: req.upgrade_id,
@@ -512,6 +517,7 @@ impl Hier {
         let c = self.ctrl_in.clone();
         self.sim.tick_with(|| {
             c.call(CacheCtrlCmd {
+                space: 0,
                 op,
                 line_addr: line,
                 tag,
@@ -543,6 +549,7 @@ impl Hier {
         let c = self.done_in.clone();
         self.sim.tick_with(|| {
             c.call(WireTxnDone {
+                space: 0,
                 txn_id: 0,
                 upgrade_id: 0,
                 owner_id: req.owner_id,

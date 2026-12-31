@@ -94,7 +94,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -125,9 +125,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(TxnReqSink, WireTxnReq, WIRE_TXN_REQ_EMPTY);
@@ -135,6 +137,7 @@ sink!(
     AsyncSink,
     AsyncFault,
     AsyncFault {
+        space: 0,
         kind: 0,
         line_addr: 0,
         hart: 0,
@@ -145,6 +148,7 @@ sink!(
     LegacySink,
     PL2MemReq,
     PL2MemReq {
+        space: 0,
         id: 0,
         paddr: 0,
         size: 0,
@@ -325,6 +329,7 @@ impl Rig {
         let c = self.done_in.clone();
         self.sim.tick_with(|| {
             c.call(WireTxnDone {
+                space: 0,
                 txn_id: 0,
                 upgrade_id: 0,
                 owner_id: req.owner_id,
@@ -352,7 +357,7 @@ impl Rig {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 idx,
@@ -388,7 +393,7 @@ impl Rig {
         let mut line_data = CACHE_LINE_ZERO;
         line_data[(addr & 63) as usize] = val;
         self.sim.tick_with(|| {
-            c.call(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+            c.call(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
                 phys_addr: addr & !63,
                 size: 64,
                 data: 0,
@@ -462,6 +467,7 @@ fn clean_withdraw_invalidate_exactly_once_and_resume() {
     let c = h.ic_in.clone();
     h.sim.tick_with(|| {
         c.call(ICacheMemReq {
+            space: 0,
             valid: true,
             paddr: 0x1080,
             size: 64,
@@ -485,6 +491,7 @@ fn clean_withdraw_invalidate_exactly_once_and_resume() {
     // second sequence and never held to fire after resume.
     h.ws_req();
     let offer = Pl2LookupOffer {
+        space: 0,
         lane: 0,
         generation: 1,
         tid: 0,
@@ -732,6 +739,7 @@ fn snoop_service_during_scan_and_after_done() {
     let c = h.snoop_in.clone();
     h.sim.tick_with(|| {
         c.call(ExtSnoopReq {
+            space: 0,
             line_addr: 0x10c0,
             snoop_id: 0x77,
             op: SnoopOp::CleanInvalid,
@@ -766,6 +774,7 @@ fn snoop_service_during_scan_and_after_done() {
     let c = h.snoop_in.clone();
     h.sim.tick_with(|| {
         c.call(ExtSnoopReq {
+            space: 0,
             line_addr: 0x1000,
             snoop_id: 0x78,
             op: SnoopOp::Query,
@@ -862,7 +871,9 @@ fn composed_cpu_warm_shutdown_then_link_deactivation() {
             let mut saw_pending_active = false;
             let mut refused_sent = false;
             let mut down_cycle = None;
-            for cycle in 0..4000 {
+            // Spec geometry scan: 2048 sets at one set per cycle,
+            // found-lines pass plus clean rescan, then drain.
+            for cycle in 0..12000 {
                 sim.tick();
                 let (pending, link) = {
                     let p = cpu.snoop_port.borrow();
@@ -887,7 +898,7 @@ fn composed_cpu_warm_shutdown_then_link_deactivation() {
                 }
             }
             let down_cycle = down_cycle.expect("link deactivated after shutdown");
-            assert!(down_cycle < 4000, "bounded: {down_cycle} cycles");
+            assert!(down_cycle < 12000, "bounded: {down_cycle} cycles");
             assert!(saw_pending_active, "link stayed up for PL2 quiescence");
             assert_eq!(cpu.snoop_port.borrow().state_ws_done_count, 1);
             assert_eq!(cpu.snoop_port.borrow().state_ws_refused_count, 2);

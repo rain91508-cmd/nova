@@ -212,7 +212,7 @@ fn test_cc1_release_fifo_order_rate_and_backpressure() {
 
     for la in [0x40u64, 0x80, 0xC0, 0x100] {
         let ev = h.evict_in.clone();
-        h.sim.tick_with(|| ev.call(EvictNotify { line_addr: la, snoop_id: RELEASE_ID_NONE }));
+        h.sim.tick_with(|| ev.call(EvictNotify { space: 0, line_addr: la, snoop_id: RELEASE_ID_NONE }));
     }
     h.tick();
     assert_eq!(h.dut.borrow().state_release_count, 4);
@@ -238,6 +238,7 @@ fn test_cc2_cc3_fanout_slow_target_and_aggregate_ack() {
     h.l1d_sink.borrow_mut().stall = true;
 
     let cmd = CacheCtrlCmd {
+        space: 0,
         op: CBO_FLUSH,
         line_addr: 0x12340,
         tag: 0x22,
@@ -277,8 +278,9 @@ fn test_cc4_reset_and_independent_paths() {
     let ev = h.evict_in.clone();
     let cm = h.cmd_in.clone();
     h.sim.tick_with(|| {
-        ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
+        ev.call(EvictNotify { space: 0, line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
         cm.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x80,
             tag: 9,
@@ -297,6 +299,7 @@ fn test_cc4_reset_and_independent_paths() {
     let cm2 = h.cmd_in.clone();
     h.sim.tick_with(|| {
         cm2.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_CLEAN,
             line_addr: 0xC0,
             tag: 15,
@@ -320,6 +323,7 @@ fn test_cc306_wrong_tag_ack_panics() {
     let cm = h.cmd_in.clone();
     h.sim.tick_with(|| {
         cm.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x40,
             tag: 5,
@@ -336,7 +340,7 @@ fn test_cc306_wrong_tag_ack_panics() {
 fn test_cc108_unaligned_evict_panics() {
     let mut h = Harness::<8>::new(None);
     let ev = h.evict_in.clone();
-    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x41, snoop_id: RELEASE_ID_NONE }));
+    h.sim.tick_with(|| ev.call(EvictNotify { space: 0, line_addr: 0x41, snoop_id: RELEASE_ID_NONE }));
 }
 
 #[test]
@@ -346,8 +350,9 @@ fn test_schedule_seed_invariance_and_fst_trace() {
         let ev = h.evict_in.clone();
         let cm = h.cmd_in.clone();
         h.sim.tick_with(|| {
-            ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
+            ev.call(EvictNotify { space: 0, line_addr: 0x40, snoop_id: RELEASE_ID_NONE });
             cm.call(CacheCtrlCmd {
+                space: 0,
                 op: CBO_INVAL,
                 line_addr: 0x80,
                 tag: 3,
@@ -370,7 +375,7 @@ fn test_schedule_seed_invariance_and_fst_trace() {
     let path = std::env::temp_dir().join("nova_cache_ctrl_trace.fst");
     h.sim.trace_fst(&path).expect("trace starts");
     let ev = h.evict_in.clone();
-    h.sim.tick_with(|| ev.call(EvictNotify { line_addr: 0x40, snoop_id: RELEASE_ID_NONE }));
+    h.sim.tick_with(|| ev.call(EvictNotify { space: 0, line_addr: 0x40, snoop_id: RELEASE_ID_NONE }));
     h.tick();
     h.sim.trace_finish().expect("trace finish");
     let bytes = std::fs::read(&path).expect("fst readable");

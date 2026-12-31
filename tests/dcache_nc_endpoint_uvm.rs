@@ -102,7 +102,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     L1DPL2LoadResp,
-    L1DPL2LoadResp {tid: 0,
+    L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -133,9 +133,11 @@ sink!(
     PermReqSink,
     PermUpgradeReq,
     PermUpgradeReq {
+        space: 0,
         line_addr: 0,
         resident_state: CohState::Invalid,
-        upgrade_id: 0
+        upgrade_id: 0,
+        make_unique: false
     }
 );
 sink!(TxnReqSink, WireTxnReq, WIRE_TXN_REQ_EMPTY);
@@ -143,6 +145,7 @@ sink!(
     LegacySink,
     PL2MemReq,
     PL2MemReq {
+        space: 0,
         id: 0,
         paddr: 0,
         size: 0,
@@ -279,7 +282,7 @@ impl Rig {
         self.next_idx += 1;
         let c = self.load_in.clone();
         self.sim.tick_with(|| {
-            c.call(L1DPL2LoadReq {tid: 0, order: 0,
+            c.call(L1DPL2LoadReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size,
                 idx,
@@ -300,6 +303,7 @@ impl Rig {
         let c = self.store_in.clone();
         self.sim.tick_with(|| {
             c.call(L1DPL2StoreReq {
+                space: 0,
                 phys_addr: addr,
                 size,
                 data,
@@ -339,6 +343,7 @@ impl Rig {
         let c = self.done_in.clone();
         self.sim.tick_with(|| {
             c.call(WireTxnDone {
+                space: 0,
                 txn_id: 0,
                 upgrade_id: 0,
                 owner_id: req.owner_id,

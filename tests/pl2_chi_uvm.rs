@@ -1458,6 +1458,7 @@ fn flit_cov() -> Coverpoint<String> {
 
 fn sample_req(op: ChiReqOp) -> ReqFlit {
     ReqFlit {
+        ns: false,
         qos: 5,
         tgt_node: 127,
         src_node: 3,
@@ -1700,6 +1701,7 @@ fn chi_rsp_dat_snp_flit_roundtrip() {
         assert_eq!(op.opcode(fwd), Some(code), "{op:?} fwd={fwd}");
         assert_eq!(SnoopOp::from_opcode(code), Some((op, fwd)));
         let flit = SnpFlit {
+            ns: false,
             qos: 0,
             tgt_node: 3,
             src_node: 64,
@@ -1974,6 +1976,7 @@ fn flit_and_endpoint_random_roundtrip() {
     ];
     for i in 0..512 {
         let flit = ReqFlit {
+            ns: false,
             qos: (rng.next() % 16) as u8,
             tgt_node: (rng.next() % 128) as u16,
             src_node: (rng.next() % 128) as u16,

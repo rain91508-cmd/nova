@@ -32,6 +32,7 @@ fn up(cap: u8) -> ChiSnoopWire {
 
 fn snp(op: SnoopOp, addr: u64, txn: u16, ret: bool) -> [u64; 2] {
     SnpFlit {
+        ns: false,
         qos: 0,
         tgt_node: LOCAL,
         src_node: HOME,
@@ -59,6 +60,7 @@ fn snoop_resp(id: u16, data: Option<u8>, fin: CohState, dirty: bool) -> WireSnoo
 
 fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
     WireTxnReq {
+        space: 0,
         op,
         line_addr: addr,
         data: [0; 64],
@@ -452,6 +454,7 @@ port_sink!(SnoopReqSink, ExtSnoopReq, EXT_SNOOP_REQ_EMPTY);
 port_sink!(GrantSink, PermUpgradeGrant, PERM_UPGRADE_GRANT_EMPTY);
 port_sink!(UpdateSink, PermUpdate, PERM_UPDATE_EMPTY);
 port_sink!(DoneSink, WireTxnDone, WIRE_TXN_DONE_EMPTY);
+port_sink!(CritSink, WireCritBeat, WIRE_CRIT_BEAT_EMPTY);
 // Sinks for the DVM and NC-endpoint callers the integrated
 // port also carries; this suite drives neither.
 port_sink!(
@@ -496,6 +499,7 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
             let grant_sink = sim.add_named("grant_sink", GrantSink::construct());
             let update_sink = sim.add_named("update_sink", UpdateSink::construct());
             let done_sink = sim.add_named("done_sink", DoneSink::construct());
+            let crit_sink = sim.add_named("crit_sink", CritSink::construct());
             let dvm_req_sink = sim.add_named("dvm_req_sink", DvmReqSink::construct());
             let dvm_log_sink = sim.add_named("dvm_log_sink", DvmRespLogSink::construct());
             let endpoint_sink = sim.add_named("endpoint_sink", EndpointCfgSink::construct());
@@ -536,6 +540,7 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
                 );
                 bind(&mut p.perm_update_out, &update_sink, UpdateSink::recv_ref());
                 bind(&mut p.demand_txn_done_out, &done_sink, DoneSink::recv_ref());
+                bind(&mut p.demand_crit_out, &crit_sink, CritSink::recv_ref());
                 bind(
                     &mut p.ext_dvm_req_out,
                     &dvm_req_sink,

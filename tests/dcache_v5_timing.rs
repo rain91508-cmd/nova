@@ -108,6 +108,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
 }
 fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -291,7 +292,7 @@ impl L1 {
     }
     fn refill(&mut self, line: u64) {
         let c = self.refill_in.clone();
-        self.tick_call(&c, PL2RefillPush { line_addr: line, line_data: line_seed(line) });
+        self.tick_call(&c, PL2RefillPush { space: 0, line_addr: line, line_data: line_seed(line) });
         self.ticks(2);
     }
     fn status_of(&self, cflow: usize) -> Option<(u64, PairedLoadStatus)> {
@@ -343,6 +344,7 @@ impl L1 {
         assert!(self.store_in.rdy(), "store port never ready");
         let c = self.store_in.clone();
         self.tick_call(&c, StoreToDCacheReq {
+            space: 0,
             phys_addr: addr,
             size,
             data,
@@ -393,6 +395,7 @@ fn v5_l1d_paired_schedule_matrix() {
     assert!(h.resp_of(3).is_none(), "miss echo waits for PL2");
     let c = h.pl2_resp_in.clone();
     let tr = h.tick_call(&c, L1DPL2LoadResp {
+        space: 0,
         idx: 3, data: 0xABCD, phys_addr: 0x6000, size: 8, cflow_hint: 3,
         ..L1DPL2LoadResp::default()
     });
@@ -545,6 +548,7 @@ fn v5_l1d_backpressure_status_and_stall_stability() {
     assert_eq!(h.pl2_load_log.len(), 1, "retry cannot duplicate PL2 transfer (3.8)");
     let c = h.pl2_resp_in.clone();
     h.tick_call(&c, L1DPL2LoadResp {
+        space: 0,
         idx: 21, data: 7, phys_addr: 0x6000, size: 8, cflow_hint: 21,
         ..L1DPL2LoadResp::default()
     });
@@ -635,6 +639,7 @@ fn v5_l1d_independent_latency_and_refusal() {
     h.refill(0x2000);
     let c = h.load_in.clone();
     let t = h.tick_call(&c, LoadToDCacheReq {
+        space: 0,
         paddr: 0x2000, size: 8, idx: 50, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 50,
         ..LoadToDCacheReq::default()
     });
@@ -642,6 +647,7 @@ fn v5_l1d_independent_latency_and_refusal() {
     assert_eq!(h.load_resp_log.len(), 1);
     assert_eq!(h.load_resp_log[0].0, t + 1, "independent hit resp accept+1 (characterised)");
     let t = h.tick_call(&c, LoadToDCacheReq {
+        space: 0,
         paddr: 0x6000, size: 8, idx: 51, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 51,
         ..LoadToDCacheReq::default()
     });
@@ -650,6 +656,7 @@ fn v5_l1d_independent_latency_and_refusal() {
     assert!(h.pl2_load_log[0].1.want_refill);
     let rc = h.pl2_resp_in.clone();
     let tr = h.tick_call(&rc, L1DPL2LoadResp {
+        space: 0,
         idx: 51, data: 9, phys_addr: 0x6000, size: 8, cflow_hint: 51,
         ..L1DPL2LoadResp::default()
     });
@@ -661,7 +668,7 @@ fn v5_l1d_independent_latency_and_refusal() {
     let refill_c = h.refill_in.clone();
     let pro_c = h.pro_in.clone();
     h.sim.tick_with(|| {
-        refill_c.call(PL2RefillPush { line_addr: 0x2080, line_data: line_seed(0x2080) });
+        refill_c.call(PL2RefillPush { space: 0, line_addr: 0x2080, line_data: line_seed(0x2080) });
         assert!(!pro_c.rdy(), "tag update in flight refuses prologue (3.3/3.8)");
     });
     h.cyc += 1;
@@ -772,6 +779,7 @@ impl P2 {
     }
     fn load(&mut self, addr: u64, idx: usize, mem: u8, want_refill: bool) -> u64 {
         self.loads(&[L1DPL2LoadReq {
+            space: 0,
             phys_addr: addr, size: 8, idx, memory_type: mem,
             want_refill, cflow_hint: idx, ..L1DPL2LoadReq::default()
         }])
@@ -854,6 +862,7 @@ fn v5_pl2_return_width_and_stall_independence() {
     // Six hits, three per cycle.
     for base in [10usize, 13] {
         let reqs: Vec<_> = (0..3).map(|i| L1DPL2LoadReq {
+            space: 0,
             phys_addr: 0x2000, size: 8, idx: base + i, memory_type: MEM_TYPE_CACHEABLE,
             cflow_hint: base + i, ..L1DPL2LoadReq::default()
         }).collect();
@@ -863,7 +872,7 @@ fn v5_pl2_return_width_and_stall_independence() {
     assert!(h.load_resp_log.iter().all(|(_, r)| r.idx < 10), "stalled returns held");
     // Ack channel progresses during the load-return stall.
     let c = h.ctrl_in.clone();
-    h.sim.tick_with(|| c.call(CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x9000, tag: 7 }));
+    h.sim.tick_with(|| c.call(CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x9000, tag: 7 }));
     h.cyc += 1;
     h.collect();
     h.ticks(4);
@@ -873,6 +882,7 @@ fn v5_pl2_return_width_and_stall_independence() {
     // store completes while load returns are stalled).
     let sc = h.store_in.clone();
     h.sim.tick_with(|| sc.call(L1DPL2StoreReq {
+        space: 0,
         phys_addr: 0x2000, size: 8, data: 0x5A, cbo_type: CBO_NONE, idx: 99,
         memory_type: MEM_TYPE_CACHEABLE, ..L1DPL2StoreReq::default()
     }));
@@ -957,6 +967,7 @@ fn v5_l1d_load_resp_width() {
         h.sim.tick_with(|| {
             for i in 0..3 {
                 c.call(LoadToDCacheReq {
+                    space: 0,
                     paddr: 0x2000, size: 8, idx: base + i,
                     memory_type: MEM_TYPE_CACHEABLE, cflow_hint: base + i,
                     ..LoadToDCacheReq::default()
@@ -1042,6 +1053,7 @@ fn v5_l1d_resp_hol_blocking() {
     h.store(0x3000, 8, 0xAA, 80, CBO_NONE);
     let c = h.load_in.clone();
     let t = h.tick_call(&c, LoadToDCacheReq {
+        space: 0,
         paddr: 0x2000, size: 8, idx: 81, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 81,
         ..LoadToDCacheReq::default()
     });
@@ -1071,7 +1083,7 @@ fn v5_l1d_independent_vs_fast_bank() {
     let c0 = h.group(&[p], &[cont(&p, 0x2000, MEM_TYPE_CACHEABLE)]); // C0, C1
     h.tick(); // C2 arbitration: fast grant
     let c = h.load_in.clone();
-    h.tick_call(&c, LoadToDCacheReq { // C3: independent same-bank read
+    h.tick_call(&c, LoadToDCacheReq { space: 0, // C3: independent same-bank read
         paddr: 0x2000, size: 8, idx: 87, memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 87,
         ..LoadToDCacheReq::default()
     });
@@ -1100,6 +1112,7 @@ fn v5_pl2_return_age() {
     h.fill(0x2000, 1);
     h.load_resp_sink.borrow_mut().stall = true;
     let mk = |idx: usize| L1DPL2LoadReq {
+        space: 0,
         phys_addr: 0x2000, size: 8, idx, memory_type: MEM_TYPE_CACHEABLE,
         cflow_hint: idx, ..L1DPL2LoadReq::default()
     };
@@ -1140,6 +1153,7 @@ fn v5_l1d_combined_pl2_issue_width() {
         h.sim.tick_with(|| {
             for i in 0..3 {
                 c.call(LoadToDCacheReq {
+                    space: 0,
                     paddr: 0x7000 + (i as u64) * 0x40, size: 8, idx: 90 + i,
                     memory_type: MEM_TYPE_CACHEABLE, cflow_hint: 90 + i,
                     ..LoadToDCacheReq::default()

@@ -177,7 +177,7 @@ impl P2 {
         self.collect();
     }
     fn load(&mut self, addr: u64, idx: usize, mem: u8, want_refill: bool) {
-        self.loads(&[L1DPL2LoadReq {tid: 0, order: 0,
+        self.loads(&[L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: addr,
             size: 8,
             idx,
@@ -263,7 +263,7 @@ fn f12_token_cursor_rotation_and_seq_tie() {
     // Three hits allocate slots 0,1,2; cursor advances to 3.
     h.load_resp_sink.borrow_mut().stall = true;
     let reqs: Vec<_> = (10..13)
-        .map(|idx| L1DPL2LoadReq {tid: 0, order: 0,
+        .map(|idx| L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x2000,
             size: 8,
             idx,
@@ -306,7 +306,7 @@ fn f12_token_cursor_rotation_and_seq_tie() {
     // emit in allocation (seq) order, not slot order.
     h.load_resp_sink.borrow_mut().stall = true;
     let reqs: Vec<_> = (14..17)
-        .map(|idx| L1DPL2LoadReq {tid: 0, order: 0,
+        .map(|idx| L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x2000,
             size: 8,
             idx,
@@ -324,7 +324,7 @@ fn f12_token_cursor_rotation_and_seq_tie() {
     assert_eq!(h.dut.borrow().state_tok_cursor, 3);
     h.load_resp_sink.borrow_mut().stall = true;
     let reqs: Vec<_> = (20..22)
-        .map(|idx| L1DPL2LoadReq {tid: 0, order: 0,
+        .map(|idx| L1DPL2LoadReq { space: 0,tid: 0, order: 0,
             phys_addr: 0x2000,
             size: 8,
             idx,
@@ -419,7 +419,7 @@ fn f12_rotating_source_tie_break() {
         [(0usize, 50usize, 51usize, 0x8200u64), (1, 52, 53, 0x8300)]
     {
         h.store_resp_sink.borrow_mut().stall = true;
-        h.store(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+        h.store(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
             phys_addr: nc_addr,
             size: 8,
             idx: nc_idx,
@@ -440,7 +440,7 @@ fn f12_rotating_source_tie_break() {
                 error: false,
                 exok: false,
             });
-            sc.call(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+            sc.call(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
                 phys_addr: 0x2000,
                 size: 8,
                 idx: tok_idx,
@@ -470,7 +470,7 @@ fn f12_rotating_source_tie_break() {
             cov.insert("tie_token_first");
             // Lone token grant rotates the cursor from the
             // MSHR class (after the pair) to the NC class.
-            h.store(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+            h.store(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
                 phys_addr: 0x2000,
                 size: 8,
                 idx: 54,
@@ -509,7 +509,7 @@ fn f12_unified_return_age_store() {
     h.fill(0x2000, 1);
     h.store_resp_sink.borrow_mut().stall = true;
     // NC store completes first (older ready age).
-    h.store(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+    h.store(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
         phys_addr: 0x8400,
         size: 8,
         idx: 60,
@@ -521,7 +521,7 @@ fn f12_unified_return_age_store() {
     h.mem_respond(req, 0x8400);
     h.ticks(2);
     // Ordered cacheable store hit creates a younger token.
-    h.store(L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+    h.store(L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
         phys_addr: 0x2000,
         size: 8,
         idx: 61,

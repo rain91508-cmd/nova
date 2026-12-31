@@ -38,6 +38,7 @@ fn up(cap: u8) -> ChiSnoopWire {
 
 fn txn(op: ChiReqOp, addr: u64) -> WireTxnReq {
     WireTxnReq {
+        space: 0,
         op,
         line_addr: addr,
         data: [0; 64],
@@ -677,6 +678,7 @@ fn txreq_refusals_and_table_backpressure() {
     let _b = w.issue_txn(txn(ChiReqOp::CleanUnique, 0xa040)).unwrap();
     assert!(w.pop_tx_req().is_none(), "TXREQ stalled");
     let snp = SnpFlit {
+        ns: false,
         qos: 0,
         tgt_node: LOCAL,
         src_node: HOME,
@@ -728,6 +730,7 @@ fn txreq_tx_storage_backpressure_pumps() {
     // until the CompAck queues.
     for i in 0..16u16 {
         let snp = SnpFlit {
+            ns: false,
             qos: 0,
             tgt_node: LOCAL,
             src_node: HOME,
@@ -788,6 +791,7 @@ fn txreq_tx_storage_backpressure_pumps() {
     let mut w = up(8);
     for i in 0..16u16 {
         let snp = SnpFlit {
+            ns: false,
             qos: 0,
             tgt_node: LOCAL,
             src_node: HOME,
@@ -1068,6 +1072,7 @@ fn composed_cpu_clean_unique_txreq_grant_and_allocate() {
             // SnpShared downgrades the resident to SharedClean
             // with data returned to the home.
             let snp = SnpFlit {
+                ns: false,
                 qos: 0,
                 tgt_node: LOCAL,
                 src_node: HOME,

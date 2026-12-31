@@ -775,6 +775,7 @@ async fn send<Req: Clone + 'static>(ctx: &Ctx, seqr: Sequencer<Req, ()>, req: Re
 
 fn load_req(addr: u64, size: u8, idx: usize, mem: u8) -> L1DPL2LoadReq {
     L1DPL2LoadReq {
+        space: 0,
         phys_addr: addr,
         size,
         idx,
@@ -786,6 +787,7 @@ fn load_req(addr: u64, size: u8, idx: usize, mem: u8) -> L1DPL2LoadReq {
 fn store_req(addr: u64, size: u8, data: u64, cbo: u8, idx: usize, mem: u8,
              mask: u64, line: CacheLineBytes) -> L1DPL2StoreReq {
     L1DPL2StoreReq {
+        space: 0,
         phys_addr: addr,
         size,
         data,
@@ -979,7 +981,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         //    completion in memory; clean preserves; inval removes (3.8).
         sh.ack_board.borrow_mut().write_expected(&ctx, 1);
         sh.op("cbo_flush"); sh.op("wb_maint");
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2080, tag: 1 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2080, tag: 1 }).await;
         let req = wait_mem_req(&ctx, &h, 4).await;
         check(&ctx, req.is_write && req.paddr == 0x2080, "dirty flush must write back".into());
         ctx.wait_cycles(3).await;
@@ -993,7 +995,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         ctx.wait_cycles(6).await;
         sh.ack_board.borrow_mut().write_expected(&ctx, 2);
         sh.op("cbo_clean");
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x2140, tag: 2 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x2140, tag: 2 }).await;
         let req = wait_mem_req(&ctx, &h, 5).await;
         check(&ctx, req.is_write && req.paddr == 0x2140, "dirty clean must write back".into());
         mem_respond(&ctx, &h, req, CACHE_LINE_ZERO, false).await;
@@ -1006,7 +1008,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
 
         sh.ack_board.borrow_mut().write_expected(&ctx, 3);
         sh.op("cbo_inval");
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x1000, tag: 3 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x1000, tag: 3 }).await;
         let sh2 = sh.clone();
         wait_until(&ctx, "inval ack", 100, move || sh2.ack.borrow().len() >= 3).await;
         expect_load(&ctx, &h, 12, (extract(&line_seed(0x1000), 0, 4), 0, false, DCACHE_BEAT_ZERO));
@@ -1296,7 +1298,7 @@ fn resource_limits(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         send(&ctx, h.load_seqr.clone(), load_req(0x2340, 4, 300, MEM_TYPE_CACHEABLE)).await;
         let fill = wait_mem_req(&ctx, &h, base + 1).await;
         sh.ack_board.borrow_mut().write_expected(&ctx, 0x66);
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2340, tag: 0x66 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2340, tag: 0x66 }).await;
         ctx.wait_cycles(5).await;
         check(&ctx, sh.ack.borrow().is_empty(),
             "maintenance ack must not precede fill install".into());
@@ -1351,7 +1353,7 @@ fn spec_inval_dirty_must_not_discard(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future
             store_req(0x2000, 64, 0, CBO_NONE, 0, MEM_TYPE_CACHEABLE, u64::MAX, dirty)).await;
         ctx.wait_cycles(6).await;
         sh.ack_board.borrow_mut().write_expected(&ctx, 9);
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2000, tag: 9 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2000, tag: 9 }).await;
         ctx.wait_cycles(8).await;
         let wb = sh.mem_req.borrow().iter().find(|r| r.is_write && r.paddr == 0x2000).copied();
         check(&ctx, wb.is_some(),
@@ -1429,7 +1431,7 @@ fn spec_victim_prefers_invalid_way(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<O
         send(&ctx, h.load_seqr.clone(), load_req(0x2100, 4, 3, MEM_TYPE_CACHEABLE)).await;
         wait_load_resp(&ctx, &h, 3).await;
         sh.ack_board.borrow_mut().write_expected(&ctx, 4);
-        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op: CBO_INVAL, line_addr: 0x2100, tag: 4 }).await;
+        send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: 0x2100, tag: 4 }).await;
         let sh2 = sh.clone();
         wait_until(&ctx, "inval ack", 100, move || sh2.ack.borrow().len() >= 1).await;
         // Fill C: must take the invalid way, preserving A.
@@ -1623,7 +1625,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     if dirty {
                         sh.op("wb_maint");
                     }
-                    send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { op, line_addr: la, tag }).await;
+                    send(&ctx, h.ctrl_seqr.clone(), CacheCtrlCmd { space: 0, op, line_addr: la, tag }).await;
                     acks += 1;
                     let sh2 = sh.clone();
                     wait_until(&ctx, "random ack", 400,
@@ -1858,7 +1860,7 @@ fn orthogonal_crosses(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>>
         sh.ack_board.borrow_mut().write_expected(&ctx, 0x51);
         expect_mem(&ctx, &h, (0x20C0, true, 64, MEM_TYPE_CACHEABLE, Some(drain_line)));
         send(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x20C0, tag: 0x51 }).await;
+            CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x20C0, tag: 0x51 }).await;
         mr += 1;
         let req = wait_mem_req(&ctx, &h, mr).await;
         check(&ctx, sh.ack.borrow().is_empty(), "ack must wait for WB completion".into());
@@ -1883,7 +1885,7 @@ fn orthogonal_crosses(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>>
         sh.ack_board.borrow_mut().write_expected(&ctx, 0x52);
         expect_mem(&ctx, &h, (0x2100, true, 64, MEM_TYPE_CACHEABLE, Some(CACHE_LINE_ZERO)));
         send(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_CLEAN, line_addr: 0x2100, tag: 0x52 }).await;
+            CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: 0x2100, tag: 0x52 }).await;
         mr += 1;
         let req = wait_mem_req(&ctx, &h, mr).await;
         mem_respond(&ctx, &h, req, CACHE_LINE_ZERO, false).await;
@@ -2017,7 +2019,7 @@ fn sink_stalls_all_ports(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()
         note(&h, false, 7, MEM_TYPE_CACHEABLE, false, "cbo");
         sh.ack_board.borrow_mut().write_expected(&ctx, 7);
         send_async(&ctx, h.ctrl_seqr.clone(),
-            CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x2000, tag: 7 });
+            CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x2000, tag: 7 });
         let req = wait_mem_req(&ctx, &h, 2).await;
         check(&ctx, req.is_write && req.paddr == 0x2000,
             "flush of dirty line must write back before ack".into());
@@ -2251,7 +2253,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         _ => "cbo_flush",
                     });
                     send(&ctx, h.ctrl_seqr.clone(),
-                        CacheCtrlCmd { op, line_addr: la, tag }).await;
+                        CacheCtrlCmd { space: 0, op, line_addr: la, tag }).await;
                     acks += 1;
                     let sh2 = sh.clone();
                     wait_until(&ctx, "breadth ack", 600,
@@ -2268,7 +2270,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                         note(&h, false, tag as usize, MEM_TYPE_CACHEABLE, false, "cbo");
                         sh.ack_board.borrow_mut().write_expected(&ctx, tag);
                         send(&ctx, h.ctrl_seqr.clone(),
-                            CacheCtrlCmd { op: CBO_INVAL, line_addr: la, tag }).await;
+                            CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: la, tag }).await;
                         acks += 1;
                         let sh2 = sh.clone();
                         wait_until(&ctx, "fault-setup ack", 600,
@@ -2367,7 +2369,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             note(&h, false, tag as usize, MEM_TYPE_CACHEABLE, false, "cbo");
             sh.ack_board.borrow_mut().write_expected(&ctx, tag);
             send(&ctx, h.ctrl_seqr.clone(),
-                CacheCtrlCmd { op: CBO_FLUSH, line_addr: la, tag }).await;
+                CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: la, tag }).await;
             acks += 1;
             let sh2 = sh.clone();
             wait_until(&ctx, "final flush ack", 600,
@@ -2749,7 +2751,7 @@ fn geometry_smoke(d: &mut DirectSim, lat_ticks: usize) {
     d.store(store_req(0x40_1000, 64, 0, CBO_NONE, 0, MEM_TYPE_CACHEABLE, u64::MAX, dirty));
     d.ticks(lat_ticks + 10);
     assert!(d.mem_req.is_empty(), "full overwrite must not fetch");
-    d.ctrl(CacheCtrlCmd { op: CBO_FLUSH, line_addr: 0x40_1000, tag: 9 });
+    d.ctrl(CacheCtrlCmd { space: 0, op: CBO_FLUSH, line_addr: 0x40_1000, tag: 9 });
     let wb = d.wait_mem_req();
     assert!(wb.is_write && wb.paddr == 0x40_1000 && wb.size == 64);
     assert_eq!(wb.data, dirty, "flush WB payload must be the dirty line");

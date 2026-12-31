@@ -130,6 +130,7 @@ fn pro(lane: usize, idx: usize, cflow: usize, vaddr: u64, size: u8) -> PairedLoa
 }
 fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -368,6 +369,7 @@ impl L1 {
         self.tick_call(
             &c,
             PL2RefillPush {
+                space: 0,
                 line_addr: line,
                 line_data: line_seed(line),
             },
@@ -436,6 +438,7 @@ impl L1 {
         self.tick_call(
             &c,
             StoreToDCacheReq {
+                space: 0,
                 phys_addr: addr,
                 size,
                 data,
@@ -462,7 +465,7 @@ impl L1 {
         let c = self.pl2_resp_in.clone();
         self.tick_call(
             &c,
-            L1DPL2LoadResp {tid: 0,
+            L1DPL2LoadResp { space: 0,tid: 0,
                 idx,
                 is_frag1: false,
                 data,
@@ -482,6 +485,7 @@ impl L1 {
         self.tick_call(
             &c,
             CacheCtrlCmd {
+                space: 0,
                 op: CBO_INVAL,
                 line_addr: line,
                 tag,
@@ -508,7 +512,7 @@ impl L1 {
         let c = self.load_in.clone();
         self.tick_call(
             &c,
-            LoadToDCacheReq {tid: 0, order: 0,
+            LoadToDCacheReq { space: 0,tid: 0, order: 0,
                 paddr: addr,
                 size,
                 idx,
@@ -574,6 +578,7 @@ fn relay_absorb_same_cycle_rank1() {
     let rc = h.pl2_resp_in.clone();
     h.sim.tick_with(|| {
         sc.call(StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2002,
             size: 4,
             data: 0x2222_2222,
@@ -582,7 +587,7 @@ fn relay_absorb_same_cycle_rank1() {
             memory_type: MEM_TYPE_CACHEABLE,
             ..StoreToDCacheReq::default()
         });
-        rc.call(L1DPL2LoadResp {tid: 0,
+        rc.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -665,11 +670,12 @@ fn relay_drop_inval_clears_overlay() {
     let rc = h.pl2_resp_in.clone();
     h.sim.tick_with(|| {
         cc.call(CacheCtrlCmd {
+            space: 0,
             op: CBO_INVAL,
             line_addr: 0x2000,
             tag: 7,
         });
-        rc.call(L1DPL2LoadResp {tid: 0,
+        rc.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -797,7 +803,7 @@ fn relay_bank_map_beat_overlay() {
     let rc = h.pl2_resp_in.clone();
     h.tick_call(
         &rc,
-        L1DPL2LoadResp {tid: 0,
+        L1DPL2LoadResp { space: 0,tid: 0,
             idx: 5,
             is_frag1: false,
             data: PL2,
@@ -832,7 +838,7 @@ fn relay_fault_no_overlay() {
     let rc = h.pl2_resp_in.clone();
     h.tick_call(
         &rc,
-        L1DPL2LoadResp {tid: 0,
+        L1DPL2LoadResp { space: 0,tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,
@@ -877,6 +883,7 @@ fn relay_zero_and_blocked_absorb_forms() {
     h.tick_call(
         &sc,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 4,
             data: 0x1111_1111,
@@ -892,6 +899,7 @@ fn relay_zero_and_blocked_absorb_forms() {
     h.tick_call(
         &sc,
         StoreToDCacheReq {
+            space: 0,
             phys_addr: 0x2000,
             size: 4,
             data: 0x2222_2222,
@@ -963,11 +971,12 @@ fn relay_snoop_retry_recaptures() {
     let rc = h.pl2_resp_in.clone();
     h.sim.tick_with(|| {
         nc.call(SnoopInvReq {
+            space: 0,
             line_addr: 0x2000,
             snoop_id: 9,
             event: true,
         });
-        rc.call(L1DPL2LoadResp {tid: 0,
+        rc.call(L1DPL2LoadResp { space: 0,tid: 0,
             idx: 2,
             is_frag1: false,
             data: PL2,

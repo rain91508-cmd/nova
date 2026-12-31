@@ -2108,6 +2108,7 @@ impl<
                     cont_sent = self
                         .ext_paired_continuation
                         .try_call(PairedLoadContinuation {
+                            space: 0,
                             lane: txn.lane,
                             tid: resp.tid,
                             cflow_hint: resp.cflow_hint,

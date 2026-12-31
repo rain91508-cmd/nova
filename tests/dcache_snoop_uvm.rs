@@ -131,7 +131,7 @@ sink!(
         retry: false
     }
 );
-sink!(EvictSink, EvictNotify, EvictNotify { line_addr: 0, snoop_id: RELEASE_ID_NONE });
+sink!(EvictSink, EvictNotify, EvictNotify { space: 0, line_addr: 0, snoop_id: RELEASE_ID_NONE });
 sink!(CtrlAckSink, CacheCtrlAck, CacheCtrlAck { tag: 0 });
 sink!(FetchRespSink, ICacheToFetchResp, ICACHE_TO_FETCH_RESP_EMPTY);
 sink!(
@@ -182,6 +182,7 @@ sink!(
     AsyncFaultSink,
     AsyncFault,
     AsyncFault {
+        space: 0,
         kind: 0,
         line_addr: 0,
         hart: 0,
@@ -475,7 +476,7 @@ macro_rules! relay {
 relay!(
     LoadRespRelay,
     nova::cl::types::L1DPL2LoadResp,
-    nova::cl::types::L1DPL2LoadResp {tid: 0,
+    nova::cl::types::L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -917,7 +918,7 @@ impl Hier {
     fn load(&mut self, addr: u64, idx: usize) -> LoadDCacheResp {
         let caller = self.load_in.clone();
         self.tick_with(|| {
-            caller.call(LoadToDCacheReq {tid: 0, order: 0,
+            caller.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
                 paddr: addr,
                 size: 8,
                 idx,
@@ -946,7 +947,7 @@ impl Hier {
     fn store(&mut self, addr: u64, data: u64, idx: usize) {
         let caller = self.store_in.clone();
         self.tick_with(|| {
-            caller.call(StoreToDCacheReq {tid: 0, order: 0,
+            caller.call(StoreToDCacheReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 data,
@@ -966,6 +967,7 @@ impl Hier {
         let caller = self.ext_in.clone();
         self.tick_with(|| {
             caller.call(ExtSnoopReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 op,
@@ -1019,6 +1021,7 @@ impl Hier {
         let caller = self.ctrl_in.clone();
         self.tick_with(|| {
             caller.call(CacheCtrlCmd {
+                space: 0,
                 op,
                 line_addr: line,
                 tag,
@@ -1155,7 +1158,7 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
     // Demand miss in flight (PL2 MSHR, RAM response held).
     let caller = h.load_in.clone();
     h.tick_with(|| {
-        caller.call(LoadToDCacheReq {tid: 0, order: 0,
+        caller.call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
             paddr: 0x1000,
             size: 8,
             idx: 5,
@@ -1171,6 +1174,7 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
     let ext = h.ext_in.clone();
     h.tick_with(|| {
         ext.call(ExtSnoopReq {
+            space: 0,
             line_addr: 0x1000,
             snoop_id: 10,
             op: SnoopOp::Unique,
@@ -1292,6 +1296,7 @@ fn release_stall_holds_external_completion() {
     let ext = h.ext_in.clone();
     h.tick_with(|| {
         ext.call(ExtSnoopReq {
+            space: 0,
             line_addr: 0x1000,
             snoop_id: 12,
             op: SnoopOp::Unique,
@@ -1460,6 +1465,7 @@ impl L1Rig {
         let caller = self.refill_in.clone();
         self.tick_with(|| {
             caller.call(PL2RefillPush {
+                space: 0,
                 line_addr: line,
                 line_data: [byte; 64],
             })
@@ -1469,7 +1475,7 @@ impl L1Rig {
     fn store(&mut self, addr: u64, data: u64, idx: usize) {
         let caller = self.store_in.clone();
         self.tick_with(|| {
-            caller.call(StoreToDCacheReq {tid: 0, order: 0,
+            caller.call(StoreToDCacheReq { space: 0,tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 data,
@@ -1489,6 +1495,7 @@ impl L1Rig {
         let caller = self.snoop_in.clone();
         self.tick_with(|| {
             caller.call(SnoopInvReq {
+                space: 0,
                 line_addr: line,
                 snoop_id: id,
                 event: true,
@@ -1500,7 +1507,7 @@ impl L1Rig {
 sink!(
     Pl2LoadSink,
     nova::cl::types::L1DPL2LoadReq,
-    nova::cl::types::L1DPL2LoadReq {tid: 0, order: 0,
+    nova::cl::types::L1DPL2LoadReq { space: 0,tid: 0, order: 0,
         phys_addr: 0,
         size: 0,
         idx: 0,
@@ -1635,6 +1642,7 @@ fn composed_cpu_snoop_departs_and_core_continues() {
             let ext = ext_in.clone();
             sim.tick_with(|| {
                 ext.call(ExtSnoopReq {
+                    space: 0,
                     line_addr: 0x2000,
                     snoop_id: 31,
                     op: SnoopOp::Unique,

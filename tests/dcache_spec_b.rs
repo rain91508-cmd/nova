@@ -106,6 +106,7 @@ fn prefetch_port_intake<const ENABLE: bool>() -> (bool, bool, usize) {
         let dpf_in = dpf_in.clone();
         sim.tick_with(|| {
             ipf_in.call(PrefetchReq {
+                space: 0,
                 line_addr: 0x3000,
                 destination: PF_DEST_ICACHE,
                 attributes: PF_ATTR_CACHEABLE,
@@ -113,6 +114,7 @@ fn prefetch_port_intake<const ENABLE: bool>() -> (bool, bool, usize) {
                 epoch: 0,
             });
             dpf_in.call(PrefetchReq {
+                space: 0,
                 line_addr: 0x4000,
                 destination: PF_DEST_L1D,
                 attributes: PF_ATTR_CACHEABLE,
@@ -380,6 +382,7 @@ fn prefetch_ipf_installs_icache_and_dpf_delivers_l1d() {
         let dpf_in = h.dpf_in.clone();
         h.sim.tick_with(|| {
             ipf_in.call(PrefetchReq {
+                space: 0,
                 line_addr: 0x3000,
                 destination: PF_DEST_ICACHE,
                 attributes: PF_ATTR_CACHEABLE,
@@ -387,6 +390,7 @@ fn prefetch_ipf_installs_icache_and_dpf_delivers_l1d() {
                 epoch: 0, // stamped by the port from the ICache
             });
             dpf_in.call(PrefetchReq {
+                space: 0,
                 line_addr: 0x4000,
                 destination: PF_DEST_L1D,
                 attributes: PF_ATTR_CACHEABLE,

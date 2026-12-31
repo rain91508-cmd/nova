@@ -36,7 +36,7 @@ const L1_IC_LATENCY: u64 = 1;
 const L2_IC_LATENCY: u64 = 10;
 const MEM_IC_LATENCY: u64 = 40;
 
-const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order: 0,
+const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq { space: 0,tid: 0, order: 0,
     paddr: 0,
     size: 0,
     idx: 0,
@@ -48,7 +48,7 @@ const LOAD_TO_DCACHE_REQ_EMPTY: LoadToDCacheReq = LoadToDCacheReq {tid: 0, order
     excl: false,
 };
 
-const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq {tid: 0, order: 0,
+const STORE_TO_DCACHE_REQ_EMPTY: StoreToDCacheReq = StoreToDCacheReq { space: 0,tid: 0, order: 0,
     phys_addr: 0,
     size: 0,
     data: 0,

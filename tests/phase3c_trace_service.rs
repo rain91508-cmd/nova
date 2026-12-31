@@ -211,7 +211,7 @@ fn phase3c_cold_build_publish_hit_partial_reuse_and_physical_invalidation_race()
     assert_eq!(buf.borrow_mut().peek_drain(0).count, 4);
 
     // 5. Physical invalidation revokes ICache line, TraceDirectory entry, and blocks transfer edge!
-    ic.borrow_mut().ic_inv_req(IcInvReq { line_addr: 0x8000_1000, snoop_id: 99 });
+    ic.borrow_mut().ic_inv_req(IcInvReq { space: 0, line_addr: 0x8000_1000, snoop_id: 99 });
     dir.borrow_mut().invalidate(TraceDirInvKind::ByLineRef(lref));
     sim.tick();
     assert!(!ic.borrow().revalidate_ref(lref));

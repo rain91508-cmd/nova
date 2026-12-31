@@ -754,6 +754,7 @@ pub struct PairedLoadPrologue {
 /// an absent call in the C1 cycle is the same bubble.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PairedLoadContinuation {
+    pub space: u8,
     pub lane: usize,
     pub tid: usize,
     pub cflow_hint: usize,
@@ -1343,15 +1344,39 @@ pub const CBO_NONE: u8 = 0;
 pub const CBO_INVAL: u8 = 1;
 pub const CBO_CLEAN: u8 = 2;
 pub const CBO_FLUSH: u8 = 3;
+/// INVAL with explicit destructive permission (PL2 spec
+/// 3.8): dirty bytes may be discarded, so the external
+/// maintenance form is MakeInvalid. Plain `CBO_INVAL`
+/// carries no such permission and takes flush semantics
+/// (CleanInvalid after any local copyback).
+pub const CBO_INVAL_DESTRUCTIVE: u8 = 5;
+
+/// CHI address space (PL2 spec section 0/1.5/2.1): the line
+/// key is the aligned PA plus this space, and the space
+/// participates in tag equality. CHI-E.b carries it as the
+/// one-bit NS field on REQ/SNP flits: 0 is the Secure space,
+/// 1 the Non-secure space. Every port form below carries
+/// `space` beside its PA/line address; the default 0 is the
+/// pre-existing behaviour (a constant space needs no RAM
+/// bits, section 2.1). No spec clause names a local source
+/// that presents the Non-secure space (the MMU ASID/VMID are
+/// translation identities, not this space), so composed
+/// producers present 0 until a platform/security source is
+/// specified; carriage, matching and the wire field are
+/// live regardless.
+pub const CHI_SPACE_SECURE: u8 = 0;
+pub const CHI_SPACE_NONSECURE: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct CacheCtrlCmd {
+    pub space: u8,
     pub op: u8,
     pub line_addr: u64,
     pub tag: u16,
 }
 
 pub const CACHE_CTRL_CMD_EMPTY: CacheCtrlCmd = CacheCtrlCmd {
+    space: 0,
     op: CBO_NONE,
     line_addr: 0,
     tag: 0,
@@ -1375,11 +1400,13 @@ pub const CACHE_CTRL_ACK_EMPTY: CacheCtrlAck = CacheCtrlAck { tag: 0 };
 /// and owe no acknowledgment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct EvictNotify {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
 }
 
 pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify {
+    space: 0,
     line_addr: 0,
     snoop_id: RELEASE_ID_NONE,
 };
@@ -1397,12 +1424,14 @@ pub const EVICT_NOTIFY_EMPTY: EvictNotify = EvictNotify {
 /// acknowledgment is owed for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct SnoopInvReq {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
     pub event: bool,
 }
 
 pub const SNOOP_INV_REQ_EMPTY: SnoopInvReq = SnoopInvReq {
+    space: 0,
     line_addr: 0,
     snoop_id: 0,
     event: false,
@@ -1427,11 +1456,13 @@ pub const SNOOP_INV_ACK_EMPTY: SnoopInvAck = SnoopInvAck {
 /// all synonyms and pending publications (spec 2.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct IcInvReq {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
 }
 
 pub const IC_INV_REQ_EMPTY: IcInvReq = IcInvReq {
+    space: 0,
     line_addr: 0,
     snoop_id: 0,
 };
@@ -1451,11 +1482,13 @@ pub const IC_INV_ACK_EMPTY: IcInvAck = IcInvAck { snoop_id: 0 };
 /// no acknowledgment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct ReleaseEvent {
+    pub space: u8,
     pub line_addr: u64,
     pub snoop_id: u16,
 }
 
 pub const RELEASE_EVENT_EMPTY: ReleaseEvent = ReleaseEvent {
+    space: 0,
     line_addr: 0,
     snoop_id: 0,
 };
@@ -1949,6 +1982,7 @@ impl Default for ICacheToFetchResp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct ICacheMemReq {
+    pub space: u8,
     pub valid: bool,
     pub paddr: u64,
     pub size: usize,
@@ -1957,6 +1991,7 @@ pub struct ICacheMemReq {
 }
 
 pub const ICACHE_MEM_REQ_EMPTY: ICacheMemReq = ICacheMemReq {
+    space: 0,
     valid: false,
     paddr: 0,
     size: 64,
@@ -2684,6 +2719,7 @@ pub const DCACHE_BEAT_ZERO: [u8; 16] = [0u8; 16];
 /// translates identity between ports; responses echo `tid`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LoadToDCacheReq {
+    pub space: u8,
     pub tid: usize,
     pub order: u64,
     pub paddr: u64,
@@ -2699,6 +2735,7 @@ pub struct LoadToDCacheReq {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct StoreToDCacheReq {
+    pub space: u8,
     pub tid: usize,
     pub order: u64,
     pub phys_addr: u64,
@@ -2744,6 +2781,7 @@ pub struct StoreDCacheResp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2LoadReq {
+    pub space: u8,
     pub tid: usize,
     pub order: u64,
     pub phys_addr: u64,
@@ -2768,6 +2806,7 @@ pub struct L1DPL2LoadReq {
 /// PL2 (PL2 spec 3.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct Pl2LookupOffer {
+    pub space: u8,
     pub lane: usize,
     pub generation: u32,
     pub tid: usize,
@@ -2789,6 +2828,7 @@ pub struct Pl2LookupOffer {
 /// demand that a keep already accepted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct Pl2Resolve {
+    pub space: u8,
     pub lane: usize,
     pub generation: u32,
     pub keep: bool,
@@ -2820,6 +2860,7 @@ pub struct Pl2ReturnHint {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2LoadResp {
+    pub space: u8,
     pub tid: usize,
     pub idx: usize,
     pub is_frag1: bool,
@@ -2842,6 +2883,7 @@ pub struct L1DPL2LoadResp {
 /// a drain write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct L1DPL2StoreReq {
+    pub space: u8,
     pub tid: usize,
     pub order: u64,
     pub barrier: bool,
@@ -2860,7 +2902,7 @@ pub struct L1DPL2StoreReq {
     pub excl: bool,
 }
 
-pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq {tid: 0, order: 0, barrier: false,
+pub const L1D_PL2_STORE_REQ_EMPTY: L1DPL2StoreReq = L1DPL2StoreReq { space: 0,tid: 0, order: 0, barrier: false,
     phys_addr: 0,
     size: 0,
     data: 0,
@@ -2897,11 +2939,13 @@ pub struct L1DPL2StoreResp {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2RefillPush {
+    pub space: u8,
     pub line_addr: u64,
     pub line_data: CacheLineBytes,
 }
 
 pub const PL2_REFILL_PUSH_EMPTY: PL2RefillPush = PL2RefillPush {
+    space: 0,
     line_addr: 0,
     line_data: CACHE_LINE_ZERO,
 };
@@ -2930,6 +2974,7 @@ pub const MEM_ACCESS_WALKER: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2MemReq {
+    pub space: u8,
     pub paddr: u64,
     pub size: u8,
     pub is_write: bool,
@@ -2950,6 +2995,7 @@ pub struct PL2MemReq {
 }
 
 pub const PL2_MEM_REQ_EMPTY: PL2MemReq = PL2MemReq {
+    space: 0,
     paddr: 0,
     size: 64,
     is_write: false,
@@ -4044,6 +4090,7 @@ impl Default for TranslateResult {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct MMUPL2Req {
+    pub space: u8,
     pub paddr: u64,
     pub size: u8,
     pub id: usize,
@@ -4058,6 +4105,7 @@ pub struct MMUPL2Resp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct MMUADWrite {
+    pub space: u8,
     pub paddr: u64,
     pub expected_pte: u64,
     pub new_pte: u64,

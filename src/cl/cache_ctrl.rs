@@ -18,12 +18,13 @@
 use crate::cl::params::CACHE_BLK_SIZE;
 use crate::cl::types::{
     CacheCtrlAck, CacheCtrlCmd, EvictNotify, ReleaseAck, ReleaseEvent, CBO_CLEAN, CBO_FLUSH,
-    CBO_INVAL, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE,
+    CBO_INVAL, CBO_INVAL_DESTRUCTIVE, RELEASE_EVENT_EMPTY, RELEASE_ID_NONE,
 };
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Pending};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct CmdRecord {
+    pub space: u8,
     pub valid: bool,
     pub op: u8,
     pub line_addr: u64,
@@ -35,6 +36,7 @@ pub struct CmdRecord {
 }
 
 pub const CMD_RECORD_EMPTY: CmdRecord = CmdRecord {
+    space: 0,
     valid: false,
     op: 0,
     line_addr: 0,
@@ -164,8 +166,11 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
     #[callee(rdy = !self.pending_ctrl_cmd.valid())]
     pub fn cache_ctrl_cmd(&mut self, msg: CacheCtrlCmd) {
         assert!(
-            msg.op == CBO_INVAL || msg.op == CBO_CLEAN || msg.op == CBO_FLUSH,
-            "CacheCtrlCL: invalid CBO op {} (must be INVAL=1, CLEAN=2, or FLUSH=3)",
+            msg.op == CBO_INVAL
+                || msg.op == CBO_CLEAN
+                || msg.op == CBO_FLUSH
+                || msg.op == CBO_INVAL_DESTRUCTIVE,
+            "CacheCtrlCL: invalid CBO op {} (must be INVAL=1, CLEAN=2, FLUSH=3, or INVAL_DESTRUCTIVE=5)",
             msg.op
         );
         assert!(
@@ -199,8 +204,17 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
             clear: false,
         };
         if !cmd.sent_l1d && self.cache_ctrl_cmd_l1d.rdy() {
+            // The L1D local action for a destructive INVAL is
+            // the plain INVAL action (discard + invalidate);
+            // the destructive permission itself is PL2's
+            // external-maintenance input (PL2 spec 3.8).
             self.cache_ctrl_cmd_l1d.call(CacheCtrlCmd {
-                op: cmd.op,
+                space: cmd.space,
+                op: if cmd.op == CBO_INVAL_DESTRUCTIVE {
+                    CBO_INVAL
+                } else {
+                    cmd.op
+                },
                 line_addr: cmd.line_addr,
                 tag: cmd.tag,
             });
@@ -208,6 +222,7 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
         }
         if !cmd.sent_pl2 && self.cache_ctrl_cmd_pl2.rdy() {
             self.cache_ctrl_cmd_pl2.call(CacheCtrlCmd {
+                space: cmd.space,
                 op: cmd.op,
                 line_addr: cmd.line_addr,
                 tag: cmd.tag,
@@ -254,6 +269,7 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
             // acceptance acknowledgment returns to PL2. Plain
             // departures carry `RELEASE_ID_NONE`.
             self.state_release_data[slot] = ReleaseEvent {
+                space: pe.space,
                 line_addr: pe.line_addr,
                 snoop_id: pe.snoop_id,
             };
@@ -313,6 +329,7 @@ impl<const RELEASE_Q_DEPTH: usize, const CACHE_LINE_WIDTH: usize>
         if !cmd.valid {
             if let Some(pc) = self.pending_ctrl_cmd.try_consume() {
                 cmd = CmdRecord {
+                    space: pc.space,
                     valid: true,
                     op: pc.op,
                     line_addr: pc.line_addr,

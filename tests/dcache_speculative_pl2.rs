@@ -170,6 +170,7 @@ fn pro(lane: usize, cflow: usize, addr: u64) -> PairedLoadPrologue {
 }
 fn cont(p: &PairedLoadPrologue, paddr: u64, mem: u8) -> PairedLoadContinuation {
     PairedLoadContinuation {
+        space: 0,
         lane: p.lane,
         tid: p.tid,
         cflow_hint: p.cflow_hint,
@@ -508,7 +509,7 @@ impl Rig {
     fn l1_inval(&mut self, line: u64) {
         let c = self.l1_ctrl_in.clone();
         self.tick_with(|| {
-            c.call(CacheCtrlCmd { op: CBO_INVAL, line_addr: line, tag: 7 })
+            c.call(CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: line, tag: 7 })
         });
         self.ticks(4);
     }
@@ -665,7 +666,7 @@ fn spec_predictor_idle_for_maintenance_and_pl2_prefetch() {
     let pred = h.pred_snapshot();
     // Maintenance CLEAN on a resident line: predictor idle.
     let c = h.pl2_ctrl_in.clone();
-    h.tick_with(|| c.call(CacheCtrlCmd { op: CBO_CLEAN, line_addr: A, tag: 3 }));
+    h.tick_with(|| c.call(CacheCtrlCmd { space: 0, op: CBO_CLEAN, line_addr: A, tag: 3 }));
     h.ticks(6);
     assert_eq!(h.pred_snapshot(), pred, "maintenance does not train (3.2)");
     // PL2-only prefetch hit and miss: predictor idle.
@@ -673,6 +674,7 @@ fn spec_predictor_idle_for_maintenance_and_pl2_prefetch() {
         let c = h.dpf_in.clone();
         h.tick_with(|| {
             c.call(PrefetchReq {
+                space: 0,
                 line_addr: line,
                 destination: PF_DEST_PL2,
                 attributes: PF_ATTR_CACHEABLE,
@@ -726,6 +728,7 @@ fn spec_prefetch_error_no_push() {
     let c = h.dpf_in.clone();
     h.tick_with(|| {
         c.call(PrefetchReq {
+            space: 0,
             line_addr: D,
             destination: PF_DEST_L1D,
             attributes: PF_ATTR_CACHEABLE,
@@ -777,6 +780,7 @@ fn spec_capture_refusal_falls_back_to_ordinary_c2() {
         sim.declare_external(&resolve_in);
         sim.elaborate().expect("elaborate direct PL2 rig");
         let offer = |generation: u32, mem: u8| Pl2LookupOffer {
+            space: 0,
             lane: 0,
             generation,
             tid: 0,
@@ -810,6 +814,7 @@ fn spec_capture_refusal_falls_back_to_ordinary_c2() {
             let rc = resolve_in.clone();
             sim.tick_with(|| {
                 rc.call(Pl2Resolve {
+                    space: 0,
                     lane: 0,
                     generation,
                     keep: false,
@@ -897,7 +902,7 @@ fn spec_maintenance_revoke_forces_confirmed_recheck() {
     let c0 = h.group(&[p], &[cont(&p, A, MEM_TYPE_CACHEABLE)]);
     // C2: PL2 maintenance invalidates the line under the capture.
     let c = h.pl2_ctrl_in.clone();
-    h.tick_with(|| c.call(CacheCtrlCmd { op: CBO_INVAL, line_addr: A, tag: 9 }));
+    h.tick_with(|| c.call(CacheCtrlCmd { space: 0, op: CBO_INVAL, line_addr: A, tag: 9 }));
     let (cs, st) = h.wait_status(5);
     assert_eq!(cs, c0 + 3);
     assert!(!st.hit);
@@ -1010,6 +1015,7 @@ fn spec_cancel_on_sbuffer_cover() {
     let c1 = h.tick_with(|| {
         cc.call(cont(&p, B, MEM_TYPE_CACHEABLE));
         sc.call(StoreToDCacheReq {
+            space: 0,
             phys_addr: B,
             size: 8,
             data: 0x1122_3344_5566_7788,
@@ -1055,6 +1061,7 @@ fn spec_snoop_revoke_forces_confirmed_recheck() {
     let c = h.ext_snoop_in.clone();
     h.tick_with(|| {
         c.call(ExtSnoopReq {
+            space: 0,
             line_addr: A,
             snoop_id: 41,
             op: SnoopOp::Unique,

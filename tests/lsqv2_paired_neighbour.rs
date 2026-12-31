@@ -350,7 +350,7 @@ impl DirectResponder {
 struct Pl2Responder {
     #[state(default = 0)]
     pub delay: usize,
-    #[state(default = [L1DPL2LoadReq {tid: 0, order: 0,  phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 32])]
+    #[state(default = [L1DPL2LoadReq { space: 0,tid: 0, order: 0,  phys_addr: 0, size: 0, idx: 0, is_frag1: false, memory_type: 0, want_refill: false, cflow_hint: 0, bank_map: DCACHE_BANK_MAP_EMPTY, use_bank_map: false, excl: false }; 32])]
     pub log: [L1DPL2LoadReq; 32],
     #[state(default = 0)]
     pub len: usize,
@@ -372,7 +372,7 @@ struct StagedPl2 {
 const STAGED_PL2_EMPTY: StagedPl2 = StagedPl2 {
     valid: false,
     delay: 0,
-    resp: L1DPL2LoadResp {tid: 0,
+    resp: L1DPL2LoadResp { space: 0,tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -465,7 +465,7 @@ impl Pl2Responder {
                 self.staged[slot] = StagedPl2 {
                     valid: true,
                     delay: self.delay,
-                    resp: L1DPL2LoadResp {tid: 0,
+                    resp: L1DPL2LoadResp { space: 0,tid: 0,
                         idx: req.idx,
                         is_frag1: req.is_frag1,
                         data,
@@ -562,7 +562,7 @@ impl LegacyConverter {
                 };
                 i += 1;
             }
-            let _ = self.out_load.try_call(LoadToDCacheReq {tid: 0, order: 0,
+            let _ = self.out_load.try_call(LoadToDCacheReq { space: 0,tid: 0, order: 0,
                 paddr: req.paddr,
                 size: req.size,
                 idx: req.idx,
@@ -1082,6 +1082,7 @@ impl Harness {
         let (id, refill) = (self.id_rf, &mut self.refill);
         self.sim.tick_parts(&mut [(id, &mut || {
             refill.call(PL2RefillPush {
+                space: 0,
                 line_addr: line,
                 line_data: line_seed(line),
             })
