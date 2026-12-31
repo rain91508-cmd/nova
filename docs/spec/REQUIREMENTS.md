@@ -12,6 +12,8 @@ decomposition pointer, never restating mechanism. Numbering is
 independent per file; gaps are preserved. The set name appears in
 every cross-set reference.
 
+LSQv2 source-set retirement (2026-12-30, ruling a): the Block set below is the sole LSQv2 spec. The former source set and its coverage ledger are frozen archive in nova-docs. Rulings land in this set plus records/ADR only.
+
 ## Registered sets
 
 | set name | level | folder | reference prefix | contents |

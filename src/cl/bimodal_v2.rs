@@ -436,6 +436,35 @@ impl<
         }
     }
 
+    /// Read-only L1 batch lookup (ignores ghr; used for paired lane B).
+    #[callee]
+    pub fn batch_lookup_at_ghr(&self, req: CPredBatchLookupReq, _ghr: u64) -> CPredBatchLookupResp {
+        let mut mask: u16 = 0;
+        let mut sat_mask: u16 = 0;
+        let count = if req.count > FT_SIZE_SLOTS {
+            FT_SIZE_SLOTS
+        } else {
+            req.count
+        };
+        let mut i = 0;
+        while i < count {
+            let idx = pure::counter_index(req.keys[i], INST_SHIFT, NUM_ENTRIES, NUM_BANKS);
+            let c = self.buf_lookup(idx);
+            let taken = c >= 2;
+            if taken {
+                mask |= 1u16.wrapping_shl(i as u32);
+            }
+            if pure::sat_in_dir(c, taken) {
+                sat_mask |= 1u16.wrapping_shl(i as u32);
+            }
+            i += 1;
+        }
+        CPredBatchLookupResp {
+            taken_mask: mask,
+            sat_mask,
+        }
+    }
+
     /// L2 counter read. Bimodal indexes solely by key.
     #[callee(rdy = self.pending_batch_reads.len() + FT_SIZE_SLOTS <= CPRED_DEMAND_CAP
                  && self.pending_batch_bypass_hits.len() + FT_SIZE_SLOTS <= CPRED_DEMAND_CAP)]

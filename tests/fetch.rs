@@ -207,6 +207,9 @@ impl<const NT: usize> Harness<NT> {
             bind(&mut d.ftq_peek_peek, &ftq, FtqDUT::<NT>::ftq_peek_peek_ref());
             bind(&mut d.ftq_peek_valid, &ftq, FtqDUT::<NT>::ftq_peek_valid_ref());
             bind(&mut d.ftq_peek_pair, &ftq, FtqDUT::<NT>::ftq_peek_pair_ref());
+            bind(&mut d.ftq_peek_pair_tokens, &ftq, FtqDUT::<NT>::ftq_peek_pair_tokens_ref());
+            bind(&mut d.ftq_peek_confirmed_head, &ftq, FtqDUT::<NT>::peek_confirmed_head_committed_ref());
+            bind(&mut d.ftq_removed_tokens, &ftq, FtqDUT::<NT>::get_removed_tokens_ref());
             bind(&mut d.ftq_peek_advance, &ftq, FtqDUT::<NT>::ftq_peek_advance_count_ref());
             bind(&mut d.ftq_peek_reset, &ftq, FtqDUT::<NT>::ftq_peek_reset_ref());
             bind(&mut d.csr_read, &csr, CsrStub::read_ref());

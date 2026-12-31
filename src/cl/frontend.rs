@@ -29,13 +29,15 @@ use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
 use crate::cl::indirect_pred::SimpleIndirectPredictor;
 use crate::cl::params::{
-    BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS, BTB_WAYS, CPRED_L1_BANKS,
-    CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS, CPRED_L2_TRAIN_BUF_DEPTH,
-    FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS, IPRED_ASSOC, IPRED_SETS,
-    MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS, RAS_DEPTH,
+    FrontendBuildPreset, FrontendTraceConfig, BPU_GHR_WIDTH, BTB_L2_WAYS, BTB_SETS, BTB_TAG_BITS,
+    BTB_WAYS, CPRED_L1_BANKS, CPRED_L1_COUNTERS, CPRED_L2_BANKS, CPRED_L2_COUNTERS,
+    CPRED_L2_TRAIN_BUF_DEPTH, FETCH_PDB_ENTRIES, FETCH_QUEUE_DEPTH, FT_SIZE, FT_SIZE_SLOTS,
+    IPRED_ASSOC, IPRED_SETS, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, MAX_THREADS,
+    RAS_DEPTH,
 };
 use crate::cl::ras::RAS;
-use crate::cl::tage_v2::TageV2CL;
+use crate::cl::tage_v2::{TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
+use crate::cl::trace_cache::LiveTraceCacheCL;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
     FrontendBackwardCtrl, ICacheToFetchResp,
@@ -92,7 +94,7 @@ pub mod pure {
 }
 
 #[cl_component]
-pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
+pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS, const LANES: usize = MAX_FETCH_REQ_PER_CYCLE> {
     #[probe(state, layer = "perf", default = 0)]
     pub state_cycle_count: ProbeState<u64>,
     #[state(default = false)]
@@ -126,7 +128,7 @@ pub struct FrontendBridgeCL<const NT: usize = MAX_THREADS> {
     pub call_fetch_icache2: Caller<ICacheToFetchResp, ()>,
 }
 
-impl<const NT: usize> FrontendBridgeCL<NT> {
+impl<const NT: usize, const LANES: usize> FrontendBridgeCL<NT, LANES> {
     pub fn construct() -> Self {
         assert!(NT >= 1);
         Self::cl_new()
@@ -134,7 +136,7 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
 }
 
 #[cl_impl]
-impl<const NT: usize> FrontendBridgeCL<NT> {
+impl<const NT: usize, const LANES: usize> FrontendBridgeCL<NT, LANES> {
     #[callee(rdy = !self.pending_bc.valid(), vis = bypass)]
     pub fn backward_ctrl(&mut self, req: FrontendBackwardCtrl<NT>) {
         self.pending_bc.set(req);
@@ -146,7 +148,7 @@ impl<const NT: usize> FrontendBridgeCL<NT> {
     }
 
     #[callee(
-        rdy = MAX_FETCH_REQ_PER_CYCLE == 2 && !self.pending_icache_resp2.valid(),
+        rdy = LANES == 2 && !self.pending_icache_resp2.valid(),
         vis = bypass
     )]
     pub fn icache_resp2(&mut self, resp: ICacheToFetchResp) {
@@ -278,10 +280,13 @@ impl<const C: usize, const G: u32, const H: usize> L1CPredHandle<C, G, H> {
 }
 
 /// Monomorphized L2 conditional predictor handle selected by `L2_CPRED` when `L2_ENABLE == true`.
+pub type TageScL2T = TageV2CL<4, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH, true>;
+
 pub enum L2CPredHandle<const C: usize, const G: u32, const H: usize> {
     Gshare(CompHandle<GshL2T<C, G, H>>),
     Bimodal(CompHandle<BimL2T<C, H>>),
     Tage(CompHandle<TageV2CL<4>>),
+    TageSc(CompHandle<TageScL2T>),
 }
 
 impl<const C: usize, const G: u32, const H: usize> L2CPredHandle<C, G, H> {
@@ -302,6 +307,13 @@ impl<const C: usize, const G: u32, const H: usize> L2CPredHandle<C, G, H> {
     pub fn as_tage(&self) -> Option<&CompHandle<TageV2CL<4>>> {
         match self {
             Self::Tage(h) => Some(h),
+            _ => None,
+        }
+    }
+
+    pub fn as_tage_sc(&self) -> Option<&CompHandle<TageScL2T>> {
+        match self {
+            Self::TageSc(h) => Some(h),
             _ => None,
         }
     }
@@ -328,10 +340,12 @@ pub struct FrontendV2<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const PAIR_ENABLE: bool = false,
+    const TRACE_ENABLE: bool = false,
 > {
-    pub bridge: CompHandle<FrontendBridgeCL<NT>>,
-    pub bac: CompHandle<BACV2<NT>>,
-    pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH>>,
+    pub bridge: CompHandle<FrontendBridgeCL<NT, LANES>>,
+    pub bac: CompHandle<BACV2<NT, PAIR_ENABLE>>,
+    pub bpu: CompHandle<BPredUnitV2CL<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>>,
     pub btb: CompHandle<BtbL1T>,
     pub l1_cpred: L1CPredHandle<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>,
     pub transport: Option<CompHandle<WindowTransport<NT, LATENCY>>>,
@@ -341,8 +355,10 @@ pub struct FrontendV2<
     pub ras: CompHandle<RAS<RAS_DEPTH, NT, HIST_DEPTH>>,
     pub ipred: CompHandle<SimpleIndirectPredictor<IPRED_SETS, IPRED_ASSOC, NT, HIST_DEPTH>>,
     pub ftq: CompHandle<FTQ<FTQ_N, NT, LANES>>,
-    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES>>,
+    pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>>,
+    pub live_trace: Option<CompHandle<LiveTraceCacheCL<32, 4>>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP>>,
+    pub trace_cfg: FrontendTraceConfig,
 }
 
 impl<
@@ -361,6 +377,8 @@ impl<
         const L1_CPRED: u8,
         const L2_CPRED: u8,
         const LANES: usize,
+        const PAIR_ENABLE: bool,
+        const TRACE_ENABLE: bool,
     >
     FrontendV2<
         NT,
@@ -378,6 +396,8 @@ impl<
         L1_CPRED,
         L2_CPRED,
         LANES,
+        PAIR_ENABLE,
+        TRACE_ENABLE,
     >
 {
     pub const fn default_bpred_config(ipred_enabled: bool) -> BPredConfig {
@@ -393,10 +413,26 @@ impl<
     }
 
     pub fn build(sim: &mut Sim, prefix: &str, ipred_enabled: bool) -> Self {
-        Self::build_with_config(sim, prefix, Self::default_bpred_config(ipred_enabled))
+        Self::build_with_preset(
+            sim,
+            prefix,
+            Self::default_bpred_config(ipred_enabled),
+            FrontendBuildPreset::P,
+        )
     }
 
     pub fn build_with_config(sim: &mut Sim, prefix: &str, cfg: BPredConfig) -> Self {
+        Self::build_with_preset(sim, prefix, cfg, FrontendBuildPreset::P)
+    }
+
+    pub fn build_with_preset(
+        sim: &mut Sim,
+        prefix: &str,
+        cfg: BPredConfig,
+        preset: FrontendBuildPreset,
+    ) -> Self {
+        let trace_cfg = FrontendTraceConfig::preset(preset);
+        trace_cfg.assert_valid();
         const {
             assert!(NT >= 1 && NT.is_power_of_two(), "MaxThreads must be a power of two");
             assert!(
@@ -409,8 +445,8 @@ impl<
             );
             if L2_CPRED == CPRED_TAGE {
                 assert!(
-                    L2_ENABLE && LATENCY == 4,
-                    "CPRED_TAGE requires L2_ENABLE=true and LATENCY=4"
+                    L2_ENABLE && (LATENCY == 4 || LATENCY == 5),
+                    "CPRED_TAGE requires L2_ENABLE=true and LATENCY=4 (TAGE) or 5 (TAGE-SC)"
                 );
             }
             if L2_ENABLE {
@@ -434,8 +470,8 @@ impl<
             "cfg.cpred_l2_type must match L2_CPRED"
         );
 
-        type BacT<const N: usize> = BACV2<N>;
-        type BpuT<const H: usize, const N: usize, const G: u32> = BPredUnitV2CL<H, N, G>;
+        type BacT<const N: usize, const P: bool> = BACV2<N, P>;
+        type BpuT<const H: usize, const N: usize, const G: u32, const P: bool> = BPredUnitV2CL<H, N, G, P>;
         type TransportT<const N: usize, const L: usize> = WindowTransport<N, L>;
         type RasT<const H: usize, const N: usize> = RAS<RAS_DEPTH, N, H>;
         type IpredT<const N: usize, const H: usize> =
@@ -447,23 +483,24 @@ impl<
             const FQ: usize,
             const PDB: usize,
             const L: usize,
-        > = FetchCL<N, WW, FQ, PDB, L>;
+            const TE: bool,
+        > = FetchCL<N, WW, FQ, PDB, L, TE>;
         type DecodeT<const N: usize, const WW: usize, const PB: usize, const DR: usize> =
             DecodeCL<N, WW, PB, DR>;
-        type BridgeT<const N: usize> = FrontendBridgeCL<N>;
+        type BridgeT<const N: usize, const L: usize> = FrontendBridgeCL<N, L>;
 
-        let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT>::construct());
+        let bridge = sim.add_named(&format!("{prefix}_bridge"), BridgeT::<NT, LANES>::construct());
         let bac = sim.add_named(
             &format!("{prefix}_bac"),
             if L2_ENABLE {
-                BacT::<NT>::construct_multi_cycle_with_latency(LATENCY)
+                BacT::<NT, PAIR_ENABLE>::construct_multi_cycle_with_latency(LATENCY)
             } else {
-                BacT::<NT>::construct()
+                BacT::<NT, PAIR_ENABLE>::construct()
             },
         );
         let bpu = sim.add_named(
             &format!("{prefix}_bpu"),
-            BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::construct_with_config(cfg),
+            BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::construct_with_config(cfg),
         );
         let btb = sim.add_named(&format!("{prefix}_btb"), BtbL1T::construct(0));
         let l1_cpred = match L1_CPRED {
@@ -499,10 +536,17 @@ impl<
                     &format!("{prefix}_bim_l2"),
                     BimL2T::<CPRED_L2_COUNTERS, HIST_DEPTH>::construct(),
                 )),
-                CPRED_TAGE => L2CPredHandle::Tage(sim.add_named(
-                    &format!("{prefix}_tage_l2"),
-                    TageV2CL::<4>::construct(),
-                )),
+                CPRED_TAGE => if LATENCY == 5 {
+                    L2CPredHandle::TageSc(sim.add_named(
+                        &format!("{prefix}_tage_sc_l2"),
+                        TageScL2T::construct(),
+                    ))
+                } else {
+                    L2CPredHandle::Tage(sim.add_named(
+                        &format!("{prefix}_tage_l2"),
+                        TageV2CL::<4>::construct(),
+                    ))
+                },
                 _ => unreachable!(),
             };
             (Some(tr), Some(bl2), Some(cp), Some(c2))
@@ -518,8 +562,13 @@ impl<
         let ftq = sim.add_named(&format!("{prefix}_ftq"), FtqT::<FTQ_N, NT, LANES>::construct());
         let fetch = sim.add_named(
             &format!("{prefix}_fetch"),
-            FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::construct(),
+            FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::construct(),
         );
+        let live_trace = if TRACE_ENABLE {
+            Some(sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct()))
+        } else {
+            None
+        };
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
             DecodeT::<NT, W, PB_CAP, DR_CAP>::construct_default(),
@@ -528,11 +577,11 @@ impl<
         // 1. Bridge -> Fetch, Decode, BAC.
         {
             let mut br = bridge.borrow_mut();
-            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::backward_ctrl_ref());
+            bind(&mut br.call_fetch_bc, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::backward_ctrl_ref());
             bind(&mut br.call_decode_bc, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::backward_ctrl_ref());
-            bind(&mut br.call_bac_bc, &bac, BacT::<NT>::tick_req_ref());
-            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp_ref());
-            bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::icache_resp2_ref());
+            bind(&mut br.call_bac_bc, &bac, BacT::<NT, PAIR_ENABLE>::tick_req_ref());
+            bind(&mut br.call_fetch_icache, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp_ref());
+            bind(&mut br.call_fetch_icache2, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::icache_resp2_ref());
         }
 
         // 2. BAC <-> BTB (or paired clear), BPU, WindowTransport (if L2), FTQ.
@@ -543,25 +592,32 @@ impl<
             } else {
                 bind(&mut b.btb_clear_req, &btb, BtbL1T::clear_req_ref());
             }
-            bind(&mut b.bpu_predict_ft, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::predict_ft_ref());
+            bind(&mut b.bpu_predict_ft, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::predict_ft_ref());
             if let Some(ref tr) = transport {
-                bind(&mut b.bpu_predict_ft_accept[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::predict_ft_accept_ref());
+                bind(&mut b.bpu_predict_ft_accept[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::predict_ft_accept_ref());
                 bind(&mut b.bpu_finalized_record[0], tr, TransportT::<NT, LATENCY>::finalized_record_ref());
+                if PAIR_ENABLE {
+                    bind(&mut b.bpu_finalized_record_b[0], tr, TransportT::<NT, LATENCY>::finalized_record_b_ref());
+                }
                 bind(&mut b.bpu_consume_finalized[0], tr, TransportT::<NT, LATENCY>::consume_finalized_ref());
                 bind(&mut b.bpu_retry_pending[0], tr, TransportT::<NT, LATENCY>::retry_pending_ref());
-                bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::void_inflight_ref());
-                bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::notify_ftq_full_ref());
+                bind(&mut b.bpu_void_inflight[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::void_inflight_ref());
+                bind(&mut b.bpu_notify_ftq_full[0], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::notify_ftq_full_ref());
                 bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::<FTQ_N, NT, LANES>::window_capacity_ref());
+                bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::<FTQ_N, NT, LANES>::early_insert_pair_ref());
+                bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::confirm_ft_ref());
+                bind(&mut b.ftq_override_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::override_ft_ref());
+                bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::<FTQ_N, NT, LANES>::retry_ft_ref());
             }
-            bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::update_ref());
-            bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::squash_ref());
-            bind(&mut b.bpu_is_reachable, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::is_reachable_ref());
+            bind(&mut b.bpu_update, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::update_ref());
+            bind(&mut b.bpu_squash, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::squash_ref());
+            bind(&mut b.bpu_is_reachable, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::is_reachable_ref());
             for tid in 0..NT {
-                bind(&mut b.bpu_resolve[tid], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::resolve_ref(tid));
+                bind(&mut b.bpu_resolve[tid], &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::resolve_ref(tid));
             }
-            bind(&mut b.bpu_train_filter, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::train_filter_ref());
-            bind(&mut b.bpu_released_rows, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::released_rows_ref());
-            bind(&mut b.bpu_btb_flush, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH>::btb_flush_req_ref());
+            bind(&mut b.bpu_train_filter, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::train_filter_ref());
+            bind(&mut b.bpu_released_rows, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::released_rows_ref());
+            bind(&mut b.bpu_btb_flush, &bpu, BpuT::<HIST_DEPTH, NT, GHR_WIDTH, PAIR_ENABLE>::btb_flush_req_ref());
             bind(&mut b.ftq_insert, &ftq, FtqT::<FTQ_N, NT, LANES>::bac_to_ftq_ref());
             bind(&mut b.ftq_squash, &ftq, FtqT::<FTQ_N, NT, LANES>::squash_ref());
             bind(&mut b.ftq_reset_state, &ftq, FtqT::<FTQ_N, NT, LANES>::reset_state_ref());
@@ -574,8 +630,8 @@ impl<
         // 3. BPU <-> BAC, L1/L2 BTB, L1/L2 CPred, RAS, IPred, WindowTransport.
         {
             let mut p = bpu.borrow_mut();
-            bind(&mut p.predict_resp, &bac, BacT::<NT>::predict_resp_in_ref());
-            bind(&mut p.squash_resp, &bac, BacT::<NT>::squash_resp_in_ref());
+            bind(&mut p.predict_resp, &bac, BacT::<NT, PAIR_ENABLE>::predict_resp_in_ref());
+            bind(&mut p.squash_resp, &bac, BacT::<NT, PAIR_ENABLE>::squash_resp_in_ref());
             bind(&mut p.btb_window_req, &btb, BtbL1T::fixed_window_req_ref());
             bind(&mut p.btb_update, &btb, BtbL1T::update_req_ref());
             bind(&mut p.btb_flush, &btb, BtbL1T::flush_req_ref());
@@ -600,6 +656,9 @@ impl<
                             bind(&mut p.cpred_chkpt_write[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::chkpt_write_ref());
                             bind(&mut p.cpred_chkpt_payload[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::chkpt_payload_at_ref());
                         }
+                        if PAIR_ENABLE {
+                            bind(&mut p.cpred_batch_lookup_at_ghr[0], gsh, G1::<GSH_CTRS, GHR_WIDTH, HIST_DEPTH>::batch_lookup_at_ghr_ref());
+                        }
                     }
                 }
                 L1CPredHandle::Bimodal(bim) => {
@@ -621,6 +680,9 @@ impl<
                             bind(&mut p.cpred_chkpt_write[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::chkpt_write_ref());
                             bind(&mut p.cpred_chkpt_payload[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::chkpt_payload_at_ref());
                         }
+                        if PAIR_ENABLE {
+                            bind(&mut p.cpred_batch_lookup_at_ghr[0], bim, B1::<GSH_CTRS, HIST_DEPTH>::batch_lookup_at_ghr_ref());
+                        }
                     }
                 }
             }
@@ -638,7 +700,7 @@ impl<
             if L2_ENABLE {
                 let tr = transport.as_ref().unwrap();
                 let bl2 = btb_l2.as_ref().unwrap();
-                bind(&mut p.predict_provisional[0], &bac, BacT::<NT>::predict_provisional_in_ref());
+                bind(&mut p.predict_provisional[0], &bac, BacT::<NT, PAIR_ENABLE>::predict_provisional_in_ref());
                 bind(&mut p.l2_transport_accept[0], tr, TransportT::<NT, LATENCY>::accept_ref());
                 bind(&mut p.l2_transport_due[0], tr, TransportT::<NT, LATENCY>::due_head_ref());
                 bind(&mut p.l2_transport_can_finalize[0], tr, TransportT::<NT, LATENCY>::can_finalize_ref());
@@ -651,6 +713,15 @@ impl<
                 bind(&mut p.btb_l2_flush[0], bl2, BtbL2T::<64>::flush_req_ref());
                 bind(&mut p.ras_peek_tos[0], &ras, RasT::<HIST_DEPTH, NT>::peek_tos_ref());
                 bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::<NT, HIST_DEPTH>::peek_lookup_ref());
+                if PAIR_ENABLE {
+                    bind(&mut p.predict_provisional_pair[0], &bac, BacT::<NT, PAIR_ENABLE>::predict_provisional_pair_in_ref());
+                    bind(&mut p.l2_transport_accept_pair[0], tr, TransportT::<NT, LATENCY>::accept_pair_ref());
+                    bind(&mut p.l2_transport_due_b[0], tr, TransportT::<NT, LATENCY>::due_head_b_ref());
+                    bind(&mut p.l2_transport_finalize_pair[0], tr, TransportT::<NT, LATENCY>::finalize_pair_ref());
+                    bind(&mut p.l2_transport_finalize_a_retry_b[0], tr, TransportT::<NT, LATENCY>::finalize_a_retry_b_ref());
+                    bind(&mut p.btb_window_peek[0], &btb, BtbL1T::fixed_window_peek_ref());
+                    bind(&mut p.btb_l2_window_peek[0], bl2, BtbL2T::<64>::committed_window_ref());
+                }
 
                 match l2_cpred.as_ref().unwrap() {
                     L2CPredHandle::Gshare(g2) => {
@@ -672,12 +743,28 @@ impl<
                     L2CPredHandle::Tage(t2) => {
                         bind(&mut p.tage_window_at[0], t2, TageV2CL::<4>::window_at_req_ref());
                         bind(&mut p.tage_window_result[0], t2, TageV2CL::<4>::window_result_req_ref());
+                        if PAIR_ENABLE {
+                            bind(&mut p.tage_window_result_b[0], t2, TageV2CL::<4>::window_result_b_req_ref());
+                        }
                         bind(&mut p.tage_flush_pipeline[0], t2, TageV2CL::<4>::flush_pipeline_req_ref());
                         bind(&mut p.tage_finalize_path[0], t2, TageV2CL::<4>::finalize_path_req_ref());
                         bind(&mut p.tage_retry_path[0], t2, TageV2CL::<4>::retry_path_req_ref());
                         bind(&mut p.tage_squash_path[0], t2, TageV2CL::<4>::squash_path_req_ref());
                         bind(&mut p.tage_checkpoint_image[0], t2, TageV2CL::<4>::checkpoint_image_req_ref());
                         bind(&mut p.tage_train_resolve[0], t2, TageV2CL::<4>::train_resolve_req_ref());
+                    }
+                    L2CPredHandle::TageSc(t2) => {
+                        bind(&mut p.tage_window_at[0], t2, TageScL2T::window_at_req_ref());
+                        bind(&mut p.tage_window_result[0], t2, TageScL2T::window_result_req_ref());
+                        if PAIR_ENABLE {
+                            bind(&mut p.tage_window_result_b[0], t2, TageScL2T::window_result_b_req_ref());
+                        }
+                        bind(&mut p.tage_flush_pipeline[0], t2, TageScL2T::flush_pipeline_req_ref());
+                        bind(&mut p.tage_finalize_path[0], t2, TageScL2T::finalize_path_req_ref());
+                        bind(&mut p.tage_retry_path[0], t2, TageScL2T::retry_path_req_ref());
+                        bind(&mut p.tage_squash_path[0], t2, TageScL2T::squash_path_req_ref());
+                        bind(&mut p.tage_checkpoint_image[0], t2, TageScL2T::checkpoint_image_req_ref());
+                        bind(&mut p.tage_train_resolve[0], t2, TageScL2T::train_resolve_req_ref());
                     }
                 }
             }
@@ -686,23 +773,31 @@ impl<
         // 4. Fetch <-> FTQ & Decode.
         {
             let mut f = fetch.borrow_mut();
-            bind(&mut f.bac_resteer, &bac, BacT::<NT>::fetch_resteer_ref());
+            bind(&mut f.bac_resteer, &bac, BacT::<NT, PAIR_ENABLE>::fetch_resteer_ref());
             bind(&mut f.fetch_to_decode, &decode, DecodeT::<NT, W, PB_CAP, DR_CAP>::fetch_from_ref());
             bind(&mut f.ftq_pop_head, &ftq, FtqT::<FTQ_N, NT, LANES>::pop_head_count_ref());
             bind(&mut f.ftq_peek_peek, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_peek_ref());
             bind(&mut f.ftq_peek_pair, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_pair_ref());
+            bind(&mut f.ftq_peek_pair_tokens, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_pair_tokens_ref());
+            bind(&mut f.ftq_peek_confirmed_head, &ftq, FtqT::<FTQ_N, NT, LANES>::peek_confirmed_head_committed_ref());
+            bind(&mut f.ftq_removed_tokens, &ftq, FtqT::<FTQ_N, NT, LANES>::get_removed_tokens_ref());
             bind(&mut f.ftq_peek_valid, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_valid_ref());
             bind(&mut f.ftq_peek_advance, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_advance_count_ref());
             bind(&mut f.ftq_peek_reset, &ftq, FtqT::<FTQ_N, NT, LANES>::ftq_peek_reset_ref());
+            if let Some(ref lt) = live_trace {
+                bind(&mut f.trace_lookup[0], lt, LiveTraceCacheCL::<32, 4>::lookup_ref());
+                bind(&mut f.trace_install[0], lt, LiveTraceCacheCL::<32, 4>::install_ref());
+                bind(&mut f.trace_flush[0], lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
+            }
         }
 
         // 5. Decode <-> Fetch & Bridge.
         {
             let mut d = decode.borrow_mut();
-            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_squash_to_fetch_ref());
-            bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT>::decode_bpu_correction_ref());
-            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::decode_drain_sel_ref());
-            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES>::get_fd_tid_not_empty_ref());
+            bind(&mut d.decode_squash_to_fetch, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::decode_squash_to_fetch_ref());
+            bind(&mut d.decode_bpu_correction, &bridge, BridgeT::<NT, LANES>::decode_bpu_correction_ref());
+            bind(&mut d.decode_drain_sel, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::decode_drain_sel_ref());
+            bind(&mut d.fetch_tid_not_empty, &fetch, FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::get_fd_tid_not_empty_ref());
         }
 
         Self {
@@ -719,7 +814,9 @@ impl<
             ipred,
             ftq,
             fetch,
+            live_trace,
             decode,
+            trace_cfg,
         }
     }
 }

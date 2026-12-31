@@ -270,3 +270,399 @@ pub const L2_HIT_LAT: usize = 10;
 pub const MAX_OP_LATENCY: usize = 20;
 pub const SQ_COMPLETE_POP_WIDTH: usize = 2;
 pub const LRSC_RESERVATION_SET_SIZE_EXP: usize = 6;
+
+// ---- Phase 0A: Two-taken BAC, decoded traces & wide delivery parameters ----
+// Reference values from Frontend §§2–2.1, BACv2 §6.2b, TAGEv2 §4.6,
+// ICache §4.8b, TraceCache §2, Decode §3, Rename §2, and Dispatch §§1–2.
+
+pub const EARLY_FTQ_DEFAULT: bool = false;
+pub const PAIR_ENABLE_DEFAULT: bool = false;
+pub const DUAL_FETCH_DEFAULT: bool = false;
+pub const TRACE_ENABLE_DEFAULT: bool = false;
+
+pub const DECODE_WIDTH_PARITY: usize = MAX_WIDTH;
+pub const DECODE_WIDTH_TRACE: usize = 4;
+pub const FTQ_ENTRIES_PAIRED_MIN: usize = 16;
+pub const TRANSPORT_GROUPS_PAIRED: usize = 5;
+pub const SKID_WINDOWS_PAIRED: usize = 10;
+
+pub const LINE_GENERATION_WIDTH: usize = 8;
+pub const TRACE_MASK_WIDTH: usize = 4;
+
+pub const TCT_ENTRIES: usize = 512;
+pub const TCT_READ_LANES: usize = 1;
+pub const TCT_RETRY_PERIOD: usize = 16;
+pub const TCT_THRESHOLD: usize = 8;
+pub const TCT_FEEDBACK_DEPTH: usize = 4;
+
+pub const SC_TABLES: usize = 3;
+pub const SC_ENTRIES_PER_TABLE: usize = 1024;
+pub const SC_THRESHOLD: i8 = 12;
+
+pub const TRACE_ENTRIES: usize = 128;
+pub const TRACE_WAYS: usize = 4;
+pub const TRACE_NUM_TAG_BANKS: usize = 4;
+pub const TRACE_MAX_VARIANTS_PER_PC: usize = 2;
+pub const TRACE_MAX_FTS_PER_BANK: usize = 2;
+pub const TRACE_MAX_FTS_TOTAL: usize = 2 * TRACE_MAX_FTS_PER_BANK;
+pub const TRACE_BUFFER_SIZE: usize = 32;
+pub const TRACE_BUFFER_ROWS: usize = TRACE_BUFFER_SIZE / RENAME_WIDTH;
+pub const TRACE_CAPTURE_SIZE: usize = 32;
+pub const TRACE_OVERLAP_COUNT: usize = 1;
+pub const TRACE_TEMPLATE_WIDTH_BITS: usize = 112;
+
+pub const DELIVERY_QUEUE_DEPTH: usize = 24;
+pub const DELIVERY_CREDIT_DELAY: usize = 2;
+
+pub const RENAME_CHECKPOINT_INTERVAL: usize = 16;
+pub const RENAME_CHECKPOINT_SLOTS_INTEGRATED: usize = 8;
+pub const ROB_ENTRIES_INTEGRATED: usize = 32;
+pub const RECOVERY_WIDTH: usize = 8;
+
+pub const DISPATCH_DEPTH: usize = 2 * RENAME_WIDTH;
+pub const INT_INSERT_WIDTH: usize = 6;
+pub const BRANCH_INSERT_WIDTH: usize = 3;
+pub const FP_INSERT_WIDTH: usize = 4;
+pub const VECTOR_INSERT_WIDTH: usize = 4;
+pub const MEM_INSERT_WIDTH: usize = 6;
+
+/// Named build matrix configurations from `docs/plans/2026-12-30-paired-frontend-trace-implementation.md`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrontendBuildPreset {
+    /// P: Current final insertion (1/1, trace off, Decode 8) — parity anchor.
+    P,
+    /// D: Final insertion with dual Fetch service (1/2, trace off, Decode 8).
+    D,
+    /// E4: Early scalar 4-stage TAGE without SC (1/1, trace off, Decode 8).
+    E4,
+    /// E5: Early scalar 5-stage TAGE-SC (1/1, trace off, Decode 8).
+    E5,
+    /// S: Early paired 5-stage TAGE-SC with scalar Fetch (2/1, trace off, Decode 8).
+    S,
+    /// W8: Paired conventional control, 8-wide ordinary Decode (2/2, trace off).
+    W8,
+    /// W4: Paired conventional control, 4-wide ordinary Decode (2/2, trace off).
+    W4,
+    /// T8: Paired + decoded trace cache, 8-wide ordinary Decode (2/2, trace on).
+    T8,
+    /// T4: Paired + decoded trace cache, 4-wide ordinary Decode (2/2, trace on).
+    T4,
+}
+
+/// Unified Phase 0A configuration contract spanning Frontend §§2–2.1,
+/// BACv2 §6.2b, ICache §4.8b, TraceCache §2, Decode §3, Rename §2, and Dispatch §§1–2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrontendTraceConfig {
+    pub max_threads: usize,
+    pub max_width: usize,
+    pub l2_enable: bool,
+    pub cpred_l2_tage: bool,
+    pub predict_latency: usize,
+    pub early_ftq: bool,
+    pub pair_enable: bool,
+    pub sc_enable: bool,
+    pub dual_fetch: bool,
+    pub trace_enable: bool,
+    pub trace_vector_enable: bool,
+    pub tct_enable: bool,
+    pub max_ft_per_cycle: usize,
+    pub max_taken_pred_per_cycle: usize,
+    pub max_fetch_req_per_cycle: usize,
+    pub ftq_entries: usize,
+    pub transport_groups: usize,
+    pub skid_windows: usize,
+    pub icache_num_banks: usize,
+    pub icache_twb_size: usize,
+    pub icache_resp_depth: usize,
+    pub itlb_lanes: usize,
+    pub line_generation_width: usize,
+    pub trace_mask_width: usize,
+    pub tct_entries: usize,
+    pub tct_read_lanes: usize,
+    pub tct_retry_period: usize,
+    pub tct_threshold: usize,
+    pub tct_feedback_depth: usize,
+    pub trace_entries: usize,
+    pub trace_ways: usize,
+    pub trace_num_tag_banks: usize,
+    pub trace_max_variants_per_pc: usize,
+    pub trace_max_fts_per_bank: usize,
+    pub trace_buffer_size: usize,
+    pub capture_size: usize,
+    pub overlap_count: usize,
+    pub decode_width: usize,
+    pub rename_width: usize,
+    pub delivery_queue_depth: usize,
+    pub delivery_credit_delay: usize,
+    pub rob_entries: usize,
+    pub checkpoint_interval: usize,
+    pub checkpoint_slots: usize,
+    pub recovery_width: usize,
+    pub dispatch_depth: usize,
+    pub int_insert_width: usize,
+    pub branch_insert_width: usize,
+    pub fp_insert_width: usize,
+    pub vector_insert_width: usize,
+    pub mem_insert_width: usize,
+}
+
+impl FrontendTraceConfig {
+    /// Construct a legal build preset from the implementation plan matrix.
+    pub const fn preset(preset: FrontendBuildPreset) -> Self {
+        let mut cfg = Self {
+            max_threads: MAX_THREADS,
+            max_width: MAX_WIDTH,
+            l2_enable: true,
+            cpred_l2_tage: true,
+            predict_latency: 4,
+            early_ftq: false,
+            pair_enable: false,
+            sc_enable: false,
+            dual_fetch: false,
+            trace_enable: false,
+            trace_vector_enable: true,
+            tct_enable: false,
+            max_ft_per_cycle: 1,
+            max_taken_pred_per_cycle: 1,
+            max_fetch_req_per_cycle: 1,
+            ftq_entries: FTQ_ENTRIES,
+            transport_groups: 4,
+            skid_windows: 4,
+            icache_num_banks: 1,
+            icache_twb_size: 4,
+            icache_resp_depth: 36,
+            itlb_lanes: 1,
+            line_generation_width: LINE_GENERATION_WIDTH,
+            trace_mask_width: TRACE_MASK_WIDTH,
+            tct_entries: TCT_ENTRIES,
+            tct_read_lanes: TCT_READ_LANES,
+            tct_retry_period: TCT_RETRY_PERIOD,
+            tct_threshold: TCT_THRESHOLD,
+            tct_feedback_depth: TCT_FEEDBACK_DEPTH,
+            trace_entries: TRACE_ENTRIES,
+            trace_ways: TRACE_WAYS,
+            trace_num_tag_banks: TRACE_NUM_TAG_BANKS,
+            trace_max_variants_per_pc: TRACE_MAX_VARIANTS_PER_PC,
+            trace_max_fts_per_bank: TRACE_MAX_FTS_PER_BANK,
+            trace_buffer_size: TRACE_BUFFER_SIZE,
+            capture_size: TRACE_CAPTURE_SIZE,
+            overlap_count: TRACE_OVERLAP_COUNT,
+            decode_width: DECODE_WIDTH_PARITY,
+            rename_width: RENAME_WIDTH,
+            delivery_queue_depth: DELIVERY_QUEUE_DEPTH,
+            delivery_credit_delay: DELIVERY_CREDIT_DELAY,
+            rob_entries: ROB_ENTRIES_INTEGRATED,
+            checkpoint_interval: RENAME_CHECKPOINT_INTERVAL,
+            checkpoint_slots: RENAME_CHECKPOINT_SLOTS_INTEGRATED,
+            recovery_width: RECOVERY_WIDTH,
+            dispatch_depth: DISPATCH_DEPTH,
+            int_insert_width: INT_INSERT_WIDTH,
+            branch_insert_width: BRANCH_INSERT_WIDTH,
+            fp_insert_width: FP_INSERT_WIDTH,
+            vector_insert_width: VECTOR_INSERT_WIDTH,
+            mem_insert_width: MEM_INSERT_WIDTH,
+        };
+        match preset {
+            FrontendBuildPreset::P => {}
+            FrontendBuildPreset::D => {
+                cfg.dual_fetch = true;
+                cfg.max_fetch_req_per_cycle = 2;
+                cfg.icache_num_banks = 4;
+                cfg.icache_twb_size = 8;
+                cfg.icache_resp_depth = 40;
+                cfg.itlb_lanes = 2;
+            }
+            FrontendBuildPreset::E4 => {
+                cfg.early_ftq = true;
+            }
+            FrontendBuildPreset::E5 => {
+                cfg.early_ftq = true;
+                cfg.sc_enable = true;
+                cfg.predict_latency = 5;
+                cfg.transport_groups = TRANSPORT_GROUPS_PAIRED;
+                cfg.skid_windows = 5;
+            }
+            FrontendBuildPreset::S => {
+                cfg.early_ftq = true;
+                cfg.pair_enable = true;
+                cfg.sc_enable = true;
+                cfg.predict_latency = 5;
+                cfg.max_ft_per_cycle = 2;
+                cfg.max_taken_pred_per_cycle = 2;
+                cfg.ftq_entries = FTQ_ENTRIES_PAIRED_MIN;
+                cfg.transport_groups = TRANSPORT_GROUPS_PAIRED;
+                cfg.skid_windows = SKID_WINDOWS_PAIRED;
+            }
+            FrontendBuildPreset::W8 => {
+                cfg.early_ftq = true;
+                cfg.pair_enable = true;
+                cfg.sc_enable = true;
+                cfg.dual_fetch = true;
+                cfg.predict_latency = 5;
+                cfg.max_ft_per_cycle = 2;
+                cfg.max_taken_pred_per_cycle = 2;
+                cfg.max_fetch_req_per_cycle = 2;
+                cfg.ftq_entries = FTQ_ENTRIES_PAIRED_MIN;
+                cfg.transport_groups = TRANSPORT_GROUPS_PAIRED;
+                cfg.skid_windows = SKID_WINDOWS_PAIRED;
+                cfg.icache_num_banks = 4;
+                cfg.icache_twb_size = 8;
+                cfg.icache_resp_depth = 40;
+                cfg.itlb_lanes = 2;
+            }
+            FrontendBuildPreset::W4 => {
+                cfg = Self::preset(FrontendBuildPreset::W8);
+                cfg.decode_width = DECODE_WIDTH_TRACE;
+            }
+            FrontendBuildPreset::T8 => {
+                cfg = Self::preset(FrontendBuildPreset::W8);
+                cfg.trace_enable = true;
+                cfg.tct_enable = true;
+            }
+            FrontendBuildPreset::T4 => {
+                cfg = Self::preset(FrontendBuildPreset::T8);
+                cfg.decode_width = DECODE_WIDTH_TRACE;
+            }
+        }
+        cfg
+    }
+
+    /// Minimum legal FTQ entry count per Frontend §2.
+    pub const fn min_ftq_entries(&self) -> usize {
+        if self.l2_enable {
+            (self.predict_latency * self.max_ft_per_cycle).next_power_of_two()
+        } else {
+            1
+        }
+    }
+
+    /// Validate all structural, width, depth and compatibility constraints.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_threads == 0 || !self.max_threads.is_power_of_two() {
+            return Err("max_threads must be a positive power of two");
+        }
+        if self.max_width == 0 {
+            return Err("max_width must be positive");
+        }
+        let expected_ft = if self.pair_enable { 2 } else { 1 };
+        if self.max_ft_per_cycle != expected_ft {
+            return Err("max_ft_per_cycle must equal 2 when pair_enable else 1");
+        }
+        if self.max_taken_pred_per_cycle != self.max_ft_per_cycle {
+            return Err("max_taken_pred_per_cycle must equal max_ft_per_cycle");
+        }
+        let expected_fetch = if self.dual_fetch { 2 } else { 1 };
+        if self.max_fetch_req_per_cycle != expected_fetch
+            || (self.max_fetch_req_per_cycle != 1 && self.max_fetch_req_per_cycle != 2)
+        {
+            return Err("max_fetch_req_per_cycle must be 2 when dual_fetch else 1");
+        }
+        if self.early_ftq && !self.l2_enable {
+            return Err("early_ftq requires l2_enable");
+        }
+        if self.pair_enable && (!self.early_ftq || !self.l2_enable || !self.cpred_l2_tage) {
+            return Err("pair_enable requires early_ftq, l2_enable, and TAGE L2");
+        }
+        if self.sc_enable && (!self.early_ftq || !self.l2_enable || !self.cpred_l2_tage) {
+            return Err("sc_enable requires early_ftq, l2_enable, and TAGE L2");
+        }
+        if self.l2_enable {
+            if self.cpred_l2_tage {
+                let expected_lat = if self.sc_enable { 5 } else { 4 };
+                if self.predict_latency != expected_lat {
+                    return Err("TAGE predict_latency must be 4 (SC off) or 5 (SC on)");
+                }
+            } else if self.predict_latency < 2 || self.predict_latency > u8::MAX as usize {
+                return Err("multi-cycle predict_latency must be in 2..=255");
+            }
+        }
+        if self.ftq_entries == 0 || !self.ftq_entries.is_power_of_two() {
+            return Err("ftq_entries must be a positive power of two");
+        }
+        if self.ftq_entries < self.min_ftq_entries() {
+            return Err("ftq_entries below minimum next_power_of_two(predict_latency * max_ft_per_cycle)");
+        }
+        if self.l2_enable && self.transport_groups < self.predict_latency {
+            return Err("transport_groups must be at least predict_latency");
+        }
+        if self.l2_enable && self.skid_windows < self.predict_latency * self.max_ft_per_cycle {
+            return Err("skid_windows must be at least predict_latency * max_ft_per_cycle");
+        }
+        if self.dual_fetch {
+            if self.icache_num_banks < 4 || !self.icache_num_banks.is_power_of_two() {
+                return Err("dual_fetch requires at least 4 power-of-two ICache banks");
+            }
+            if self.icache_twb_size < 8 || self.icache_resp_depth < 40 || self.itlb_lanes != 2 {
+                return Err("dual_fetch requires TWB >= 8, resp_depth >= 40, and itlb_lanes == 2");
+            }
+        } else if self.icache_num_banks == 0 || self.icache_twb_size == 0 || self.icache_resp_depth == 0 || self.itlb_lanes != 1 {
+            return Err("scalar fetch requires positive ICache depths and itlb_lanes == 1");
+        }
+        if self.decode_width == 0 || self.decode_width > self.max_width {
+            return Err("decode_width must be in 1..=max_width");
+        }
+        if self.rename_width != self.max_width {
+            return Err("rename_width must equal max_width");
+        }
+        if self.delivery_queue_depth == 0 || self.delivery_queue_depth % self.rename_width != 0 {
+            return Err("delivery_queue_depth must be a positive multiple of rename_width");
+        }
+        if self.delivery_credit_delay == 0 {
+            return Err("delivery_credit_delay must be positive");
+        }
+        if self.rob_entries == 0 || self.checkpoint_interval == 0 || self.checkpoint_slots < 2 || self.recovery_width == 0 {
+            return Err("invalid ROB or checkpoint sizing (checkpoint_slots must be >= 2)");
+        }
+        if self.dispatch_depth < self.rename_width {
+            return Err("dispatch_depth must be at least rename_width");
+        }
+        if self.int_insert_width == 0 || self.int_insert_width > IQ_SIZE_INT
+            || self.branch_insert_width == 0 || self.branch_insert_width > IQ_SIZE_BRANCH
+            || self.fp_insert_width == 0 || self.fp_insert_width > IQ_SIZE_FLOAT
+            || self.vector_insert_width == 0 || self.vector_insert_width > IQ_SIZE_VECTOR
+            || self.mem_insert_width < 2 || self.mem_insert_width > IQ_SIZE_MEM
+        {
+            return Err("dispatch insert width out of legal IQ bounds");
+        }
+        if self.line_generation_width == 0 || self.trace_mask_width == 0 || !self.trace_mask_width.is_power_of_two() {
+            return Err("invalid ICache line_generation_width or trace_mask_width");
+        }
+        if self.tct_entries < 32 || !self.tct_entries.is_power_of_two()
+            || (self.tct_read_lanes != 1 && self.tct_read_lanes != 2)
+            || self.tct_retry_period == 0 || self.tct_threshold == 0 || self.tct_feedback_depth == 0
+        {
+            return Err("invalid TCT configuration");
+        }
+        if self.trace_num_tag_banks == 0 || !self.trace_num_tag_banks.is_power_of_two()
+            || self.trace_ways == 0
+            || self.trace_max_variants_per_pc == 0 || self.trace_max_variants_per_pc > self.trace_ways
+            || self.trace_max_fts_per_bank == 0 || self.trace_max_fts_per_bank > 4
+        {
+            return Err("invalid TraceCache directory geometry");
+        }
+        let denom = self.trace_num_tag_banks.saturating_mul(self.trace_ways);
+        if denom == 0 || self.trace_entries == 0 || self.trace_entries % denom != 0 {
+            return Err("trace_entries must divide evenly by trace_num_tag_banks * trace_ways");
+        }
+        let rows_per_bank = self.trace_entries / denom;
+        if rows_per_bank == 0 || !rows_per_bank.is_power_of_two() {
+            return Err("TraceCache rowsPerBank must be a positive power of two");
+        }
+        if self.trace_buffer_size == 0
+            || self.trace_buffer_size % self.rename_width != 0
+            || self.trace_buffer_size < 2 * self.rename_width
+        {
+            return Err("trace_buffer_size must be a multiple of rename_width and hold one full 2-bank entry");
+        }
+        if self.capture_size < 2 * self.rename_width {
+            return Err("capture_size must hold at least one complete 2-bank trace entry");
+        }
+        Ok(())
+    }
+
+    pub fn assert_valid(&self) {
+        if let Err(msg) = self.validate() {
+            panic!("invalid FrontendTraceConfig: {msg}");
+        }
+    }
+}

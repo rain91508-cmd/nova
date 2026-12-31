@@ -28,10 +28,10 @@ use crate::cl::params::{
     CLUSTER_BASE_VECTOR, CLUSTER_BRANCH, CLUSTER_FLOAT, CLUSTER_INT, CLUSTER_MEM, CLUSTER_VECTOR,
     IQ_SIZE_BRANCH, IQ_SIZE_FLOAT, IQ_SIZE_INT, IQ_SIZE_MEM, IQ_SIZE_VECTOR, ISSUE_WIDTH,
     ISSUE_WIDTH_BRANCH, ISSUE_WIDTH_FLOAT, ISSUE_WIDTH_INT, ISSUE_WIDTH_VECTOR, MAX_THREADS,
-    NUM_CLUSTERS,
+    MAX_WIDTH, NUM_CLUSTERS,
 };
 use crate::cl::types::{IQBackwardContrib, IQWakeupMsg, SreThreadShadow};
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, PendingBatch, Sim};
+use ratchet::{bind, cl_component, cl_impl, probe, Caller, CompHandle, ClTrace, Pending, PendingBatch, ProbeState, Sim};
 
 pub const IQ_MAX_BROADCASTS: usize = ISSUE_WIDTH * NUM_CLUSTERS;
 pub const IQ_MAX_COMPLETIONS: usize = ISSUE_WIDTH * 2;
@@ -121,6 +121,102 @@ pub mod pure {
         } else {
             None
         }
+    }
+
+    use super::{
+        IssueAdmitBatchReq, IssueAdmitBatchResp, IssueAdmissionLimits, IssueAdmittedLane,
+        ISSUE_ADMIT_BATCH_RESP_EMPTY, MAX_SRC_REGS, MAX_WIDTH, NUM_CLUSTERS,
+    };
+
+    pub fn evaluate_admission(
+        req: IssueAdmitBatchReq,
+        limits: IssueAdmissionLimits,
+    ) -> IssueAdmitBatchResp {
+        let mut resp = ISSUE_ADMIT_BATCH_RESP_EMPTY;
+        let max_in = if req.count < limits.total_width {
+            req.count
+        } else {
+            limits.total_width
+        };
+        let lim = if max_in < MAX_WIDTH { max_in } else { MAX_WIDTH };
+
+        let mut used = [0usize; NUM_CLUSTERS];
+        let mut mem_started = false;
+
+        let mut i = 0usize;
+        while i < lim {
+            let ln = req.lanes[i];
+            if !ln.valid || ln.cluster >= NUM_CLUSTERS {
+                break;
+            }
+            let c = ln.cluster;
+            let free = req.free_slots[c].saturating_sub(used[c]);
+            let cap = limits.per_cluster[c].saturating_sub(used[c]);
+
+            // Dispatch §2: A memory batch requires at least two free slots at its start.
+            if c == CLUSTER_MEM && !mem_started {
+                if req.free_slots[CLUSTER_MEM] < 2 {
+                    break;
+                }
+                mem_started = true;
+            }
+
+            let reserve_slots = if c == CLUSTER_MEM && (ln.is_scalar_store || ln.is_vector_store) {
+                2usize
+            } else {
+                1usize
+            };
+
+            if free < reserve_slots || cap < reserve_slots {
+                // Oldest blocked lane stops younger lanes!
+                break;
+            }
+
+            let actual_slots = if c == CLUSTER_MEM && ln.is_vector_store && ln.vector_store_single_slot {
+                resp.mem_surplus_returned = resp.mem_surplus_returned.wrapping_add(1);
+                1usize
+            } else {
+                reserve_slots
+            };
+
+            // Refresh source readiness: latest older producer in THIS batch wins over scoreboard.
+            let mut src_ready = ln.sb_src_ready;
+            let mut src_prod_tag = ln.sb_src_prod_tag;
+            let sc = (ln.src_count as usize).min(MAX_SRC_REGS);
+            let mut s = 0usize;
+            while s < sc {
+                let sp = ln.src_phys[s];
+                let mut older_match: Option<u16> = None;
+                let mut j = 0usize;
+                while j < i {
+                    let prev = req.lanes[j];
+                    if prev.valid && prev.has_dest && prev.dest_phys == sp {
+                        older_match = Some(prev.rob_tag);
+                    }
+                    j = j.wrapping_add(1);
+                }
+                if let Some(ptag) = older_match {
+                    src_ready[s] = false;
+                    src_prod_tag[s] = ptag;
+                }
+                s = s.wrapping_add(1);
+            }
+
+            used[c] = used[c].wrapping_add(actual_slots);
+            resp.lanes[i] = IssueAdmittedLane {
+                valid: true,
+                cluster: c,
+                slots_allocated: actual_slots as u8,
+                rob_tag: ln.rob_tag,
+                src_ready,
+                src_prod_tag,
+            };
+            resp.accepted_count = resp.accepted_count.wrapping_add(1);
+            i = i.wrapping_add(1);
+        }
+
+        resp.cluster_writes = used;
+        resp
     }
 }
 
@@ -541,5 +637,241 @@ impl<const NT: usize> IQCL<NT> {
         contrib.free_iq_entries[0] = total_free;
         contrib.used_iq[0] = any_used;
         self.bc_contribution.call(contrib);
+    }
+}
+
+// ---- Phase 1Q: Configurable Issue Admission & Readiness Refresh (Dispatch §2) ----
+// Enforces configurable cluster write limits (default 6/3/4/4/6 for
+// INT/BRANCH/FP/VEC/MEM), MAX_WIDTH (8) total input records, oldest-blocked-lane
+// prefix stop, atomic 2-slot scalar store reservation, vector store 2-slot
+// reservation with 1-slot surplus return, same-batch producer ordering before
+// scoreboard lookup, and generation-checked wakeup (stale wakeups ignored).
+
+use crate::cl::params::{
+    BRANCH_INSERT_WIDTH, FP_INSERT_WIDTH, INT_INSERT_WIDTH, MAX_SRC_REGS, MEM_INSERT_WIDTH,
+    VECTOR_INSERT_WIDTH,
+};
+use crate::cl::types::ROB_TAG_NONE;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IssueAdmissionLimits {
+    pub total_width: usize,
+    /// Indexed by `CLUSTER_INT`, `CLUSTER_FLOAT`, `CLUSTER_BRANCH`, `CLUSTER_VECTOR`, `CLUSTER_MEM`.
+    pub per_cluster: [usize; NUM_CLUSTERS],
+}
+
+pub const ISSUE_ADMISSION_LIMITS_REF: IssueAdmissionLimits = IssueAdmissionLimits {
+    total_width: MAX_WIDTH,
+    per_cluster: [
+        INT_INSERT_WIDTH,    // CLUSTER_INT = 0 -> 6
+        FP_INSERT_WIDTH,     // CLUSTER_FLOAT = 1 -> 4
+        BRANCH_INSERT_WIDTH, // CLUSTER_BRANCH = 2 -> 3
+        VECTOR_INSERT_WIDTH, // CLUSTER_VECTOR = 3 -> 4
+        MEM_INSERT_WIDTH,    // CLUSTER_MEM = 4 -> 6
+    ],
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct IssueAdmitLaneReq {
+    pub valid: bool,
+    pub cluster: usize,
+    pub is_scalar_store: bool,
+    pub is_vector_store: bool,
+    /// True if vector store uses a single mem IQ slot (returns 1 surplus slot).
+    pub vector_store_single_slot: bool,
+    pub rob_tag: u16,
+    pub dest_phys: u16,
+    pub has_dest: bool,
+    pub src_count: u8,
+    pub src_phys: [u16; MAX_SRC_REGS],
+    /// Scoreboard-reported readiness & producer ROB tag before same-batch refresh.
+    pub sb_src_ready: [bool; MAX_SRC_REGS],
+    pub sb_src_prod_tag: [u16; MAX_SRC_REGS],
+}
+
+pub const ISSUE_ADMIT_LANE_EMPTY: IssueAdmitLaneReq = IssueAdmitLaneReq {
+    valid: false,
+    cluster: CLUSTER_INT,
+    is_scalar_store: false,
+    is_vector_store: false,
+    vector_store_single_slot: false,
+    rob_tag: ROB_TAG_NONE,
+    dest_phys: 0,
+    has_dest: false,
+    src_count: 0,
+    src_phys: [0; MAX_SRC_REGS],
+    sb_src_ready: [true; MAX_SRC_REGS],
+    sb_src_prod_tag: [ROB_TAG_NONE; MAX_SRC_REGS],
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IssueAdmitBatchReq {
+    pub count: usize,
+    pub lanes: [IssueAdmitLaneReq; MAX_WIDTH],
+    pub free_slots: [usize; NUM_CLUSTERS],
+}
+
+impl Default for IssueAdmitBatchReq {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            lanes: [ISSUE_ADMIT_LANE_EMPTY; MAX_WIDTH],
+            free_slots: [24, 12, 8, 8, 12],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IssueAdmittedLane {
+    pub valid: bool,
+    pub cluster: usize,
+    pub slots_allocated: u8,
+    pub rob_tag: u16,
+    pub src_ready: [bool; MAX_SRC_REGS],
+    pub src_prod_tag: [u16; MAX_SRC_REGS],
+}
+
+pub const ISSUE_ADMITTED_LANE_EMPTY: IssueAdmittedLane = IssueAdmittedLane {
+    valid: false,
+    cluster: CLUSTER_INT,
+    slots_allocated: 0,
+    rob_tag: ROB_TAG_NONE,
+    src_ready: [true; MAX_SRC_REGS],
+    src_prod_tag: [ROB_TAG_NONE; MAX_SRC_REGS],
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct IssueAdmitBatchResp {
+    pub accepted_count: usize,
+    pub cluster_writes: [usize; NUM_CLUSTERS],
+    pub mem_surplus_returned: usize,
+    pub lanes: [IssueAdmittedLane; MAX_WIDTH],
+}
+
+pub const ISSUE_ADMIT_BATCH_RESP_EMPTY: IssueAdmitBatchResp = IssueAdmitBatchResp {
+    accepted_count: 0,
+    cluster_writes: [0; NUM_CLUSTERS],
+    mem_surplus_returned: 0,
+    lanes: [ISSUE_ADMITTED_LANE_EMPTY; MAX_WIDTH],
+};
+
+/// Generation-checked wakeup event (Dispatch §2.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct GenWakeupEvent {
+    pub valid: bool,
+    pub dest_phys: u16,
+    pub producer_rob_tag: u16,
+}
+
+
+/// Phase 1Q standalone issue admission & generation-checked wakeup tracker (`IssueAdmissionCL`).
+#[cl_component]
+pub struct IssueAdmissionCL<const TRACKED: usize = 32> {
+    pub limits: IssueAdmissionLimits,
+
+    /// Tracked waiting entries to verify generation-checked wakeup rejection.
+    #[state(default = [ISSUE_ADMITTED_LANE_EMPTY; TRACKED])]
+    pub tracked: [IssueAdmittedLane; TRACKED],
+    #[state(default = 0)]
+    pub tracked_count: usize,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_admitted_total: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_wakeups_applied: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_wakeups_ignored: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_batch: Pending<IssueAdmitBatchResp>,
+    #[pending(vis = bypass)]
+    pending_wakeup: PendingBatch<GenWakeupEvent, 4>,
+    #[pending(vis = bypass)]
+    pending_cancel_tag: PendingBatch<u16, 4>,
+}
+
+impl<const TRACKED: usize> IssueAdmissionCL<TRACKED> {
+    pub fn construct(limits: IssueAdmissionLimits) -> Self {
+        assert!(limits.total_width >= 1 && limits.total_width <= MAX_WIDTH);
+        assert!(limits.per_cluster[CLUSTER_MEM] >= 2);
+        Self::cl_new(limits)
+    }
+}
+
+#[cl_impl]
+impl<const TRACKED: usize> IssueAdmissionCL<TRACKED> {
+    /// Admit oldest-first prefix under configured limits & return per-lane readiness.
+    #[callee(vis = bypass)]
+    pub fn admit_batch(&mut self, req: IssueAdmitBatchReq) -> IssueAdmitBatchResp {
+        let resp = pure::evaluate_admission(req, self.limits);
+        if resp.accepted_count > 0 {
+            self.pending_batch.set(resp);
+        }
+        resp
+    }
+
+    #[callee(vis = bypass)]
+    pub fn send_wakeup(&mut self, ev: GenWakeupEvent) {
+        if ev.valid {
+            self.pending_wakeup.push(ev);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn cancel_producer_tag(&mut self, rob_tag: u16) {
+        self.pending_cancel_tag.push(rob_tag);
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        // 1. Invalidate cancelled producer entries.
+        for ctag in self.pending_cancel_tag.drain() {
+            let mut i = 0usize;
+            while i < self.tracked_count {
+                if self.tracked[i].valid && self.tracked[i].rob_tag == ctag {
+                    self.tracked[i].valid = false;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+
+        // 2. Append newly admitted entries.
+        if let Some(batch) = self.pending_batch.try_consume() {
+            let mut i = 0usize;
+            while i < batch.accepted_count {
+                if self.tracked_count < TRACKED {
+                    self.tracked[self.tracked_count] = batch.lanes[i];
+                    self.tracked_count = self.tracked_count.wrapping_add(1);
+                }
+                i = i.wrapping_add(1);
+            }
+            probe!(self.perf_admitted_total += batch.accepted_count as u64);
+        }
+
+        // 3. Apply generation-checked wakeups (only exact `producer_rob_tag` matches wake a source!).
+        for ev in self.pending_wakeup.drain() {
+            let mut matched_any = false;
+            let mut i = 0usize;
+            while i < self.tracked_count {
+                if self.tracked[i].valid {
+                    let mut s = 0usize;
+                    while s < MAX_SRC_REGS {
+                        if !self.tracked[i].src_ready[s]
+                            && self.tracked[i].src_prod_tag[s] == ev.producer_rob_tag
+                        {
+                            self.tracked[i].src_ready[s] = true;
+                            matched_any = true;
+                        }
+                        s = s.wrapping_add(1);
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+            if matched_any {
+                probe!(self.perf_wakeups_applied += 1);
+            } else {
+                probe!(self.perf_stale_wakeups_ignored += 1);
+            }
+        }
     }
 }

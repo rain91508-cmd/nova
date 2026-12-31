@@ -62,7 +62,7 @@ use crate::cl::mmu::MMUCL;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
     BPU_GHR_WIDTH, CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT,
-    MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
+    FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
 };
 use crate::cl::params::{NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS};
 use crate::cl::pl2_cache::{
@@ -72,6 +72,7 @@ use crate::cl::pl2_cache::{
     IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
     PF_DEST_ICACHE,
 };
+use crate::cl::trace_cache::LiveTraceCacheCL;
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
     pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireDvmResp, WireError, WireSnoopResp,
@@ -155,7 +156,7 @@ struct BridgePopCounts {
 /// here, guaranteeing zero §5 combinational cycles and zero response drops
 /// under downstream backpressure.
 #[cl_component]
-pub struct O3CpuBridgeCL {
+pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRACE_ENABLE: bool = false> {
     #[state(default = [ICACHE_TO_FETCH_RESP_EMPTY; BRIDGE_Q])]
     st_ic_resp: [ICacheToFetchResp; BRIDGE_Q],
     #[state(default = 0)]
@@ -457,6 +458,8 @@ pub struct O3CpuBridgeCL {
     #[caller]
     pub ic_inv_req_out: Caller<IcInvReq, ()>,
     #[caller]
+    pub trace_flush_inv_out: Vec<Caller<(), ()>>,
+    #[caller]
     pub pl2_snoop_ack_out: Caller<SnoopInvAck, ()>,
     #[caller]
     pub pl2_ic_ack_out: Caller<IcInvAck, ()>,
@@ -465,14 +468,18 @@ pub struct O3CpuBridgeCL {
     pub release_ack_out: Caller<ReleaseAck, ()>,
 }
 
-impl O3CpuBridgeCL {
+impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_ENABLE> {
     pub fn construct() -> Self {
-        Self::cl_new()
+        let mut b = Self::cl_new();
+        if TRACE_ENABLE {
+            b.trace_flush_inv_out = vec![Caller::unbound()];
+        }
+        b
     }
 }
 
 #[cl_impl]
-impl O3CpuBridgeCL {
+impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_ENABLE> {
     #[callee(rdy = self.st_ic_count + self.q_ic_resp.len() < BRIDGE_Q)]
     pub fn icache_to_fetch_in(&mut self, resp: ICacheToFetchResp) {
         self.q_ic_resp.push(resp);
@@ -723,7 +730,7 @@ impl O3CpuBridgeCL {
             let idx = self.st_ic_head.wrapping_add(pops.ic) % BRIDGE_Q;
             self.fe_icache_resp.call(self.st_ic_resp[idx]);
             pops.ic = pops.ic.wrapping_add(1);
-            if MAX_FETCH_REQ_PER_CYCLE == 2
+            if LANES == 2
                 && pops.ic < self.st_ic_count
                 && self.fe_icache_resp2.rdy()
             {
@@ -858,6 +865,12 @@ impl O3CpuBridgeCL {
             while pops.ic_inv < self.st_ic_inv_count && self.ic_inv_req_out.rdy() {
                 let idx = self.st_ic_inv_head.wrapping_add(pops.ic_inv) % BRIDGE_Q;
                 self.ic_inv_req_out.call(self.st_ic_inv[idx]);
+                if TRACE_ENABLE {
+                    let tc_port = 0usize;
+                    if self.trace_flush_inv_out[tc_port].rdy() {
+                        self.trace_flush_inv_out[tc_port].call(());
+                    }
+                }
                 pops.ic_inv = pops.ic_inv.wrapping_add(1);
             }
         }
@@ -3209,15 +3222,23 @@ pub struct O3Cpu<
     const L1_CPRED: u8 = CPRED_GSHARE,
     const L2_CPRED: u8 = CPRED_GSHARE,
     const PREFETCH_PORT: bool = true,
+    const LANES: usize = MAX_FETCH_REQ_PER_CYCLE,
+    const IC_TWB: usize = 4,
+    const IC_RESP: usize = 36,
+    const IC_BANKS: usize = 1,
+    const IC_BANK_SETS: usize = 8,
+    const PAIR_ENABLE: bool = false,
+    const FTQ_N: usize = FTQ_ENTRIES,
+    const TRACE_ENABLE: bool = false,
 > {
-    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>,
-    pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>>,
-    pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>>,
+    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
+    pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>>,
+    pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, NT, LANES>>,
     pub l1d:
         CompHandle<L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>>,
     pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
-    pub bridge: CompHandle<O3CpuBridgeCL>,
+    pub bridge: CompHandle<O3CpuBridgeCL<LANES, TRACE_ENABLE>>,
     /// PL2 residual service boundary sink: order-cut completion
     /// routes to the LSQ (rebound in build); only the return
     /// hint stays counted here.
@@ -3267,34 +3288,39 @@ impl<
         const L1_CPRED: u8,
         const L2_CPRED: u8,
         const PREFETCH_PORT: bool,
-    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT>
+        const LANES: usize,
+        const IC_TWB: usize,
+        const IC_RESP: usize,
+        const IC_BANKS: usize,
+        const IC_BANK_SETS: usize,
+        const PAIR_ENABLE: bool,
+        const FTQ_N: usize,
+        const TRACE_ENABLE: bool,
+    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
-        type IcT = ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, 4, 36>;
-        // Spec section 2 default geometry, in parameter order:
-        // DTLBEntries 64, ITLBEntries 16, WalkCacheEntriesPerLevel 32,
-        // L2Sets 256, L2Ways 8, NumWalkers 4, MissQueueDepth 8,
-        // RespQueueDepth 16, DTLBWays 4, DTLBBanks 8, ITLBWays 4,
-        // L2Banks 2, L2ReqPerCycle 2, DTLBPorts 7. The last two
-        // parameters keep defaults: WalkCacheLookupsPerCycle 1, NT.
-        type MmuT = MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7>;
+        type IcT<const TWB: usize, const RD: usize, const L: usize, const B: usize, const BS: usize> =
+            ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, TWB, RD, L, B, BS>;
+        type MmuT<const N: usize, const L: usize> =
+            MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, N, L>;
         type L1dT = L1DCacheCL<16, 4, DCACHE_READ_PORTS, RESPONSE_BUFFER_DEPTH, L1D_NUM_SBUF_LINES>;
         type Pl2T = PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32>;
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
+        type BrT<const L: usize, const TE: bool> = O3CpuBridgeCL<L, TE>;
 
         let core =
-            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED>::build(
+            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>::build(
                 sim,
                 &format!("{prefix}_core"),
                 trap_latency,
                 ipred_enabled,
             );
-        let icache = sim.add_named(&format!("{prefix}_icache"), IcT::construct());
-        let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::construct());
+        let icache = sim.add_named(&format!("{prefix}_icache"), IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::construct());
+        let mmu = sim.add_named(&format!("{prefix}_mmu"), MmuT::<NT, LANES>::construct());
         let l1d = sim.add_named(&format!("{prefix}_l1d"), L1dT::construct());
         let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct_demand_wire());
         let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());
-        let bridge = sim.add_named(&format!("{prefix}_bridge"), O3CpuBridgeCL::construct());
+        let bridge = sim.add_named(&format!("{prefix}_bridge"), BrT::<LANES, TRACE_ENABLE>::construct());
         let pl2_service_sink = sim.add_named(
             &format!("{prefix}_pl2_service_sink"),
             PL2ServiceSinkCL::construct(),
@@ -3363,7 +3389,7 @@ impl<
         // 1. Frontend Fetch -> ICacheV2CL -> MMUCL (forward requests); responses via Bridge.
         {
             let mut f = core.frontend.fetch.borrow_mut();
-            bind(&mut f.icache_req, &icache, IcT::icache_from_fetch_ref());
+            bind(&mut f.icache_req, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::icache_from_fetch_ref());
             // Fetch fence.i flush merges with DVM ICache flush
             // in the participant adapter (origin-tracked ack).
             bind(
@@ -3377,16 +3403,16 @@ impl<
             bind(
                 &mut ic.icache_to_fetch,
                 &bridge,
-                O3CpuBridgeCL::icache_to_fetch_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::icache_to_fetch_in_ref(),
             );
             bind(
                 &mut ic.icache_to_fetch2,
                 &bridge,
-                O3CpuBridgeCL::icache_to_fetch_in2_ref(),
+                BrT::<LANES, TRACE_ENABLE>::icache_to_fetch_in2_ref(),
             );
-            bind(&mut ic.itlb_req, &mmu, MmuT::itlb_req_ref());
-            bind(&mut ic.itlb_req2, &mmu, MmuT::itlb_req2_ref());
-            bind(&mut ic.mmu_fence, &mmu, MmuT::mmu_fence_ref());
+            bind(&mut ic.itlb_req, &mmu, MmuT::<NT, LANES>::itlb_req_ref());
+            bind(&mut ic.itlb_req2, &mmu, MmuT::<NT, LANES>::itlb_req2_ref());
+            bind(&mut ic.mmu_fence, &mmu, MmuT::<NT, LANES>::mmu_fence_ref());
             bind(
                 &mut ic.flush_ack,
                 &dvm_participant,
@@ -3397,7 +3423,7 @@ impl<
             bind(
                 &mut ic.ic_inv_ack,
                 &bridge,
-                O3CpuBridgeCL::ic_inv_ack_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::ic_inv_ack_in_ref(),
             );
         }
 
@@ -3405,19 +3431,19 @@ impl<
         bind(
             &mut core.iew.lsq.borrow_mut().translate_req,
             &bridge,
-            O3CpuBridgeCL::lsq_translate_req_in_ref(),
+            BrT::<LANES, TRACE_ENABLE>::lsq_translate_req_in_ref(),
         );
         {
             let mut m = mmu.borrow_mut();
             bind(
                 &mut m.translate_result,
                 &bridge,
-                O3CpuBridgeCL::mmu_translate_result_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::mmu_translate_result_in_ref(),
             );
             bind(
                 &mut m.itlb_resp,
                 &bridge,
-                O3CpuBridgeCL::mmu_itlb_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::mmu_itlb_resp_in_ref(),
             );
             // Walker PTE reads and Svadu A/D CAS route to PL2.
             bind(&mut m.mmu_pl2_req, &pl2, Pl2T::mmu_pl2_req_ref());
@@ -3425,7 +3451,7 @@ impl<
             bind(
                 &mut m.itlb_resp2,
                 &bridge,
-                O3CpuBridgeCL::mmu_itlb_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::mmu_itlb_resp_in_ref(),
             );
         }
 
@@ -3433,12 +3459,12 @@ impl<
         bind(
             &mut core.iew.lsq.borrow_mut().dcache_load_req,
             &bridge,
-            O3CpuBridgeCL::lsq_load_pa_req_in_ref(),
+            BrT::<LANES, TRACE_ENABLE>::lsq_load_pa_req_in_ref(),
         );
         bind(
             &mut core.iew.lsq.borrow_mut().dcache_store_pa_req,
             &bridge,
-            O3CpuBridgeCL::lsq_store_pa_req_in_ref(),
+            BrT::<LANES, TRACE_ENABLE>::lsq_store_pa_req_in_ref(),
         );
         // Fence order cut (PL2 spec 6.3): LSQ issues the cut,
         // PL2 completion returns to the LSQ, which holds
@@ -3472,12 +3498,12 @@ impl<
             bind(
                 &mut d.lsq_dcache_va_probe_resp,
                 &bridge,
-                O3CpuBridgeCL::l1d_va_probe_resp_ref(),
+                BrT::<LANES, TRACE_ENABLE>::l1d_va_probe_resp_ref(),
             );
             bind(
                 &mut d.lsq_dcache_load_resp,
                 &bridge,
-                O3CpuBridgeCL::l1d_load_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::l1d_load_resp_in_ref(),
             );
             // Paired status/echo route to the LSQ Parent router
             // (ADR-0005), not the bridge sink. The Parent paired
@@ -3510,7 +3536,7 @@ impl<
             bind(
                 &mut d.lsq_dcache_store_resp,
                 &bridge,
-                O3CpuBridgeCL::l1d_store_resp_ref(),
+                BrT::<LANES, TRACE_ENABLE>::l1d_store_resp_ref(),
             );
             bind(&mut d.l1d_pl2_load_req, &pl2, Pl2T::l1d_pl2_load_req_ref());
             // Speculative PL2 demand (PL2 spec 1.1): C1 offer and
@@ -3531,7 +3557,7 @@ impl<
             bind(
                 &mut d.snoop_inv_ack,
                 &bridge,
-                O3CpuBridgeCL::l1d_snoop_ack_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::l1d_snoop_ack_in_ref(),
             );
         }
         {
@@ -3552,17 +3578,17 @@ impl<
             bind(
                 &mut l2.l1d_pl2_load_resp,
                 &bridge,
-                O3CpuBridgeCL::pl2_load_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_load_resp_in_ref(),
             );
             bind(
                 &mut l2.l1d_pl2_store_resp,
                 &bridge,
-                O3CpuBridgeCL::pl2_store_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_store_resp_in_ref(),
             );
             bind(
                 &mut l2.pl2_refill_push,
                 &bridge,
-                O3CpuBridgeCL::pl2_refill_push_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_refill_push_in_ref(),
             );
             bind(
                 &mut l2.cache_ctrl_ack,
@@ -3573,28 +3599,28 @@ impl<
             bind(
                 &mut l2.ic_mem_resp,
                 &bridge,
-                O3CpuBridgeCL::pl2_ic_mem_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_ic_mem_resp_in_ref(),
             );
             bind(
                 &mut l2.mmu_pl2_resp,
                 &bridge,
-                O3CpuBridgeCL::pl2_mmu_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_mmu_resp_in_ref(),
             );
             bind(
                 &mut l2.mmu_pl2_ad_resp,
                 &bridge,
-                O3CpuBridgeCL::pl2_ad_resp_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_ad_resp_in_ref(),
             );
             bind(
                 &mut l2.async_fault,
                 &bridge,
-                O3CpuBridgeCL::pl2_async_fault_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_async_fault_in_ref(),
             );
             // Prefetch delivery/feedback to their real consumers.
             bind(
                 &mut l2.ic_prefetch_push,
                 &bridge,
-                O3CpuBridgeCL::pl2_ic_prefetch_push_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_ic_prefetch_push_in_ref(),
             );
             bind(
                 &mut l2.ipf_feedback,
@@ -3616,7 +3642,7 @@ impl<
             bind(
                 &mut l2.bridge_undrained_probe,
                 &bridge,
-                O3CpuBridgeCL::undrained_probe_ref(),
+                BrT::<LANES, TRACE_ENABLE>::undrained_probe_ref(),
             );
             // Snoop/back-invalidation (PL2 spec 5.3/5.4): requests
             // and acknowledgments cross registered bridge queues;
@@ -3625,12 +3651,12 @@ impl<
             bind(
                 &mut l2.snoop_inv_req,
                 &bridge,
-                O3CpuBridgeCL::pl2_snoop_inv_req_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_snoop_inv_req_in_ref(),
             );
             bind(
                 &mut l2.ic_inv_req,
                 &bridge,
-                O3CpuBridgeCL::pl2_ic_inv_req_in_ref(),
+                BrT::<LANES, TRACE_ENABLE>::pl2_ic_inv_req_in_ref(),
             );
             bind(&mut l2.release_event, &cache_ctrl, CcT::release_event_ref());
             bind(
@@ -3677,17 +3703,17 @@ impl<
         // flush into the BPU.
         {
             let mut dp = dvm_participant.borrow_mut();
-            bind(&mut dp.ic_flush_out, &icache, IcT::flush_req_ref());
+            bind(&mut dp.ic_flush_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::flush_req_ref());
             bind(
                 &mut dp.local_ic_ack_out,
                 &bridge,
-                O3CpuBridgeCL::icache_flush_ack_ref(),
+                BrT::<LANES, TRACE_ENABLE>::icache_flush_ack_ref(),
             );
             bind(&mut dp.dvm_ic_ack_out, &pl2, Pl2T::dvm_ic_flush_ack_ref());
             bind(
                 &mut dp.bp_flush_out,
                 &core.frontend.bpu,
-                BPredUnitV2CL::<MAX_BPU_HISTORY_DEPTH, NT, BPU_GHR_WIDTH>::btb_flush_req_ref(),
+                BPredUnitV2CL::<MAX_BPU_HISTORY_DEPTH, NT, BPU_GHR_WIDTH, PAIR_ENABLE>::btb_flush_req_ref(),
             );
         }
         bind(
@@ -3808,7 +3834,7 @@ impl<
             bind(
                 &mut pf.ic_epoch_query,
                 &icache,
-                IcT::flush_epoch_query_ref(),
+                IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::flush_epoch_query_ref(),
             );
         }
         // Recorder IRQ level into the core CSR file (mip.MEIP).
@@ -3821,21 +3847,21 @@ impl<
         bind(
             &mut core.iew.lsq.borrow_mut().async_fault_record,
             &bridge,
-            O3CpuBridgeCL::lsq_async_fault_in_ref(),
+            BrT::<LANES, TRACE_ENABLE>::lsq_async_fault_in_ref(),
         );
         {
             let mut cc = cache_ctrl.borrow_mut();
             bind(
                 &mut cc.release,
                 &bridge,
-                O3CpuBridgeCL::cache_ctrl_release_ref(),
+                BrT::<LANES, TRACE_ENABLE>::cache_ctrl_release_ref(),
             );
             bind(&mut cc.cache_ctrl_cmd_l1d, &l1d, L1dT::cache_ctrl_cmd_ref());
             bind(&mut cc.cache_ctrl_cmd_pl2, &pl2, Pl2T::cache_ctrl_cmd_ref());
             bind(
                 &mut cc.cache_ctrl_ack,
                 &bridge,
-                O3CpuBridgeCL::cache_ctrl_ack_ref(),
+                BrT::<LANES, TRACE_ENABLE>::cache_ctrl_ack_ref(),
             );
             bind(&mut cc.release_ack_out, &pl2, Pl2T::release_ack_ref());
         }
@@ -3846,16 +3872,16 @@ impl<
             bind(
                 &mut br.fe_icache_resp,
                 &core.frontend.bridge,
-                FrontendBridgeCL::<NT>::icache_resp_ref(),
+                FrontendBridgeCL::<NT, LANES>::icache_resp_ref(),
             );
             bind(
                 &mut br.fe_icache_resp2,
                 &core.frontend.bridge,
-                FrontendBridgeCL::<NT>::icache_resp2_ref(),
+                FrontendBridgeCL::<NT, LANES>::icache_resp2_ref(),
             );
-            bind(&mut br.ic_itlb_resp, &icache, IcT::itlb_resp_ref());
-            bind(&mut br.ic_itlb_resp2, &icache, IcT::itlb_resp2_ref());
-            bind(&mut br.mmu_translate_req, &mmu, MmuT::translate_req_ref());
+            bind(&mut br.ic_itlb_resp, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::itlb_resp_ref());
+            bind(&mut br.ic_itlb_resp2, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::itlb_resp2_ref());
+            bind(&mut br.mmu_translate_req, &mmu, MmuT::<NT, LANES>::translate_req_ref());
             bind(
                 &mut br.l1d_store_pa_req,
                 &l1d,
@@ -3897,10 +3923,10 @@ impl<
                 L1dT::l1d_pl2_store_resp_ref(),
             );
             bind(&mut br.l1d_refill_push, &l1d, L1dT::pl2_refill_push_ref());
-            bind(&mut br.ic_mem_resp_out, &icache, IcT::mem_resp_ref());
-            bind(&mut br.ic_pf_push_out, &icache, IcT::ic_prefetch_push_ref());
-            bind(&mut br.mmu_pl2_resp_out, &mmu, MmuT::mmu_pl2_resp_ref());
-            bind(&mut br.mmu_ad_resp_out, &mmu, MmuT::mmu_pl2_ad_resp_ref());
+            bind(&mut br.ic_mem_resp_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::mem_resp_ref());
+            bind(&mut br.ic_pf_push_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::ic_prefetch_push_ref());
+            bind(&mut br.mmu_pl2_resp_out, &mmu, MmuT::<NT, LANES>::mmu_pl2_resp_ref());
+            bind(&mut br.mmu_ad_resp_out, &mmu, MmuT::<NT, LANES>::mmu_pl2_ad_resp_ref());
             bind(
                 &mut br.async_fault_record_out,
                 &async_fault_recorder,
@@ -3911,7 +3937,10 @@ impl<
                 &l1d,
                 L1dT::snoop_inv_req_ref(),
             );
-            bind(&mut br.ic_inv_req_out, &icache, IcT::ic_inv_req_ref());
+            bind(&mut br.ic_inv_req_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::ic_inv_req_ref());
+            if let Some(ref lt) = core.frontend.live_trace {
+                bind(&mut br.trace_flush_inv_out[0], lt, LiveTraceCacheCL::<32, 4>::flush_inv_ref());
+            }
             bind(&mut br.pl2_snoop_ack_out, &pl2, Pl2T::snoop_inv_ack_ref());
             bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());
             bind(
@@ -3923,7 +3952,7 @@ impl<
         bind(
             &mut core.iew.write_back.borrow_mut().wb_fault,
             &bridge,
-            O3CpuBridgeCL::wb_fault_ref(),
+            BrT::<LANES, TRACE_ENABLE>::wb_fault_ref(),
         );
 
         // 5. External TLBI barrier: squash trigger to commit,
@@ -3942,7 +3971,7 @@ impl<
                 &core.iew.lsq,
                 LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::lsq_tlbi_inv_ref(),
             );
-            bind(&mut tc.mmu_tlbi_inv, &mmu, MmuT::mmu_tlbi_inv_ref());
+            bind(&mut tc.mmu_tlbi_inv, &mmu, MmuT::<NT, LANES>::mmu_tlbi_inv_ref());
             bind(
                 &mut tc.tlbi_complete,
                 &dvm_participant,

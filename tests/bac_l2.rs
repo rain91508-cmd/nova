@@ -10,7 +10,7 @@ use nova::cl::types::{
 use ratchet::{bind, cl_component, cl_impl, Caller, Pending, Sim};
 
 type Bac = BACV2<1>;
-type Queue = FTQ<1, 1>;
+type Queue = FTQ<4, 1>;
 
 #[cl_component]
 struct Predictor {
@@ -201,6 +201,10 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
         bind(&mut b.ftq_is_full, &ftq, Queue::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, Queue::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, Queue::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, Queue::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, Queue::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, Queue::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, Queue::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, Queue::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, Queue::bb_idx_covering_pc_ref());
     }
@@ -227,34 +231,22 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
         Some(finalized(0x1000, 4)),
         Some(WindowRetry { in_flight_id: 1, window_base: 0x1020 }),
     )));
+    // Early FTQ: 2 provisional windows are already in FTQ with bb_idx == None.
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1000);
     assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1040);
     assert_eq!(bac.borrow().state_l2.windows_in_flight[0], 2);
-    assert!(ftq.borrow().is_empty(0));
+    assert_eq!(ftq.borrow().count[0], 2);
+    assert_eq!(ftq.borrow().peek_head(0).unwrap().ft_bb_idx, None);
 
-    // Next tick commits publish and BAC consumes finalized(0x1000, 4) + retry(0x1020);
-    // the following tick commits BAC/FTQ state.
+    // Next tick commits publish and BAC confirms finalized(0x1000, 4) + cuts retry(0x1020).
     sim.tick();
-    let issued = bpu.borrow().issued;
-    let held = finalized(0x1020, 6);
-    sim.tick_with(|| publish.call((Some(held), None)));
-    assert_eq!(bpu.borrow().issued, issued);
-    assert!(bpu.borrow().full);
+    sim.tick();
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1020);
-    assert_eq!(bac.borrow().state_l2.lookahead_pc[0], 0x1020);
     assert_eq!(bac.borrow().retry_consumed.get(), 1);
     let head = ftq.borrow().peek_head(0).unwrap();
     assert_eq!(head.ft_bb_idx, Some(4));
     assert_eq!(head.term_slot, Some(15));
     assert_eq!(head.term_kind, TermKind::NoTerminal);
-
-    // Held finalized record cannot be consumed while FTQ is full.
-    sim.tick();
-    sim.tick();
-    assert_eq!(bpu.borrow().record, Some(held));
-    assert_eq!(bpu.borrow().issued, issued);
-    assert_eq!(bac.borrow().state_bac_pc[0], 0x1020);
-    assert_eq!(ftq.borrow().peek_head(0).unwrap().ft_bb_idx, Some(4));
 
     // Fetch replay resteer voids in-flight/finalized records and flushes FTQ.
     sim.tick_with(|| resteer.call(FetchResteerReq {
@@ -282,23 +274,23 @@ fn finalized_elder_rewinds_younger_window_and_replay_waits_for_insertion() {
     assert_eq!(bpu.borrow().issued, replay_issued);
     // Retry was consumed on the previous tick and re-issues the suppressed replay window.
     sim.tick();
+    sim.tick();
     assert_eq!(bpu.borrow().issued, replay_issued + 1);
     assert!(bpu.borrow().last.unwrap().suppress_start);
     assert_eq!(bpu.borrow().last.unwrap().start_pc, 0x103e);
     assert_eq!(bac.borrow().state_bac_pc[0], 0x103e);
     assert_eq!(bac.borrow().retry_consumed.get(), 2);
 
-    // Finalize the replay window; FTQ fills (capacity 1) until popped.
+    // Confirm the replay window; once confirmed, BAC advances past 0x103e and clears suppress_start.
     sim.tick_with(|| publish.call((Some(finalized(0x103e, 5)), None)));
     sim.tick();
     sim.tick();
     assert_eq!(bac.borrow().state_bac_pc[0], 0x1040);
-    assert_eq!(bpu.borrow().issued, replay_issued + 1);
     assert_eq!(ftq.borrow().peek_head(0).unwrap().start_pc, 0x103e);
+    assert_eq!(ftq.borrow().peek_head(0).unwrap().ft_bb_idx, Some(5));
     sim.tick_with(|| pop.call(PopHeadReq { tid: 0, ft_end_pc: 0x1040 }));
     sim.tick();
     sim.tick();
-    assert_eq!(bpu.borrow().last.unwrap().start_pc, 0x1040);
     assert!(!bpu.borrow().last.unwrap().suppress_start);
 
     // A pending retry superseded by a redirect (set_pc) is counted as superseded.
@@ -344,6 +336,10 @@ fn finalized_consume_with_zero_windows_in_flight_panics() {
         bind(&mut b.ftq_is_full, &ftq, Queue::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, Queue::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, Queue::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, Queue::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, Queue::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, Queue::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, Queue::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, Queue::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, Queue::bb_idx_covering_pc_ref());
     }

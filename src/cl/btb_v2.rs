@@ -370,3 +370,329 @@ impl<
         }
     }
 }
+
+// ---- Phase 1B: Lookahead Paired BTB & Dual-Bank L2 Refill (BTBv2 §§2, 4.2a–4.4) ----
+// - Registers a pair descriptor candidate from the earlier group leader, holds it
+//   through stalls, and invalidates it on redirect/correction/context/code-inv/owner-change.
+// - Matches both starts and the entire predicted A member prefix (last-halfword keys).
+// - Enforces bit-5 bank separation for lane B, rejects same-bank B, split, alias,
+//   wrong prefix, or stale owner generation.
+// - Learns descriptors from resolved complete prefixes & alternative B paths.
+// - Buffers up to 2 full L2 window refills with backpressure (no silent loss).
+
+use crate::cl::pair_predict::{PairDescriptor, PAIR_DESCRIPTOR_EMPTY};
+use crate::cl::types::{BtbOwnerRef, BTB_OWNER_REF_EMPTY};
+use ratchet::{probe, PendingBatch, ProbeState};
+
+pub const PAIR_DESC_SETS: usize = 64;
+pub const PAIR_DESC_WAYS: usize = 2;
+pub const PAIR_REFILL_BUF_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairDescSlot {
+    pub valid: bool,
+    pub leader_pc: u64,
+    pub owner: BtbOwnerRef,
+    pub desc: PairDescriptor,
+}
+
+pub const PAIR_DESC_SLOT_EMPTY: PairDescSlot = PairDescSlot {
+    valid: false,
+    leader_pc: 0,
+    owner: BTB_OWNER_REF_EMPTY,
+    desc: PAIR_DESCRIPTOR_EMPTY,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct BtbRefillEntry {
+    pub valid: bool,
+    pub window_base: u64,
+    pub bank: u8,
+}
+
+pub const BTB_REFILL_EMPTY: BtbRefillEntry = BtbRefillEntry {
+    valid: false,
+    window_base: 0,
+    bank: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedBtbLookupReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub a_start: u64,
+    pub a_target: u64,
+    pub a_member_mask: u16,
+    pub is_split: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedBtbLookupResp {
+    pub candidate_hit: bool,
+    pub desc: PairDescriptor,
+    pub same_bank_rejected: bool,
+    pub stale_owner_rejected: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PairedBtbLearnReq {
+    pub valid: bool,
+    pub leader_pc: u64,
+    pub expected_owner: BtbOwnerRef,
+    pub desc: PairDescriptor,
+}
+
+#[cl_component]
+pub struct LookaheadPairedBtbCL<
+    const SETS: usize = PAIR_DESC_SETS,
+    const WAYS: usize = PAIR_DESC_WAYS,
+> {
+    /// Pair descriptor table indexed by leader window.
+    #[state(default = [[PAIR_DESC_SLOT_EMPTY; WAYS]; SETS])]
+    pub table: [[PairDescSlot; WAYS]; SETS],
+    /// Monotonic owner generation per (set, way) for delayed feedback validation.
+    #[state(default = [[1; WAYS]; SETS])]
+    pub owner_gen: [[u8; WAYS]; SETS],
+    /// Registered candidate from the earlier group leader (held through stalls).
+    #[state(default = PAIR_DESCRIPTOR_EMPTY)]
+    pub reg_candidate: PairDescriptor,
+    #[state(default = false)]
+    pub reg_candidate_valid: bool,
+    /// Dual L2 refill queue with explicit backpressure (no loss).
+    #[state(default = [BTB_REFILL_EMPTY; PAIR_REFILL_BUF_DEPTH])]
+    pub refill_q: [BtbRefillEntry; PAIR_REFILL_BUF_DEPTH],
+    #[state(default = 0)]
+    pub refill_count: usize,
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_hits: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_learns: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_stale_owner_rejects: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_refill_backpressure: ProbeState<u64>,
+
+    #[pending(vis = bypass)]
+    pending_stage_leader: Pending<u64>,
+    #[pending(vis = bypass)]
+    pending_invalidate_cand: Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_learn: Pending<PairedBtbLearnReq>,
+    #[pending(vis = bypass)]
+    pending_evict_owner: Pending<(usize, usize)>,
+    #[pending(vis = bypass)]
+    pending_refill_push: PendingBatch<BtbRefillEntry, 2>,
+    #[pending(vis = bypass)]
+    pending_refill_drain: Pending<usize>,
+}
+
+impl<const SETS: usize, const WAYS: usize> LookaheadPairedBtbCL<SETS, WAYS> {
+    pub fn construct() -> Self {
+        assert!(SETS >= 1 && SETS.is_power_of_two() && WAYS >= 1);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SETS: usize, const WAYS: usize> LookaheadPairedBtbCL<SETS, WAYS> {
+    fn set_of(&self, pc: u64) -> usize {
+        ((pc / (FT_SIZE as u64)) as usize) & (SETS - 1)
+    }
+
+    fn owner_is_live(&self, owner: BtbOwnerRef) -> bool {
+        if !owner.valid {
+            return false;
+        }
+        let s = owner.set as usize;
+        let w = owner.way as usize;
+        if s >= SETS || w >= WAYS {
+            return false;
+        }
+        self.table[s][w].valid && self.owner_gen[s][w] == owner.gen
+    }
+
+    /// Check the currently registered candidate against live A start, target, and full prefix.
+    #[callee(vis = bypass)]
+    pub fn check_candidate(&mut self, req: PairedBtbLookupReq) -> PairedBtbLookupResp {
+        let mut out = PairedBtbLookupResp {
+            candidate_hit: false,
+            desc: PAIR_DESCRIPTOR_EMPTY,
+            same_bank_rejected: false,
+            stale_owner_rejected: false,
+        };
+        if !req.valid || !self.reg_candidate_valid || req.is_split {
+            return out;
+        }
+        let d = self.reg_candidate;
+        if !self.owner_is_live(d.owner) {
+            out.stale_owner_rejected = true;
+            return out;
+        }
+        if d.tid != req.tid
+            || d.expected_a_start != req.a_start
+            || d.expected_a_target != req.a_target
+            || d.b_start != req.a_target
+            || d.a_member_mask != req.a_member_mask
+        {
+            return out;
+        }
+        if ((req.a_start ^ d.b_start) & 0x20) == 0 {
+            out.same_bank_rejected = true;
+            return out;
+        }
+        out.candidate_hit = true;
+        out.desc = d;
+        out
+    }
+
+    /// Stage the next candidate from the current group leader PC (held if not replaced/invalidated).
+    #[callee(vis = bypass)]
+    pub fn read_leader_for_next(&mut self, leader_pc: u64) {
+        self.pending_stage_leader.set(leader_pc);
+    }
+
+    /// Invalidate registered candidate on redirect, correction, context change, or code invalidation.
+    #[callee(vis = bypass)]
+    pub fn invalidate_candidate(&mut self) {
+        self.pending_invalidate_cand.set(true);
+    }
+
+    /// Learn or update a pair descriptor (validates owner if `expected_owner.valid`).
+    #[callee(vis = bypass)]
+    pub fn learn_descriptor(&mut self, req: PairedBtbLearnReq) {
+        if req.valid {
+            self.pending_learn.set(req);
+        }
+    }
+
+    /// Simulate owner replacement/refill that changes owner generation even on tag hit.
+    #[callee(vis = bypass)]
+    pub fn evict_owner(&mut self, set: usize, way: usize) {
+        self.pending_evict_owner.set((set, way));
+    }
+
+    /// Enqueue up to 2 L2 refills with explicit backpressure (returns false if full, no silent drop).
+    #[callee(vis = bypass)]
+    pub fn push_refill(&mut self, entry: BtbRefillEntry) -> bool {
+        if self.refill_count.wrapping_add(self.pending_refill_push.len()) >= PAIR_REFILL_BUF_DEPTH {
+            return false;
+        }
+        self.pending_refill_push.push(entry);
+        true
+    }
+
+    #[callee(vis = bypass)]
+    pub fn drain_refills(&mut self, count: usize) {
+        self.pending_refill_drain.set(count);
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        // 1. Owner eviction / generation advance.
+        if let Some((es, ew)) = self.pending_evict_owner.try_consume() {
+            if es < SETS && ew < WAYS {
+                let ng = self.owner_gen[es][ew].wrapping_add(1);
+                self.owner_gen[es][ew] = if ng == 0 { 1 } else { ng };
+                self.table[es][ew].valid = false;
+                if self.reg_candidate_valid
+                    && (self.reg_candidate.owner.set as usize) == es
+                    && (self.reg_candidate.owner.way as usize) == ew
+                {
+                    self.reg_candidate_valid = false;
+                    self.reg_candidate = PAIR_DESCRIPTOR_EMPTY;
+                }
+            }
+        }
+
+        // 2. Learn descriptor (reject stale owner feedback).
+        if let Some(lr) = self.pending_learn.try_consume() {
+            if lr.expected_owner.valid && !self.owner_is_live(lr.expected_owner) {
+                probe!(self.perf_stale_owner_rejects += 1);
+            } else {
+                let s = self.set_of(lr.leader_pc);
+                let mut target_w: Option<usize> = None;
+                let mut w = 0usize;
+                while w < WAYS {
+                    if self.table[s][w].valid && self.table[s][w].leader_pc == lr.leader_pc {
+                        target_w = Some(w);
+                        break;
+                    }
+                    if !self.table[s][w].valid && target_w.is_none() {
+                        target_w = Some(w);
+                    }
+                    w = w.wrapping_add(1);
+                }
+                let chosen = target_w.unwrap_or(0);
+                let ng = self.owner_gen[s][chosen].wrapping_add(1);
+                let gen = if ng == 0 { 1 } else { ng };
+                self.owner_gen[s][chosen] = gen;
+                let owner = BtbOwnerRef {
+                    valid: true,
+                    set: s as u8,
+                    way: chosen as u8,
+                    gen,
+                };
+                let mut d = lr.desc;
+                d.valid = true;
+                d.owner = owner;
+                self.table[s][chosen] = PairDescSlot {
+                    valid: true,
+                    leader_pc: lr.leader_pc,
+                    owner,
+                    desc: d,
+                };
+                probe!(self.perf_learns += 1);
+            }
+        }
+
+        // 3. Invalidate or stage next leader candidate (invalidate wins; otherwise hold through stalls).
+        let inv = self.pending_invalidate_cand.try_consume().unwrap_or(false);
+        if inv {
+            self.reg_candidate_valid = false;
+            self.reg_candidate = PAIR_DESCRIPTOR_EMPTY;
+            let _ = self.pending_stage_leader.try_consume();
+        } else if let Some(lpc) = self.pending_stage_leader.try_consume() {
+            let s = self.set_of(lpc);
+            let mut found = false;
+            let mut w = 0usize;
+            while w < WAYS {
+                if self.table[s][w].valid && self.table[s][w].leader_pc == lpc {
+                    self.reg_candidate = self.table[s][w].desc;
+                    self.reg_candidate_valid = true;
+                    found = true;
+                    break;
+                }
+                w = w.wrapping_add(1);
+            }
+            if !found {
+                self.reg_candidate_valid = false;
+                self.reg_candidate = PAIR_DESCRIPTOR_EMPTY;
+            }
+        }
+
+        // 4. Dual L2 refill queue drain -> push (no silent drops).
+        if let Some(dn) = self.pending_refill_drain.try_consume() {
+            let actual = if dn < self.refill_count { dn } else { self.refill_count };
+            let mut i = 0usize;
+            while i.wrapping_add(actual) < self.refill_count {
+                self.refill_q[i] = self.refill_q[i.wrapping_add(actual)];
+                i = i.wrapping_add(1);
+            }
+            let mut z = self.refill_count.wrapping_sub(actual);
+            while z < PAIR_REFILL_BUF_DEPTH {
+                self.refill_q[z] = BTB_REFILL_EMPTY;
+                z = z.wrapping_add(1);
+            }
+            self.refill_count = self.refill_count.wrapping_sub(actual);
+        }
+        for r in self.pending_refill_push.drain() {
+            if self.refill_count < PAIR_REFILL_BUF_DEPTH {
+                self.refill_q[self.refill_count] = r;
+                self.refill_count = self.refill_count.wrapping_add(1);
+            } else {
+                probe!(self.perf_refill_backpressure += 1);
+            }
+        }
+    }
+}

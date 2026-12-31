@@ -211,11 +211,29 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
         });
     });
 
-    // 2. Seed PC = 0x1000 and advance until Fetch issues I-cache requests for 0x1000 and 0x1200.
+    // 2. Seed PC = 0x1000 and advance until L2 mismatch retry completes and Fetch issues
+    //    post-retry I-cache requests for 0x1000 and 0x1200.
     sim.tick_with(|| set_pc_in.call((0, 0x1000)));
-    for _ in 0..20 {
-        sim.tick();
-        if ic_sink.borrow().len >= 2 {
+    let mut drained_pre = 0usize;
+    for _ in 0..24 {
+        let pending_pre = if fe.bac.borrow().retry_consumed.get() == 0 && drained_pre < ic_sink.borrow().len {
+            let r = ic_sink.borrow().items[drained_pre];
+            drained_pre += 1;
+            Some(r)
+        } else {
+            None
+        };
+        if let Some(r) = pending_pre {
+            let mut resp = ICACHE_TO_FETCH_RESP_EMPTY;
+            resp.valid = true;
+            resp.txn_id = r.txn_id;
+            sim.tick_with(|| ic_resp_in.call(resp));
+        } else {
+            sim.tick();
+        }
+        let sink = ic_sink.borrow();
+        let has_1200 = (0..sink.len).any(|i| sink.items[i].vaddr == 0x1200);
+        if fe.bac.borrow().retry_consumed.get() >= 1 && has_1200 {
             break;
         }
     }
@@ -224,9 +242,10 @@ fn test_frontend_v2_multi_cycle_l2_repair_fetch_decode_and_jal_resteer() {
     assert_eq!(fe.bac.borrow().retry_consumed.get(), 1);
     assert!(fe.l1_cpred.perf().cpred_fills >= 1);
     assert_eq!(fe.btb.borrow().committed_window(0x1000).count, 1);
-    assert!(ic_sink.borrow().len >= 2);
-    let req0 = ic_sink.borrow().items[0];
-    let req1 = ic_sink.borrow().items[1];
+    let sink = ic_sink.borrow();
+    let req0 = (0..sink.len).rev().map(|i| sink.items[i]).find(|r| r.vaddr == 0x1000).expect("post-retry 0x1000 req");
+    let req1 = (0..sink.len).rev().map(|i| sink.items[i]).find(|r| r.vaddr == 0x1200).expect("post-retry 0x1200 req");
+    drop(sink);
     assert_eq!(req0.vaddr, 0x1000);
     assert_eq!(req1.vaddr, 0x1200);
 
@@ -325,14 +344,21 @@ fn test_frontend_v2_multi_cycle_false_terminal_replays_and_clears_both_btb_level
     sim.tick_with(|| l2_btb_seed.call(win));
 
     sim.tick_with(|| set_pc_in.call((0, 0x1000)));
-    for _ in 0..20 {
+    for _ in 0..24 {
         sim.tick();
-        if ic_sink.borrow().len >= 1 {
+        let sink = ic_sink.borrow();
+        let has_1000 = (0..sink.len).any(|i| sink.items[i].vaddr == 0x1000);
+        if fe.bac.borrow().retry_consumed.get() >= 1 && fe.btb.borrow().committed_window(0x1000).count == 1 && has_1000 {
+            // Tick once more so Fetch issues the post-retry 0x1000 request.
+            drop(sink);
+            sim.tick();
+            sim.tick();
             break;
         }
     }
-    assert!(ic_sink.borrow().len >= 1);
-    let req0 = ic_sink.borrow().items[0];
+    let sink = ic_sink.borrow();
+    let req0 = (0..sink.len).rev().map(|i| sink.items[i]).find(|r| r.vaddr == 0x1000).expect("post-retry 0x1000 req");
+    drop(sink);
     assert_eq!(req0.vaddr, 0x1000);
     // L2 refill populated L1 BTB before Fetch got the finalized FT.
     assert_eq!(fe.btb.borrow().committed_window(0x1000).count, 1);

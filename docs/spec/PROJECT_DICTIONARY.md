@@ -1,5 +1,7 @@
 # Project Dictionary — STE100 spec set
 
+This set is the sole LSQv2 spec since 2026-12-30. The former source set is archived in nova-docs. No dual landing applies.
+
 This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
 The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache, PL2 and MMU specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, Fetch, TraceCache and Decode. Rename and Dispatch are neighbouring blocks. A new term is added here when a spec first uses it.

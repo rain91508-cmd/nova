@@ -88,6 +88,10 @@ fn build_rig(sim: &mut Sim) -> MultiCycleRig {
         bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, FtqT::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
     }
@@ -367,6 +371,10 @@ fn multi_cycle_bimodal_l1_l2_mismatch_repairs_and_finalizes() {
         bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, FtqT::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
     }
@@ -517,6 +525,10 @@ fn multi_cycle_tage_l2_latency4_mismatch_repairs_and_finalizes() {
         bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, FtqT::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
     }
@@ -677,6 +689,10 @@ fn multi_cycle_ipred_defers_checkpoint_alloc_from_stage1_to_finalize() {
         bind(&mut b.ftq_is_full, &ftq, FtqT::is_full_ref());
         bind(&mut b.ftq_window_space, &ftq, FtqT::window_space_ref());
         bind(&mut b.ftq_window_capacity[0], &ftq, FtqT::window_capacity_ref());
+        bind(&mut b.ftq_early_insert_pair[0], &ftq, FtqT::early_insert_pair_ref());
+        bind(&mut b.ftq_confirm_ft[0], &ftq, FtqT::confirm_ft_ref());
+        bind(&mut b.ftq_override_ft[0], &ftq, FtqT::override_ft_ref());
+        bind(&mut b.ftq_retry_ft[0], &ftq, FtqT::retry_ft_ref());
         bind(&mut b.ftq_is_ready, &ftq, FtqT::is_ready_ref());
         bind(&mut b.ftq_bb_idx_covering, &ftq, FtqT::bb_idx_covering_pc_ref());
     }
