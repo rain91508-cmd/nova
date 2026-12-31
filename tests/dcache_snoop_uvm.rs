@@ -79,7 +79,7 @@ macro_rules! sink {
 sink!(
     LoadRespSink,
     LoadDCacheResp,
-    LoadDCacheResp {
+    LoadDCacheResp {tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -92,7 +92,7 @@ sink!(
 sink!(
     StoreRespSink,
     StoreDCacheResp,
-    StoreDCacheResp {
+    StoreDCacheResp {tid: 0,
         idx: 0,
         is_frag1: false,
         fault: 0,
@@ -482,7 +482,7 @@ macro_rules! relay {
 relay!(
     LoadRespRelay,
     nova::cl::types::L1DPL2LoadResp,
-    nova::cl::types::L1DPL2LoadResp {
+    nova::cl::types::L1DPL2LoadResp {tid: 0,
         idx: 0,
         is_frag1: false,
         data: 0,
@@ -499,7 +499,7 @@ relay!(
 relay!(
     StoreRespRelay,
     nova::cl::types::L1DPL2StoreResp,
-    nova::cl::types::L1DPL2StoreResp {
+    nova::cl::types::L1DPL2StoreResp {tid: 0,
         idx: 0,
         is_frag1: false,
         fault: 0,
@@ -930,7 +930,7 @@ impl Hier {
     fn load(&mut self, addr: u64, idx: usize) -> LoadDCacheResp {
         let caller = self.load_in.clone();
         self.tick_with(|| {
-            caller.call(LoadToDCacheReq {
+            caller.call(LoadToDCacheReq {tid: 0, order: 0,
                 paddr: addr,
                 size: 8,
                 idx,
@@ -959,7 +959,7 @@ impl Hier {
     fn store(&mut self, addr: u64, data: u64, idx: usize) {
         let caller = self.store_in.clone();
         self.tick_with(|| {
-            caller.call(StoreToDCacheReq {
+            caller.call(StoreToDCacheReq {tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 data,
@@ -1168,7 +1168,7 @@ fn backinv_revokes_older_fill_and_blocks_new_copy() {
     // Demand miss in flight (PL2 MSHR, RAM response held).
     let caller = h.load_in.clone();
     h.tick_with(|| {
-        caller.call(LoadToDCacheReq {
+        caller.call(LoadToDCacheReq {tid: 0, order: 0,
             paddr: 0x1000,
             size: 8,
             idx: 5,
@@ -1488,7 +1488,7 @@ impl L1Rig {
     fn store(&mut self, addr: u64, data: u64, idx: usize) {
         let caller = self.store_in.clone();
         self.tick_with(|| {
-            caller.call(StoreToDCacheReq {
+            caller.call(StoreToDCacheReq {tid: 0, order: 0,
                 phys_addr: addr,
                 size: 8,
                 data,
@@ -1518,7 +1518,7 @@ impl L1Rig {
 sink!(
     Pl2LoadSink,
     nova::cl::types::L1DPL2LoadReq,
-    nova::cl::types::L1DPL2LoadReq {
+    nova::cl::types::L1DPL2LoadReq {tid: 0, order: 0,
         phys_addr: 0,
         size: 0,
         idx: 0,

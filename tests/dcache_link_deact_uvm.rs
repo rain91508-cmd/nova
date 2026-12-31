@@ -4,13 +4,12 @@
 //!
 //! Adapter scenarios drive `ChiSnoopWire` as the peer home
 //! would; the port scenario drives `SnoopPortCL` standalone
-//! and observes the state/complete ports. Warm-shutdown
-//! ordering versus PL2 dirty clean/withdraw is the
-//! platform/PL2 maintenance sequence; this suite checks the
-//! wire guarantee only: no new offers in `Deactivating`,
-//! accepted work drains per channel, completion at `Down`
-//! once owed credit returns flush. Resp codes: I=0b000,
-//! UC=0b010.
+//! and observes the state/complete ports, including the
+//! warm-shutdown sequence (deactivate requests PL2
+//! quiescence while the link stays `Active`; PL2 done
+//! deactivates the wire). The PL2 sequencer itself is
+//! verified in `dcache_b3_warmshutdown_uvm`. Resp codes:
+//! I=0b000, UC=0b010.
 
 use nova::cl::o3_cpu::{ChiWireSinkCL, SnoopPortCL};
 use nova::cl::pl2_cache::{
@@ -466,11 +465,7 @@ port_sink!(
         addr: 0
     }
 );
-port_sink!(
-    DvmRespLogSink,
-    ExtDvmResp,
-    ExtDvmResp { dvm_id: 0, op: 0 }
-);
+port_sink!(DvmRespLogSink, ExtDvmResp, ExtDvmResp { dvm_id: 0, op: 0 });
 port_sink!(
     EndpointCfgSink,
     EndpointRange,
@@ -541,7 +536,11 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
                 );
                 bind(&mut p.perm_update_out, &update_sink, UpdateSink::recv_ref());
                 bind(&mut p.demand_txn_done_out, &done_sink, DoneSink::recv_ref());
-                bind(&mut p.ext_dvm_req_out, &dvm_req_sink, DvmReqSink::recv_ref());
+                bind(
+                    &mut p.ext_dvm_req_out,
+                    &dvm_req_sink,
+                    DvmReqSink::recv_ref(),
+                );
                 bind(
                     &mut p.ext_dvm_resp_log_out,
                     &dvm_log_sink,
@@ -551,6 +550,16 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
                     &mut p.endpoint_cfg_out,
                     &endpoint_sink,
                     EndpointCfgSink::recv_ref(),
+                );
+                bind(
+                    &mut p.warm_shutdown_req_out,
+                    &sink,
+                    ChiWireSinkCL::warm_shutdown_req_in_ref(),
+                );
+                bind(
+                    &mut p.warm_shutdown_resume_out,
+                    &sink,
+                    ChiWireSinkCL::warm_shutdown_resume_in_ref(),
                 );
             }
             macro_rules! ext {
@@ -565,6 +574,7 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
             let link_in = ext!(bool, SnoopPortCL::chi_link_cmd_in_ref());
             let txn_in = ext!(WireTxnReq, SnoopPortCL::chi_txn_req_in_ref());
             let rsp_in = ext!(u64, SnoopPortCL::rx_rsp_in_ref());
+            let ws_done_in = ext!((), SnoopPortCL::warm_shutdown_done_in_ref());
             sim.elaborate().expect("elaborate snoop port");
 
             let c = config_in.clone();
@@ -592,29 +602,57 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
                 .unwrap()
                 .txn_id;
 
-            // Deactivate request: Deactivating is observed on
-            // the state field and the sink, not yet complete.
+            // Deactivate request: warm shutdown first -- PL2
+            // quiescence is requested, the link stays Active
+            // for copyback/snoop service, nothing deactivates
+            // yet. A duplicate deactivate and an activate
+            // during the shutdown refuse counted.
             let l = link_in.clone();
             sim.tick_with(|| l.call(false));
             for _ in 0..5 {
                 sim.tick();
             }
-            assert_eq!(sp.borrow().state_link_state, LinkState::Deactivating);
-            assert_eq!(sink.borrow().state_link_state, LinkState::Deactivating);
+            assert!(sp.borrow().state_ws_pending);
+            assert_eq!(sink.borrow().state_ws_req_count, 1);
+            assert_eq!(sp.borrow().state_link_state, LinkState::Active);
             assert_eq!(sp.borrow().state_link_deactivations_completed, 0);
-            assert_eq!(sink.borrow().state_link_deactivation_count, 0);
-            cov.hit("port_deactivating_observed");
+            let l = link_in.clone();
+            sim.tick_with(|| l.call(false));
+            let l = link_in.clone();
+            sim.tick_with(|| l.call(true));
+            for _ in 0..5 {
+                sim.tick();
+            }
+            assert_eq!(sp.borrow().state_ws_refused_count, 2);
+            assert_eq!(sink.borrow().state_ws_req_count, 1, "no second sequence");
+            assert_eq!(sp.borrow().state_link_state, LinkState::Active);
+            cov.hit("port_warm_shutdown_pending");
 
-            // A new offer while deactivating is held in the
-            // stash: no second TXREQ escapes.
+            // A new generic offer during the shutdown is held
+            // in the stash: no second TXREQ escapes.
             let t = txn_in.clone();
             sim.tick_with(|| t.call(txn(ChiReqOp::CleanUnique, 0x3000)));
             for _ in 0..10 {
                 sim.tick();
             }
             assert_eq!(sink.borrow().state_tx_req_count, 1, "offer held");
-            assert_eq!(sp.borrow().state_link_state, LinkState::Deactivating);
             cov.hit("port_offer_held_deactivating");
+
+            // PL2 done deactivates the wire: Deactivating is
+            // observed on the state field and the sink, not
+            // yet complete while the transaction is live.
+            let d = ws_done_in.clone();
+            sim.tick_with(|| d.call(()));
+            for _ in 0..5 {
+                sim.tick();
+            }
+            assert!(!sp.borrow().state_ws_pending);
+            assert_eq!(sp.borrow().state_ws_done_count, 1);
+            assert_eq!(sp.borrow().state_link_state, LinkState::Deactivating);
+            assert_eq!(sink.borrow().state_link_state, LinkState::Deactivating);
+            assert_eq!(sp.borrow().state_link_deactivations_completed, 0);
+            assert_eq!(sink.borrow().state_link_deactivation_count, 0);
+            cov.hit("port_deactivating_observed");
 
             // The live response drains the link to Down;
             // completion is counted at the port and the sink.
@@ -645,10 +683,16 @@ fn snoop_port_deactivate_request_state_and_complete_observation() {
             }
             assert_eq!(sp.borrow().state_link_state, LinkState::Active);
             assert_eq!(sink.borrow().state_tx_req_count, 2);
+            assert_eq!(
+                sink.borrow().state_ws_resume_count,
+                2,
+                "initial + re-activation resume"
+            );
             cov.hit("port_reactivate_releases_offer");
 
             cov.close(&[
                 "port_activate_observed",
+                "port_warm_shutdown_pending",
                 "port_deactivating_observed",
                 "port_offer_held_deactivating",
                 "port_deactivation_complete_observed",

@@ -971,7 +971,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         check(&ctx, sh.pl2_store_req.borrow()[before].line_mask == 0,
             "ordered store beat must carry line_mask=0 (1.10)".into());
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 25, is_frag1: false, fault: 0, exok: false }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 25, is_frag1: false, fault: 0, exok: false }).await;
         wait_store_resp(&ctx, &h, 4).await;
 
         let mut excl_load = load_req(0x2040, 4, 26);
@@ -1004,7 +1004,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 && sh.pl2_store_req.borrow()[before].excl,
             "exclusive store must take ordered path carrying excl, not absorb".into());
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 27, is_frag1: false, fault: 0, exok: true }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 27, is_frag1: false, fault: 0, exok: true }).await;
         wait_store_resp(&ctx, &h, 5).await;
 
         // G. Store-port CBO clean/flush and CacheCtrl ack/evict (3.6/3.7).
@@ -1022,7 +1022,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
             check(&ctx, sh.pl2_store_req.borrow()[before].cbo_type == cbo,
                 "store-port maintenance must forward one PL2 beat".into());
             send(&ctx, h.pl2_store_resp_seqr.clone(),
-                L1DPL2StoreResp { idx, is_frag1: false, fault: 0, exok: false }).await;
+                L1DPL2StoreResp {tid: 0,  idx, is_frag1: false, fault: 0, exok: false }).await;
             if cbo == CBO_CLEAN {
                 // Clean preserves the resident copy.
                 expect_load(&ctx, &h, 31, false,
@@ -1075,7 +1075,7 @@ fn directed_core(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
         let sh2 = sh.clone();
         wait_until(&ctx, "dual inval ack", 100, move || sh2.ack.borrow().len() > acks_before).await;
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 42, is_frag1: false, fault: 0, exok: false }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 42, is_frag1: false, fault: 0, exok: false }).await;
         wait_store_resp(&ctx, &h, 10).await;
         ctx.wait_cycles(6).await;
         check(&ctx, h.sbuf_empty.call(()), "dual INVAL must drop both Sbuffer entries".into());
@@ -1403,7 +1403,7 @@ fn spec_ordered_store_carries_fields_and_exok(ctx: Ctx, h: Handles) -> Pin<Box<d
                 && fwd.beat_data == nc.beat_data && !fwd.excl,
             format!("ordered NC store must carry beat/bank_map/use_bank_map/excl (1.10), got {fwd:?}"));
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 1, is_frag1: false, fault: 0, exok: false }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 1, is_frag1: false, fault: 0, exok: false }).await;
         wait_store_resp(&ctx, &h, 1).await;
 
         // Exclusive bank-mapped store (frag1): excl carried, and a
@@ -1425,7 +1425,7 @@ fn spec_ordered_store_carries_fields_and_exok(ctx: Ctx, h: Handles) -> Pin<Box<d
                 && fwd.beat_data == excl.beat_data,
             format!("ordered exclusive store must carry excl/beat/bank_map (1.10), got {fwd:?}"));
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 2, is_frag1: true, fault: 0, exok: true }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 2, is_frag1: true, fault: 0, exok: true }).await;
         wait_store_resp(&ctx, &h, 2).await;
 
         // Exclusive verdict exok=0 with a fault relays unmodified.
@@ -1439,7 +1439,7 @@ fn spec_ordered_store_carries_fields_and_exok(ctx: Ctx, h: Handles) -> Pin<Box<d
         check(&ctx, sh.pl2_store_req.borrow()[before].excl,
             "second exclusive store must carry excl (1.10)".into());
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 3, is_frag1: false, fault: 7, exok: false }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 3, is_frag1: false, fault: 7, exok: false }).await;
         wait_store_resp(&ctx, &h, 3).await;
 
         // Maintenance (CLEAN) is an ordered transfer too: the 1.5
@@ -1460,7 +1460,7 @@ fn spec_ordered_store_carries_fields_and_exok(ctx: Ctx, h: Handles) -> Pin<Box<d
                 && fwd.beat_data == clean.beat_data && !fwd.excl,
             format!("ordered maintenance must carry store fields (1.10), got {fwd:?}"));
         send(&ctx, h.pl2_store_resp_seqr.clone(),
-            L1DPL2StoreResp { idx: 4, is_frag1: false, fault: 0, exok: false }).await;
+            L1DPL2StoreResp {tid: 0,  idx: 4, is_frag1: false, fault: 0, exok: false }).await;
         wait_store_resp(&ctx, &h, 4).await;
 
         // Drain write form (1.10 first row): masked line, no ordered
@@ -1562,7 +1562,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     let base = resident.get(&la).copied().unwrap_or_else(|| mem[&la]);
                     let expected = extract(&overlay(&base, &fd, fm), off, size as usize);
                     expect_load(&ctx, &h, idx, false, (expected, 0, false, DCACHE_BEAT_ZERO));
-                   
+
                     if hit {
                         sh.op("load_hit");
                     } else if full {
@@ -1604,7 +1604,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     let mut s = store_req(la + off as u64, size, data, idx);
                     s.barrier = barrier;
                     expect_store(&ctx, &h, idx, false, (0, false));
-                   
+
                     if sbuf.contains_key(&la) {
                         sh.op("store_merge");
                     } else {
@@ -1655,7 +1655,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     expect_load(&ctx, &h, idx, false,
                         (extract(&mem[&la], off, size as usize), 0, false, DCACHE_BEAT_ZERO));
                     sh.op(if r.memory_type == MEM_TYPE_NC { "load_nc" } else { "load_io" });
-                   
+
                     let reqs_before = sh.pl2_load_req.borrow().len();
                     send(&ctx, h.load_seqr.clone(), r).await;
                     wait_pl2_load_req(&ctx, &h, reqs_before + 1).await;
@@ -1727,7 +1727,7 @@ fn random_refmodel(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     expect_load(&ctx, &h, idx, false,
                         (extract(&fresh, 0, 16), 0, false, beat_of(&fresh, &bm)));
                     sh.op("load_bankmap");
-                   
+
                     let reqs_before = sh.pl2_load_req.borrow().len();
                     send(&ctx, h.load_seqr.clone(), r).await;
                     if !hit && !full {
@@ -1885,7 +1885,7 @@ fn fault_matrix(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                 wait_until(&ctx, "ordered store beat", 200,
                     move || sh2.pl2_store_req.borrow()[before..].iter().any(|b| b.line_mask == 0 && b.idx == $idx)).await;
                 send(&ctx, h.pl2_store_resp_seqr.clone(),
-                    L1DPL2StoreResp { idx: $idx, is_frag1: false, fault: $fault, exok: false }).await;
+                    L1DPL2StoreResp {tid: 0,  idx: $idx, is_frag1: false, fault: $fault, exok: false }).await;
                 sr += 1; wait_store_resp(&ctx, &h, sr).await;
             }};
         }
@@ -2008,7 +2008,7 @@ fn random_breadth(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
                     sh2.pl2_store_req.borrow()[before..].iter().any(|b| b.line_mask == 0 && b.idx == $idx)
                 }).await;
                 send(&ctx, h.pl2_store_resp_seqr.clone(),
-                    L1DPL2StoreResp { idx: $idx, is_frag1: false, fault: $fault, exok: false }).await;
+                    L1DPL2StoreResp {tid: 0,  idx: $idx, is_frag1: false, fault: $fault, exok: false }).await;
                 store_resps += 1;
                 wait_store_resp(&ctx, &h, store_resps).await;
             }};

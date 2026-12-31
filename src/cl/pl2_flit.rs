@@ -33,10 +33,12 @@
 //! carries its home node and width cap into issue;
 //! configuring the map is PL2-side state, independent of
 //! link state, refused counted only while NC work is
-//! live). Warm-shutdown ordering against PL2 dirty
-//! clean/withdraw stays the platform/PL2 maintenance
-//! sequence; the wire handshake only guarantees no new
-//! offers plus drain, and does not fake a PL2 flush.
+//! live). Warm-shutdown ordering (6.4) is sequenced above
+//! this adapter: `SnoopPortCL` requests PL2 quiescence
+//! (stop offers, drain, clean dirty, withdraw copies)
+//! while the link stays `Active` and deactivates here
+//! only on PL2 done; this handshake then guarantees no
+//! new offers plus drain of accepted wire work.
 //! Residue (named): none in this adapter; the remaining
 //! B3 residue lives outside it (see the landing record).
 
@@ -1534,10 +1536,10 @@ impl LinkCreditBank {
 //   Configure stays `Down` + idle only. Channel independence
 //   is preserved through the drain: each TX queue sends
 //   under its own credit pool, so a stalled channel never
-//   blocks another channel's drain. Warm-shutdown ordering
-//   versus PL2 dirty clean/withdraw is the platform/PL2
-//   maintenance sequence (6.4); this handshake guarantees
-//   only no new offers plus drain of accepted work.
+//   blocks another channel's drain. Warm-shutdown
+//   ordering (6.4) is sequenced by `SnoopPortCL` + the PL2
+//   sequencer above this adapter; this handshake is the
+//   final link-deactivation step.
 //
 // Outbound transactions (5.1/5.2): `issue_txn` allocates a
 // unique TxnID and slot and queues the TXREQ flit for the
@@ -2970,6 +2972,80 @@ impl ChiSnoopWire {
         )
     }
 
+    /// Take the oldest queued completion whose routing stash
+    /// is free (completion bypass): a held returned-state
+    /// report (full PL2 absent-line join buffer) must not
+    /// stall demand/grant completions behind it, since a
+    /// demand install is what frees a join entry. Routing
+    /// class is owner demand, else permission grant, else
+    /// returned-state report (a failed or Invalid generic
+    /// completion needs no stash). Same-line order is
+    /// preserved: a candidate never overtakes an earlier
+    /// queued completion for its line, nor a held stash
+    /// entry for its line (`held_valid`/`held_line`, grant,
+    /// update, demand order). Exactly once, as
+    /// `pop_completion_step`.
+    pub fn take_completion_step(
+        self,
+        grant_free: bool,
+        update_free: bool,
+        done_free: bool,
+        held_valid: [bool; 3],
+        held_line: [u64; 3],
+    ) -> (Self, Option<WireTxnDone>) {
+        let mut w = self;
+        let mut i = 0usize;
+        while i < w.done_len {
+            let cand = w.done_q[(w.done_head + i) % WIRE_DONE_DEPTH];
+            let failed = cand.resp_err == RespErr::DataError
+                || cand.resp_err == RespErr::NonDataError;
+            let mut routable = if cand.owner_valid {
+                done_free
+            } else if cand.upgrade_id != 0 {
+                grant_free
+            } else if cand.state != CohState::Invalid && !failed {
+                update_free
+            } else {
+                true
+            };
+            let mut k = 0usize;
+            while k < 3 {
+                if held_valid[k] && held_line[k] == cand.line_addr {
+                    routable = false;
+                }
+                k += 1;
+            }
+            let mut j = 0usize;
+            while j < i {
+                if w.done_q[(w.done_head + j) % WIRE_DONE_DEPTH].line_addr == cand.line_addr {
+                    routable = false;
+                }
+                j += 1;
+            }
+            if routable {
+                let mut m = i;
+                while m + 1 < w.done_len {
+                    let dst = (w.done_head + m) % WIRE_DONE_DEPTH;
+                    let src = (w.done_head + m + 1) % WIRE_DONE_DEPTH;
+                    w.done_q[dst] = w.done_q[src];
+                    m += 1;
+                }
+                w.done_len -= 1;
+                let idx = pure::ChiSnoopWire::txn_index(w, cand.txn_id);
+                if idx < WIRE_TXN_SLOTS {
+                    w.txns[idx].done_popped = true;
+                    w = pure::ChiSnoopWire::maybe_free_step(w, idx);
+                }
+                return (
+                    pure::ChiSnoopWire::maybe_complete_deactivation_step(w),
+                    Some(cand),
+                );
+            }
+            i += 1;
+        }
+        (w, None)
+    }
+
     pub fn take_rx_rsp_credit_returns_step(self) -> (Self, u8) {
         let mut w = self;
         let n = w.rx_rsp_returns_owed;
@@ -4175,6 +4251,24 @@ impl ChiSnoopWire {
     }
     pub fn pop_completion(&mut self) -> Option<WireTxnDone> {
         let (w, r) = self.pop_completion_step();
+        *self = w;
+        r
+    }
+    pub fn take_completion(
+        &mut self,
+        grant_free: bool,
+        update_free: bool,
+        done_free: bool,
+        held_valid: [bool; 3],
+        held_line: [u64; 3],
+    ) -> Option<WireTxnDone> {
+        let (w, r) = self.take_completion_step(
+            grant_free,
+            update_free,
+            done_free,
+            held_valid,
+            held_line,
+        );
         *self = w;
         r
     }

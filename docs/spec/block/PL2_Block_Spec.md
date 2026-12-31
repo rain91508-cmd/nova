@@ -98,7 +98,7 @@ The push and result have independent acceptance. A push cannot settle a demand.
 | `order_req`, `order_done` | in, out | `(tid,cut,pred,succ,id)`, `(tid,id)` under §6.3 |
 | `async_fault` | out | Event per platform error under §3.9 |
 
-Each ordered access carries its hart, order position and access class through arbitration.
+Each ordered access carries hart (`tid`), order position (`order`) and access class through arbitration. Responses echo `tid` on the L1D load and store ports.
 The order position identifies an operation across the load and store streams.
 A drain transfers responsibility for its mask to PL2 at acceptance. It has no store response.
 A fence cut covers all prior drain bytes from its predecessor classes, including combined bytes from multiple harts.
@@ -563,6 +563,9 @@ A snoop that changes the source state before issue forces a new selection.
 A second acquisition for the same key waits for legal reuse under the CHI hazard rules.
 PL2 uses the returned state and dirty transfer indication for the final permission.
 A request opcode alone cannot grant permission.
+PL2 retains a returned state for an absent line and applies it when the line becomes resident.
+A full retention buffer applies backpressure to the returned-state report.
+No returned-state report is discarded silently.
 
 ### 5.2 Identity, credits and responses
 

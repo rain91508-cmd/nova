@@ -46,6 +46,7 @@ use crate::cl::lsq_v2::types::{
 use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef};
 use crate::cl::mem_iq::{MEM_LANES, MEM_LANE_VECTOR_LOAD, MEM_LANE_VECTOR_STORE};
 use crate::cl::params::{CACHE_BLK_SIZE, MAX_DEST_REGS, MAX_THREADS};
+use crate::cl::pl2_cache::{OrderDone, OrderReq, ORDER_CLASS_CACHEABLE, ORDER_CLASS_IO, ORDER_CLASS_NC};
 use crate::cl::types::{
     EvictNotify, FUEarlyCompleteMsg, FaultInfo, IEWCommitLsqSquash, LQCommitLoadsReq,
     LSQExecLoadReq, LSQExecStoreReq, LSQExecVecLoadReq, LSQExecVecStoreReq, LSQExecuteRespBundle,
@@ -166,6 +167,7 @@ pub struct CoreSqEntry {
     is_release: bool,
     barrier: bool,
     is_fence_store: bool,
+    order_cut_sent: bool,
     cache_maintenance: bool,
     cbo_type: u8,
     amo_op: u8,
@@ -220,6 +222,7 @@ const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     is_release: false,
     barrier: false,
     is_fence_store: false,
+    order_cut_sent: false,
     cache_maintenance: false,
     cbo_type: CBO_NONE,
     amo_op: 0,
@@ -296,6 +299,10 @@ struct CoreIssueDelta {
     v2_vec_st_exec_valid: bool,
     v2_vec_st_exec_slot: usize,
     v2_squash_sent: [bool; 4],
+    order_next: [u64; 4],
+    order_live: [bool; 4],
+    order_cut_sent_cnt: usize,
+    order_cut_sent: [usize; 4],
 }
 
 const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
@@ -340,6 +347,10 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_vec_st_exec_valid: false,
     v2_vec_st_exec_slot: 0,
     v2_squash_sent: [false; 4],
+    order_next: [0; 4],
+    order_live: [false; 4],
+    order_cut_sent_cnt: 0,
+    order_cut_sent: [0; 4],
 };
 
 #[ratchet::cl_pure]
@@ -578,6 +589,18 @@ pub struct LsqV2CoreBridgeCL<
     sq_alloc_counter: [u64; NT],
     #[state(default = [1; NT])]
     state_epoch: [u64; NT],
+    /// Per-hart order position source (PL2 spec 1.2/6.2): the
+    /// next position to assign to a DCache request from this
+    /// hart, comparable across the load and store streams.
+    /// Positions start at 1; 0 means unordered.
+    #[state(default = [1; NT])]
+    pub order_next: [u64; NT],
+    /// A fence order cut is live at PL2 for this hart: hold
+    /// successor DCache requests until `order_done` (spec 6.3).
+    #[state(default = [false; NT])]
+    pub order_live: [bool; NT],
+    #[state(default = [0; NT])]
+    pub order_live_id: [usize; NT],
     /// External TLBI sync state (MMU spec section 4.14).
     #[state(default = [false; NT])]
     pub tlbi_pending: [bool; NT],
@@ -653,6 +676,11 @@ pub struct LsqV2CoreBridgeCL<
     pending_dc_load_resp: PendingBatch<LoadDCacheResp, 8>,
     #[pending(vis = bypass)]
     pending_dc_store_comp: PendingBatch<SQStoreCompleteReq, 8>,
+    // Registered (no bypass): PL2 once -> LSQ once would
+    // close a combinational loop through Parent/L1D back to
+    // PL2; completion releases successors next cycle.
+    #[pending(vis = pipe)]
+    pending_order_done: PendingBatch<OrderDone, 4>,
     #[pending(vis = bypass)]
     pending_cmt_loads: Pending<LQCommitLoadsReq>,
     #[pending(vis = bypass)]
@@ -705,6 +733,11 @@ pub struct LsqV2CoreBridgeCL<
     pub dcache_load_req: Caller<LoadToDCacheReq, ()>,
     #[caller]
     pub dcache_store_pa_req: Caller<StoreToDCacheReq, ()>,
+    /// Fence order cut to PL2 (spec 6.3); unbound in
+    /// compositions without PL2, where no cut is issued and
+    /// no successor is held.
+    #[caller]
+    pub order_req: Caller<OrderReq, ()>,
     #[caller]
     pub lsq_execute_resp: Caller<LSQExecuteRespBundle<MAX_DEST_REGS>, ()>,
     #[caller]
@@ -892,6 +925,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_dc_load_resp.push(resp);
     }
 
+    /// PL2 order-cut completion (spec 6.3): releases held
+    /// successors for the hart in `up_process`.
+    #[callee]
+    pub fn order_done_in(&mut self, resp: OrderDone) {
+        self.pending_order_done.push(resp);
+    }
+
     #[callee(vis = bypass)]
     pub fn dcache_store_complete(&mut self, resp: SQStoreCompleteReq) {
         self.pending_dc_store_comp.push(resp);
@@ -989,6 +1029,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     #[once]
     pub fn up_process(&mut self) {
         let mut delta = CORE_ISSUE_DELTA_EMPTY;
+        // Order-cut consumer state (PL2 spec 6.3): a registered
+        // completion releases held successors; commit clears
+        // the live flag.
+        let mut ord_next = [1u64; 4];
+        let mut ord_live = [false; 4];
+        let mut ord_live_set = [false; 4];
+        {
+            let mut t = 0usize;
+            while t < NT && t < 4 {
+                ord_next[t] = self.order_next[t];
+                ord_live[t] = self.order_live[t];
+                t = t.wrapping_add(1);
+            }
+        }
 
         // 0. Emit sticky violation signal if active, and forward violation acks.
         let mut vt = 0usize;
@@ -1472,13 +1526,23 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         let mut sp_i = 0usize;
         while sp_i < self.v2_st_pa_len && self.dcache_store_pa_req.rdy() {
             let sr = self.v2_st_pa_q[sp_i];
+            if sr.tid < 4 && ord_live[sr.tid] {
+                break;
+            }
+            let sr_order = if sr.tid < 4 {
+                let o = ord_next[sr.tid];
+                ord_next[sr.tid] = o.wrapping_add(1);
+                o
+            } else {
+                0
+            };
             let enc_idx = V2_DC_IDX_BIT | (sr.idx & 0x7FFF);
             let (exact_pa, scalar_data) = if sr.cbo_type == CBO_NONE {
                 pure::extract_drain_pa_and_data(sr.phys_addr, &sr.beat.bank_map, &sr.beat.data)
             } else {
                 (sr.phys_addr, 0u64)
             };
-            self.dcache_store_pa_req.call(StoreToDCacheReq {
+            self.dcache_store_pa_req.call(StoreToDCacheReq {tid: sr.tid, order: sr_order,
                 phys_addr: exact_pa,
                 size: sr.size,
                 data: scalar_data,
@@ -1506,7 +1570,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         let mut lp_i = 0usize;
         while lp_i < self.v2_ld_pa_len && self.dcache_load_req.rdy() {
             let lr = self.v2_ld_pa_q[lp_i];
-            self.dcache_load_req.call(LoadToDCacheReq {
+            if lr.tid < 4 && ord_live[lr.tid] {
+                break;
+            }
+            let lr_order = if lr.tid < 4 {
+                let o = ord_next[lr.tid];
+                ord_next[lr.tid] = o.wrapping_add(1);
+                o
+            } else {
+                0
+            };
+            self.dcache_load_req.call(LoadToDCacheReq {tid: lr.tid, order: lr_order,
                 paddr: lr.paddr,
                 size: if lr.size > 0 { lr.size } else { 16 },
                 idx: V2_DC_IDX_BIT | (lr.idx & 0x7FFF),
@@ -1803,6 +1877,36 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     delta.v2_non_spec_sq_cnt = delta.v2_non_spec_sq_cnt.wrapping_add(1);
                     break;
                 }
+                // Fence order cut (PL2 spec 6.3): once the
+                // placeholder is processed, every older selected
+                // operation has been accounted for by the LSQ
+                // gates; issue one cut covering all classes
+                // (fence pred/succ bits are not carried past the
+                // barrier flag) and hold successors until
+                // `order_done`. Unbound `order_req` (no PL2 in
+                // the composition) issues nothing and holds
+                // nothing.
+                if s.is_fence_store
+                    && ve.barrier_processed
+                    && !s.order_cut_sent
+                    && t < 4
+                    && !ord_live[t]
+                    && self.order_req.rdy()
+                    && delta.order_cut_sent_cnt < 4
+                {
+                    let cut = ord_next[t].wrapping_sub(1);
+                    self.order_req.call(OrderReq {
+                        tid: t,
+                        cut,
+                        pred: ORDER_CLASS_CACHEABLE | ORDER_CLASS_NC | ORDER_CLASS_IO,
+                        succ: ORDER_CLASS_CACHEABLE | ORDER_CLASS_NC | ORDER_CLASS_IO,
+                        id: cut as usize,
+                    });
+                    ord_live[t] = true;
+                    ord_live_set[t] = true;
+                    delta.order_cut_sent[delta.order_cut_sent_cnt] = hidx;
+                    delta.order_cut_sent_cnt = delta.order_cut_sent_cnt.wrapping_add(1);
+                }
                 if !s.v2_cmt_sent {
                     let ready_for_retire = if s.is_fence_store {
                         ve.barrier_processed
@@ -1913,6 +2017,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // Dispatch free counts are combinational port reads
         // (DEV-S6); no free-count sampling step exists.
+        delta.order_next = ord_next;
+        // order_live in the delta marks only cuts issued this
+        // cycle (set at issue below via ord_live_set).
+        delta.order_live = ord_live_set;
         self.next_issue.set(delta);
     }
 
@@ -2100,6 +2208,28 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 3. Apply issue_delta from up_process (v2_lq_idx/pos, v2_vsq_id/pos, sent flags, queues).
         if let Some(d) = issue_delta {
+            {
+                let mut t = 0usize;
+                while t < NT && t < 4 {
+                    if d.order_next[t] > self.order_next[t] {
+                        self.order_next[t] = d.order_next[t];
+                    }
+                    if d.order_live[t] && !self.order_live[t] {
+                        self.order_live[t] = true;
+                        self.order_live_id[t] =
+                            (self.order_next[t].wrapping_sub(1)) as usize;
+                    }
+                    t = t.wrapping_add(1);
+                }
+                let mut k = 0usize;
+                while k < d.order_cut_sent_cnt {
+                    let slot = d.order_cut_sent[k];
+                    if slot < SQ_SZ && self.sq[slot].valid {
+                        self.sq[slot].order_cut_sent = true;
+                    }
+                    k = k.wrapping_add(1);
+                }
+            }
             if d.kill_rc_drained > 0 {
                 let rem = self.state_kill_rc_len.saturating_sub(d.kill_rc_drained);
                 let mut r = 0usize;
@@ -2319,6 +2449,18 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     r = r.wrapping_add(1);
                 }
                 self.v2_wakeup_len = rem;
+            }
+        }
+
+        // Order-cut completion clears the live flag. This runs
+        // after the issue-delta live-set above: a fast sink can
+        // complete the cut in the same commit that sets live.
+        for done in self.pending_order_done.drain() {
+            if done.tid < NT
+                && self.order_live[done.tid]
+                && self.order_live_id[done.tid] == done.id
+            {
+                self.order_live[done.tid] = false;
             }
         }
 
@@ -2752,9 +2894,54 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     }
 }
 
+/// Boundary sink for the fence order cut in compositions
+/// without PL2: completes each cut the next cycle so held
+/// successors release. The composed CPU rebinds
+/// `order_req` to PL2 and this sink completion caller to
+/// the PL2 service sink (last bind wins).
+#[cl_component]
+pub struct OrderCutSinkCL {
+    #[state(default = 0)]
+    pub state_count: u64,
+    #[pending(vis = bypass)]
+    pending_req: PendingBatch<OrderReq, 4>,
+    #[caller]
+    pub order_done_out: Caller<OrderDone, ()>,
+}
+impl OrderCutSinkCL {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+#[cl_impl]
+impl OrderCutSinkCL {
+    #[callee(rdy = self.pending_req.len() < 4, vis = bypass)]
+    pub fn order_req_in(&mut self, req: OrderReq) {
+        self.pending_req.push(req);
+    }
+    #[once]
+    pub fn up_once(&mut self) {
+        for req in self.pending_req.iter() {
+            if self.order_done_out.rdy() {
+                self.order_done_out.call(OrderDone {
+                    tid: req.tid,
+                    id: req.id,
+                });
+            }
+        }
+    }
+    #[commit]
+    pub fn commit(&mut self) {
+        for _ in self.pending_req.drain() {
+            self.state_count = self.state_count.wrapping_add(1);
+        }
+    }
+}
+
 /// Composed LSQv2 core handle: `LsqV2Parity` subsystem + `LsqV2CoreBridgeCL`.
 pub struct LsqV2Core<const NT: usize = 1> {
     pub bridge: CompHandle<LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, NT>>,
+    pub order_cut_sink: CompHandle<OrderCutSinkCL>,
     pub sub: LsqV2Subsystem<
         PARITY_VLQ_SIZE,
         PARITY_VSQ_SIZE,
@@ -2786,6 +2973,20 @@ impl<const NT: usize> LsqV2Core<NT> {
         let bridge = sim.add_named(
             &format!("{prefix}.core_bridge"),
             LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::construct(),
+        );
+        let order_cut_sink = sim.add_named(
+            &format!("{prefix}.order_cut_sink"),
+            OrderCutSinkCL::construct(),
+        );
+        bind(
+            &mut bridge.borrow_mut().order_req,
+            &order_cut_sink,
+            OrderCutSinkCL::order_req_in_ref(),
+        );
+        bind(
+            &mut order_cut_sink.borrow_mut().order_done_out,
+            &bridge,
+            LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::order_done_in_ref(),
         );
 
         {
@@ -2857,6 +3058,10 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut p.ext_dtlb_req, &bridge, BrT::<NT>::v2_recv_mmu_req_ref());
         }
 
-        Self { bridge, sub }
+        Self {
+            bridge,
+            order_cut_sink,
+            sub,
+        }
     }
 }

@@ -76,7 +76,7 @@ A late kill or invalidation can revoke the use of that return.
 | Form | Payload | Acceptance |
 |---|---|---|
 | PA continuation | `(pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
-| Independent PA read | `(tid, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
+| Independent PA read | `(tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
 
 The forms share `R` lanes. The DTLB returns the translation to the LSQ.
 The LSQ drives the speculative PA read on the lane that accepted the VA prologue.
@@ -92,10 +92,10 @@ The LSQ sets `excl` for a noncacheable exclusive read. The system monitor suppli
 
 ### 1.5 LSQ input `lsq_dcache_store_pa_req`
 
-`(tid, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl)`
+`(tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl)`
 
 The PSQ supplies stores in program order after the store issue gates permit them.
-The address is physical. The field `barrier` marks a store with release order.
+The address is physical. The field `barrier` marks a store with release order. The field `order` is the per-hart order position. The field `tid` is the hart identity. The order position identifies an operation across the load and store streams.
 The field `excl` selects a system monitor operation.
 
 ### 1.6 LSQ output `lsq_dcache_load_resp`
@@ -120,7 +120,7 @@ A store response does not certify that all prior writes reached PL2.
 
 ### 1.8 PL2 output `l1d_pl2_load_req`
 
-`R × (tid, idx, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
+`R × (tid, order, idx, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
 
 The ordinary port carries the physical demand and its original byte selection.
 For a paired load, L1DCache offers the eligible PA read to PL2 under PL2 §1.1.
@@ -137,10 +137,10 @@ PL2 returns one result per accepted load. PL2 preserves the key, address and byt
 
 | Operation | Payload |
 |---|---|
-| Drain write | `(line_addr, line_data, line_mask, size=CacheBlkSize, cbo_type=NONE, memory_type=CACHEABLE)` |
-| Ordered store or maintenance | Store fields from §1.5 with `line_mask = 0` |
+| Drain write | `(tid, order, barrier, line_addr, line_data, line_mask, size=CacheBlkSize, cbo_type=NONE, memory_type=CACHEABLE)` |
+| Ordered store or maintenance | Store fields from §1.5, including `tid`, `order` and `barrier`, with `line_mask = 0` |
 
-A drain write has one mask bit per byte. A set bit selects the corresponding byte of `line_data`.
+A drain write carries the youngest absorbed store identity. The field `barrier` marks an ordered entry. A drain write has one mask bit per byte. A set bit selects the corresponding byte of `line_data`.
 PL2 accepts the selected bytes as one write. It returns no store response for this transfer.
 
 ### 1.11 PL2 input `l1d_pl2_store_resp`

@@ -59,9 +59,12 @@
 //!   overlap, device/IO streams serialize per endpoint,
 //!   byte-overlap and strong-IO predecessors gate issue, and
 //!   `order_req` cuts complete only after
-//!   predecessor NC/cacheable obligations drain. Hart/order position
-//!   is not on the legacy L1D port: accept sequence is the PL2-local
-//!   proxy, the LSQ seam must supply the comparable position.
+//!   predecessor NC/cacheable obligations drain. Each ordered
+//!   access carries hart (`tid`), order position and class on
+//!   the L1D port (spec 1.2); the scheduler selects the oldest
+//!   ready slot per hart with fair rotation across harts, and
+//!   order cuts compare (tid, order), with accept sequence only
+//!   as the cross-hart tiebreak / unordered fallback.
 //! - A5 freshness (semi-auto ruling, spec/correctness stands, H22/H23):
 //!   refill pushes recompute the freshest line at send and load
 //!   responses recompute at response (resident/WB/fill/drain-waiter/
@@ -108,7 +111,13 @@
 //!   snoop orders before an unpermissioned held write/CAS
 //!   (its bytes are excluded from the snoop data), so no
 //!   snoop waits for a grant that may depend on its response
-//!   (5.4).
+//!   (5.4). A returned-state report for an absent line joins
+//!   in a bounded buffer and applies at the fill install (or
+//!   folds into a live MSHR fill state); it is never dropped,
+//!   and a full buffer backpressures the report intake. The
+//!   demand-wire fill carries its own returned state, which
+//!   supersedes an older joined report for the same line; the
+//!   generic (ownerless) completion path relies on the join.
 //! - Demand wire routing (spec 5.1/5.2/6.1-6.3): composed
 //!   (`construct_demand_wire`), demand/service/prefetch fill
 //!   (ReadClean, ReadUnique for a store-merge acquisition),
@@ -170,15 +179,39 @@
 //!   the line revokes the provisional match; keep then enters
 //!   confirmed service and rechecks behind the snoop order
 //!   point, so no stale copy installs or resurrects.
+//! - Warm shutdown (spec 6.4): `warm_shutdown_req` stops new
+//!   load/service/prefetch/speculative/control/order offers
+//!   at their ready gates (held upstream, exactly once on
+//!   resume; speculative capture refuses with no obligation),
+//!   drains PL2-accepted work, then scans one set per cycle
+//!   in repeated passes: a dirty line is cleaned retained
+//!   (`WriteCleanFull`, dirty restored and the clean retried
+//!   on error, never a false completion), L1 copies are
+//!   withdrawn through the internal back-invalidation slots,
+//!   and the clean copy is invalidated (silent removal, as
+//!   for a clean victim). The store channel stays open as
+//!   the drain path during drain/scan (Sbuffer prerequisite
+//!   drains merge and are cleaned in a later pass; a pass
+//!   with store/install/merge/permission activity repeats),
+//!   and external snoop/DVM service continues until the
+//!   link deactivates. `warm_shutdown_done` emits exactly
+//!   once after an empty, inactive, quiescent pass; offers
+//!   stay stopped in DONE until `warm_shutdown_resume`
+//!   (link re-activation). The composed `SnoopPortCL`
+//!   requests shutdown on a deactivate command while the
+//!   link stays Active and deactivates the wire only on
+//!   done, so copyback and snoop service keep the link.
 //! - FO4 stage split (spec 4.1/4.2, High tier 8-10, usable
 //!   5-8): a hit registers tag/way at accept, captures and
 //!   resolves transient/store overlay at accept+1, selects
 //!   bytes at accept+2 and routes from the age-ordered return
 //!   queue at `ready_cycle`; return arbitration is insertion
-//!   into per-channel queues ordered by `(ready_cycle, slot)`
-//!   at token creation, so emission reads the queue head
+//!   into per-channel queues ordered by `(ready_cycle, seq)`
+//!   at token creation (rotating-cursor allocation, F12),
+//!   and emission arbitrates token/NC/MSHR-waiter returns
+//!   by ready age with rotating source priority (4.2),
 //!   instead of rescanning every token and recomputing the
-//!   freshest line. Hit latency, return width/order and
+//!   freshest line. Hit latency and return width are
 //!   AgeLimit are unchanged; a refresh push leaves at the
 //!   data stage (accept+1), still ahead of the result. A
 //!   same-cycle maintenance clear of the hit way captures
@@ -284,12 +317,12 @@ pub const IC_PREFETCH_PUSH_EMPTY: IcPrefetchPush = IcPrefetchPush {
     epoch: 0,
 };
 
-/// Order cut (§§1.2, 6.3): predecessors in `pred` classes accepted
-/// before the cut must reach their observation point; `succ` NC/IO
-/// classes accepted after the cut do not issue before `order_done`.
-/// `cut` is the LSQ order position, carried for identity; PL2-local
-/// completion uses accept-sequence watermarks until the LSQ port
-/// carries a comparable position on every request.
+/// Order cut (§§1.2, 6.3): predecessors in `pred` classes at or
+/// before `cut` in hart order must reach their observation
+/// point; `succ` NC/IO classes after the cut do not issue
+/// before `order_done`. Cacheable drain obligations (combined
+/// bytes, no single hart position) still complete against the
+/// accept-sequence write watermark.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct OrderReq {
     pub tid: usize,
@@ -450,9 +483,20 @@ pub struct PermUpgradeGrant {
 
 /// Adapter report of a returned fill/grant state (spec 5.1:
 /// final permission comes from the returned state and dirty
-/// transfer indication). Applies to a resident line only; an
-/// absent line is ignored (the fill install carries its own
-/// state until a later report).
+/// transfer indication). A resident line takes the reported
+/// state at once. An absent line joins: the report folds
+/// into a live MSHR fill state for the line, or waits in
+/// the bounded join buffer (`PL2_PERM_JOIN_SLOTS`) and
+/// applies when the line installs; a newer report for the
+/// same line coalesces over a joined one. A full join
+/// buffer backpressures `perm_update_req` (the producer
+/// holds the report), so no report is silently dropped.
+/// An Invalid report confirms no copy is held: it retires
+/// a joined report for the line and creates no copy. A
+/// snoop final state, a matched upgrade grant, a retained
+/// clean completion and FLUSH/INVAL maintenance supersede
+/// a joined report, so a stale state cannot resurrect on a
+/// later fill; CLEAN discharges only its dirty bit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PermUpdate {
     pub line_addr: u64,
@@ -551,8 +595,29 @@ pub const PERM_UPG_SLOT_EMPTY: PermUpgSlot = PermUpgSlot {
 /// this structure, the rest is snoop/grant overlap headroom).
 pub const PL2_PERM_UPG_SLOTS: usize = 4;
 
+/// Joined returned-state reports for absent lines (spec
+/// 5.1): one entry per line, latest report wins. Beyond
+/// this capacity the report intake backpressures; the
+/// producer holds the report (rare-case capacity: the
+/// generic completion path reports at most one state per
+/// wire transaction, and demand fills carry their own).
+pub const PL2_PERM_JOIN_SLOTS: usize = 8;
+
+/// Permission-delta slots staged per tick. Sized to the
+/// exact producer bound -- one joined-report drain, one
+/// upgrade grant, one returned-state report, one retained
+/// clean completion and one final state per snoop slot --
+/// so no producer can drop a delta on a full cap.
+pub const PL2_SHARED_OPS: usize = 4 + PL2_SNOOP_SLOTS;
+
 /// Snoop slots (spec 7.2: eight slots, one issue per cycle).
 pub const PL2_SNOOP_SLOTS: usize = 8;
+
+/// Warm-shutdown sequencer phases (spec 6.4).
+pub const WS_IDLE: u8 = 0;
+pub const WS_DRAIN: u8 = 1;
+pub const WS_SCAN: u8 = 2;
+pub const WS_DONE: u8 = 3;
 
 pub const SNOOP_KIND_EXT: u8 = 0;
 pub const SNOOP_KIND_VICTIM: u8 = 1;
@@ -644,6 +709,9 @@ const PUSH_ENQ_NONE: u64 = 1u64 << 62;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct PL2Waiter {
+    pub tid: usize,
+    pub order: u64,
+    pub barrier: bool,
     pub idx: usize,
     pub is_frag1: bool,
     pub cflow_hint: usize,
@@ -665,6 +733,9 @@ pub struct PL2Waiter {
 }
 
 pub const PL2_WAITER_EMPTY: PL2Waiter = PL2Waiter {
+    tid: 0,
+    order: 0,
+    barrier: false,
     idx: 0,
     is_frag1: false,
     cflow_hint: 0,
@@ -744,6 +815,9 @@ pub const WB_ENTRY_EMPTY: WbEntry = WbEntry {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct NcSlot {
     pub valid: bool,
+    pub tid: usize,
+    pub order: u64,
+    pub barrier: bool,
     pub mem_id: u16,
     pub idx: usize,
     pub is_frag1: bool,
@@ -755,6 +829,10 @@ pub struct NcSlot {
     pub memory_type: u8,
     pub issued: bool,
     pub done: bool,
+    /// Cycle the response became ready (done first set):
+    /// the unified return-age key across token/NC/MSHR
+    /// sources (spec 4.2, F12).
+    pub ready_cycle: u64,
     pub resp_data: u64,
     pub resp_beat_data: [u8; 16],
     pub bank_map: [DcacheBankByte; 16],
@@ -800,6 +878,9 @@ pub struct NcSlot {
 
 pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     valid: false,
+    tid: 0,
+    order: 0,
+    barrier: false,
     mem_id: 0,
     idx: 0,
     is_frag1: false,
@@ -811,6 +892,7 @@ pub const NC_SLOT_EMPTY: NcSlot = NcSlot {
     memory_type: MEM_TYPE_CACHEABLE,
     issued: false,
     done: false,
+    ready_cycle: 0,
     resp_data: 0,
     resp_beat_data: DCACHE_BEAT_ZERO,
     bank_map: DCACHE_BANK_MAP_EMPTY,
@@ -924,7 +1006,7 @@ pub const KEEP_ENTRY_EMPTY: KeepEntry = KeepEntry {
     tid: 0,
     base_cycle: 0,
     pred_correct: false,
-    req: L1DPL2LoadReq {
+    req: L1DPL2LoadReq {tid: 0, order: 0,
         phys_addr: 0,
         size: 0,
         idx: 0,
@@ -1080,6 +1162,8 @@ pub const PUSH_ENTRY_EMPTY: PushEntry = PushEntry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct RespToken {
+    pub tid: usize,
+    pub order: u64,
     pub valid: bool,
     pub kind: u8,
     pub idx: usize,
@@ -1090,6 +1174,10 @@ pub struct RespToken {
     pub phys_addr: u64,
     pub size: u8,
     pub ready_cycle: u64,
+    /// Allocation sequence: same-ready tie-break in the
+    /// return queue (F12), replacing slot order so a
+    /// rotating-cursor allocation cannot reorder equals.
+    pub seq: u64,
     pub gate_wb: Option<usize>,
     pub gate_ok: bool,
     pub beat_data: [u8; 16],
@@ -1115,6 +1203,8 @@ pub struct RespToken {
 }
 
 pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
+    tid: 0,
+    order: 0,
     valid: false,
     kind: TOK_LOAD,
     idx: 0,
@@ -1125,6 +1215,7 @@ pub const RESP_TOKEN_EMPTY: RespToken = RespToken {
     phys_addr: 0,
     size: 0,
     ready_cycle: 0,
+    seq: 0,
     gate_wb: None,
     gate_ok: false,
     beat_data: DCACHE_BEAT_ZERO,
@@ -1231,7 +1322,10 @@ struct PL2StepDelta<
     pres_i_clear_count: usize,
     pres_i_clears: [SetWay; 4],
     shared_op_count: usize,
-    shared_ops: [SharedOp; 8],
+    shared_ops: [SharedOp; PL2_SHARED_OPS],
+    next_perm_join: [Option<PermUpdate>; PL2_PERM_JOIN_SLOTS],
+    perm_join_joined_count: usize,
+    perm_join_applied_count: usize,
     next_dvm: [DvmSlot; PL2_DVM_SLOTS],
     next_dvm_hold: [Option<ExtDvmReq>; 4],
     next_perm_upg: [PermUpgSlot; PL2_PERM_UPG_SLOTS],
@@ -1248,6 +1342,7 @@ struct PL2StepDelta<
     next_tok: [RespToken; RESP_SLOTS],
     next_mem_id_alloc: u16,
     next_rr_ptr: usize,
+    next_nc_rr_tid: usize,
     set_wb_err: bool,
     set_drain_err: bool,
     prefer_unique_unique_count: usize,
@@ -1273,8 +1368,25 @@ struct PL2StepDelta<
     next_ret_load: [Option<usize>; RESP_SLOTS],
     next_ret_store: [Option<usize>; RESP_SLOTS],
     next_ret_ack: [Option<usize>; RESP_SLOTS],
+    next_tok_cursor: usize,
+    next_tok_seq: u64,
+    next_ret_rr_load: usize,
+    next_ret_rr_store: usize,
     next_endpoint_map: EndpointMap<16>,
     next_endpoint_cfg_refused: u64,
+    next_ws_phase: u8,
+    next_ws_set: usize,
+    next_ws_pass_found: bool,
+    next_ws_activity: bool,
+    next_ws_done_pending: bool,
+    next_ws_req_count: u64,
+    next_ws_done_count: u64,
+    next_ws_resume_count: u64,
+    next_ws_refused_count: u64,
+    next_ws_clean_count: u64,
+    next_ws_withdraw_count: u64,
+    next_ws_invalidate_count: u64,
+    next_ws_pass_count: u64,
 }
 
 #[ratchet::cl_pure]
@@ -1721,6 +1833,11 @@ pub struct PL2CacheCL<
     pub state_mem_id_alloc: u16,
     #[state(default = 0)]
     pub state_rr_ptr: usize,
+    /// Fair-rotation cursor for the NC scheduler (§6.2): the
+    /// hart after the last issued NC slot starts the next
+    /// selection, so one hart cannot monopolize issue.
+    #[state(default = 0)]
+    pub state_nc_rr_tid: usize,
     #[probe(state, layer = "debug", default = false)]
     pub state_wb_err_sticky: ProbeState<bool>,
     #[probe(state, layer = "debug", default = false)]
@@ -1734,6 +1851,39 @@ pub struct PL2CacheCL<
     pub state_prefer_unique_shared_action: ProbeState<u64>,
     #[state(default = 0)]
     pub state_cycle: u64,
+    // Warm-shutdown sequencer (spec 6.4): phase, scan set
+    // cursor, per-pass found/activity flags, held done
+    // emission, and exact event counters. One set scans per
+    // cycle; the drain predicate is a reduction over the
+    // registered table-valid bits (rare path).
+    #[state(default = WS_IDLE)]
+    pub state_ws_phase: u8,
+    #[state(default = 0)]
+    state_ws_set: usize,
+    #[state(default = false)]
+    state_ws_pass_found: bool,
+    #[state(default = false)]
+    state_ws_activity: bool,
+    #[state(default = false)]
+    state_ws_done_pending: bool,
+    #[state(default = 0)]
+    pub state_ws_req_count: u64,
+    #[state(default = 0)]
+    pub state_ws_done_count: u64,
+    #[state(default = 0)]
+    pub state_ws_resume_count: u64,
+    #[state(default = 0)]
+    pub state_ws_refused_count: u64,
+    /// Retained-clean captures (an errored clean retries, so
+    /// attempts can exceed dirty lines).
+    #[state(default = 0)]
+    pub state_ws_clean_count: u64,
+    #[state(default = 0)]
+    pub state_ws_withdraw_count: u64,
+    #[state(default = 0)]
+    pub state_ws_invalidate_count: u64,
+    #[state(default = 0)]
+    pub state_ws_pass_count: u64,
 
     // Held Layer-1 backpressured intake slots (zero-drop).
     #[state(default = [None; N_RD])]
@@ -1750,6 +1900,20 @@ pub struct PL2CacheCL<
     pub state_dvm: [DvmSlot; PL2_DVM_SLOTS],
     #[state(default = [PERM_UPG_SLOT_EMPTY; PL2_PERM_UPG_SLOTS])]
     pub state_perm_upg: [PermUpgSlot; PL2_PERM_UPG_SLOTS],
+    /// Joined returned-state reports for absent lines
+    /// (spec 5.1, see `PermUpdate`): at most one per line,
+    /// applied at the fill install or folded into a live
+    /// MSHR fill state, superseded by a snoop final state,
+    /// a matched grant, a retained clean or maintenance.
+    #[state(default = [None; PL2_PERM_JOIN_SLOTS])]
+    pub state_perm_join: [Option<PermUpdate>; PL2_PERM_JOIN_SLOTS],
+    /// Joined-report accounting: accepted into the buffer
+    /// (including same-line coalesce) and applied to a
+    /// resident line, MSHR fill or install.
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_perm_join_joined: ProbeState<u64>,
+    #[probe(state, layer = "debug", default = 0)]
+    pub state_perm_join_applied: ProbeState<u64>,
     /// CleanUnique identity allocator: nonzero, fresh on
     /// every (re-)request, never reused while live.
     #[state(default = 1)]
@@ -1769,7 +1933,7 @@ pub struct PL2CacheCL<
     #[state(default = [KEEP_ENTRY_EMPTY; PL2_KEEP_DEPTH])]
     pub state_keeps: [KeepEntry; PL2_KEEP_DEPTH],
     /// Age-ordered return queues (spec 4.2): token slots per
-    /// channel sorted by `(ready_cycle, slot)` at insertion,
+    /// channel sorted by `(ready_cycle, seq)` at insertion,
     /// so route reads the head. Exactly the pre-split scan
     /// order, registered instead of rescanned at emission.
     #[state(default = [None; RESP_SLOTS])]
@@ -1778,6 +1942,24 @@ pub struct PL2CacheCL<
     pub state_ret_store: [Option<usize>; RESP_SLOTS],
     #[state(default = [None; RESP_SLOTS])]
     pub state_ret_ack: [Option<usize>; RESP_SLOTS],
+    /// Rotating response-token allocation cursor (F12):
+    /// allocation scans for the first free slot at or after
+    /// the cursor and advances past the allocated slot, so
+    /// slot reuse rotates instead of always taking the
+    /// lowest free slot.
+    #[state(default = 0)]
+    pub state_tok_cursor: usize,
+    #[state(default = 0)]
+    pub state_tok_seq: u64,
+    /// Rotating return-source priority (spec 4.2): class
+    /// 0 token, 1 NC, 2 MSHR waiter; equal ready ages pick
+    /// the first class at or after the cursor, and a grant
+    /// advances the cursor past the winner. One per channel
+    /// (load/store budgets are independent).
+    #[state(default = 0)]
+    pub state_ret_rr_load: usize,
+    #[state(default = 0)]
+    pub state_ret_rr_store: usize,
 
     // Layer-1 pending buffers (`vis = bypass`).
     #[pending(vis = bypass)]
@@ -1826,6 +2008,10 @@ pub struct PL2CacheCL<
     pending_spec_offer: PendingBatch<Pl2LookupOffer, N_RD>,
     #[pending(vis = bypass)]
     pending_spec_resolve: PendingBatch<Pl2Resolve, N_RD>,
+    #[pending(vis = bypass)]
+    pending_ws_req: Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_ws_resume: Pending<bool>,
 
     // Staged commit delta.
     #[pending]
@@ -1918,6 +2104,13 @@ pub struct PL2CacheCL<
     pub l1d_undrained_probe: Caller<u64, UndrainedProbeResp>,
     #[caller]
     pub bridge_undrained_probe: Caller<u64, UndrainedProbeResp>,
+    /// Warm-shutdown completion (spec 6.4): exactly one
+    /// emission per accepted request, after dirty state is
+    /// cleaned and private copies are withdrawn; held while
+    /// the sink is not ready, offers stay stopped until
+    /// `warm_shutdown_resume`.
+    #[caller]
+    pub warm_shutdown_done: Caller<(), ()>,
 
     // Derived constants.
     pub index_bits: u32,
@@ -2356,6 +2549,17 @@ impl<
         }
         n
     }
+    fn perm_join_occupancy(&self) -> usize {
+        let mut n = 0usize;
+        let mut i = 0;
+        while i < PL2_PERM_JOIN_SLOTS {
+            if self.state_perm_join[i].is_some() {
+                n = n.wrapping_add(1);
+            }
+            i += 1;
+        }
+        n
+    }
     fn ad_count(&self) -> usize {
         let mut n = 0usize;
         let mut i = 0;
@@ -2586,8 +2790,9 @@ impl<
     }
 
     /// Insert a token slot into its channel return queue,
-    /// ordered by `(ready_cycle, slot)` (spec 4.2 age order,
-    /// slot tie-break: exactly the pre-split emission scan).
+    /// ordered by `(ready_cycle, seq)` (spec 4.2 age order,
+    /// allocation-sequence tie-break; F12 rotating cursor
+    /// allocation makes slot order meaningless for equals).
     /// In hardware this is the parallel age compare plus
     /// shift mux at token creation, off the route path.
     fn ret_insert(&self, list: &mut [Option<usize>], toks: &[RespToken], slot: usize) {
@@ -2602,7 +2807,7 @@ impl<
                 }
                 Some(other) => {
                     if toks[other].ready_cycle > ready
-                        || (toks[other].ready_cycle == ready && other > slot)
+                        || (toks[other].ready_cycle == ready && toks[other].seq > toks[slot].seq)
                     {
                         pos = i;
                         break;
@@ -2655,8 +2860,7 @@ impl<
             while toks[ti].valid
                 && toks[ti].kind == TOK_LOAD
                 && toks[ti].stage != TOK_STAGE_DONE
-                && (toks[ti].stage_due <= cyc
-                    || (force_ready && toks[ti].ready_cycle <= cyc))
+                && (toks[ti].stage_due <= cyc || (force_ready && toks[ti].ready_cycle <= cyc))
             {
                 let t = toks[ti];
                 if t.stage == TOK_STAGE_TAG || t.stage == TOK_STAGE_CAPTURED {
@@ -2814,17 +3018,17 @@ impl<
         out
     }
 
-    #[callee(rdy = self.pending_load_reqs.len() < self.free_load_slots(), vis = bypass)]
+    #[callee(rdy = self.pending_load_reqs.len() < self.free_load_slots() && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn l1d_pl2_load_req(&mut self, req: L1DPL2LoadReq) {
         self.pending_load_reqs.push(req);
     }
 
-    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none(), vis = bypass)]
+    #[callee(rdy = !self.pending_store_req.valid() && self.state_held_store.is_none() && self.state_ws_phase != WS_DONE, vis = bypass)]
     pub fn l1d_pl2_store_req(&mut self, req: L1DPL2StoreReq) {
         self.pending_store_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_ctrl_cmd.valid() && self.state_held_ctrl.is_none(), vis = bypass)]
+    #[callee(rdy = !self.pending_ctrl_cmd.valid() && self.state_held_ctrl.is_none() && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn cache_ctrl_cmd(&mut self, cmd: CacheCtrlCmd) {
         self.pending_ctrl_cmd.set(cmd);
     }
@@ -2844,32 +3048,32 @@ impl<
         self.pending_chi_done.set(done);
     }
 
-    #[callee(rdy = !self.pending_ic_req.valid() && self.svc_count(SVC_IC) < 4, vis = bypass)]
+    #[callee(rdy = !self.pending_ic_req.valid() && self.svc_count(SVC_IC) < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn ic_mem_req(&mut self, req: ICacheMemReq) {
         self.pending_ic_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_mmu_req.valid() && self.svc_count(SVC_MMU_RD) < 4, vis = bypass)]
+    #[callee(rdy = !self.pending_mmu_req.valid() && self.svc_count(SVC_MMU_RD) < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn mmu_pl2_req(&mut self, req: MMUPL2Req) {
         self.pending_mmu_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_ad_write.valid() && self.ad_count() < 2, vis = bypass)]
+    #[callee(rdy = !self.pending_ad_write.valid() && self.ad_count() < 2 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn mmu_pl2_ad_write(&mut self, req: MMUADWrite) {
         self.pending_ad_write.set(req);
     }
 
-    #[callee(rdy = !self.pending_ipf_req.valid() && self.svc_count(SVC_IPF) < 8, vis = bypass)]
+    #[callee(rdy = !self.pending_ipf_req.valid() && self.svc_count(SVC_IPF) < 8 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn ipf_req(&mut self, req: PrefetchReq) {
         self.pending_ipf_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_dpf_req.valid() && self.svc_count(SVC_DPF) < 16, vis = bypass)]
+    #[callee(rdy = !self.pending_dpf_req.valid() && self.svc_count(SVC_DPF) < 16 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn dpf_req(&mut self, req: PrefetchReq) {
         self.pending_dpf_req.set(req);
     }
 
-    #[callee(rdy = !self.pending_order_req.valid() && self.order_count() < 4, vis = bypass)]
+    #[callee(rdy = !self.pending_order_req.valid() && self.order_count() < 4 && self.state_ws_phase == WS_IDLE, vis = bypass)]
     pub fn order_req(&mut self, req: OrderReq) {
         self.pending_order_req.set(req);
     }
@@ -2930,7 +3134,11 @@ impl<
     }
 
     /// Returned-state report from the CHI adapter seam.
-    #[callee(rdy = !self.pending_perm_update.valid(), vis = bypass)]
+    /// Backpressured while the absent-line join buffer is
+    /// full: the producer holds the report until a joined
+    /// entry applies or is superseded, never a silent drop
+    /// (see `PermUpdate`).
+    #[callee(rdy = !self.pending_perm_update.valid() && self.perm_join_occupancy() < PL2_PERM_JOIN_SLOTS, vis = bypass)]
     pub fn perm_update_req(&mut self, upd: PermUpdate) {
         self.pending_perm_update.set(upd);
     }
@@ -2954,7 +3162,10 @@ impl<
     /// refusal creates no obligation.
     #[callee(rdy = self.pending_spec_offer.len() < N_RD, vis = bypass)]
     pub fn pl2_lookup(&mut self, offer: Pl2LookupOffer) -> bool {
-        if offer.lane >= N_RD || offer.memory_type != MEM_TYPE_CACHEABLE {
+        if self.state_ws_phase != WS_IDLE
+            || offer.lane >= N_RD
+            || offer.memory_type != MEM_TYPE_CACHEABLE
+        {
             return false;
         }
         let mut lane_occ = 0usize;
@@ -3016,6 +3227,31 @@ impl<
         self.pending_spec_resolve.push(resolve);
     }
 
+    /// Warm-shutdown request (spec 6.4): starts the
+    /// sequencer only from `WS_IDLE`; a duplicate while
+    /// draining/scanning/done is refused counted in
+    /// `up_process`, never a second sequence (and never a
+    /// held offer that fires after resume). The gate is
+    /// state-free so the composed SnoopPort handshake has
+    /// no combinational cycle through the sequencer phase.
+    #[callee(rdy = !self.pending_ws_req.valid(), vis = bypass)]
+    pub fn warm_shutdown_req(&mut self, _req: ()) {
+        self.pending_ws_req.set(true);
+    }
+
+    /// Link re-activation resume (spec 6.4): `WS_DONE` with
+    /// the done emission delivered returns to `WS_IDLE` and
+    /// offers resume; in `WS_IDLE` it is an idempotent
+    /// no-op (initial activation); during drain/scan it is
+    /// refused counted -- shutdown has no cancel. While the
+    /// done emission is held the resume stays in pending,
+    /// so it cannot overtake the exactly-once done. The
+    /// gate is state-free (see `warm_shutdown_req`).
+    #[callee(rdy = !self.pending_ws_resume.valid(), vis = bypass)]
+    pub fn warm_shutdown_resume(&mut self, _req: ()) {
+        self.pending_ws_resume.set(true);
+    }
+
     /// Unified 5-phase tick: Intake -> Fill -> Memport -> Push -> Resp.
     #[once]
     pub fn up_process(&mut self) {
@@ -3025,6 +3261,51 @@ impl<
         let wb_prio_thr = self.wb_prio_threshold;
         let cyc = self.state_cycle;
         let l2_lat_u64 = L2_LAT as u64;
+
+        // Warm-shutdown sequencer state (spec 6.4). A request
+        // accepted this cycle stops offers from the next
+        // cycle's ready gates; offers already accepted into
+        // pending/held storage are drain work below.
+        let mut ws_phase = self.state_ws_phase;
+        let mut ws_set = self.state_ws_set;
+        let mut ws_pass_found = self.state_ws_pass_found;
+        let mut ws_activity = self.state_ws_activity;
+        let mut ws_done_pending = self.state_ws_done_pending;
+        let mut ws_req_count = self.state_ws_req_count;
+        let mut ws_done_count = self.state_ws_done_count;
+        let mut ws_resume_count = self.state_ws_resume_count;
+        let mut ws_refused_count = self.state_ws_refused_count;
+        let mut ws_clean_count = self.state_ws_clean_count;
+        let mut ws_withdraw_count = self.state_ws_withdraw_count;
+        let mut ws_invalidate_count = self.state_ws_invalidate_count;
+        let mut ws_pass_count = self.state_ws_pass_count;
+        if self.pending_ws_req.try_consume().is_some() {
+            if ws_phase == WS_IDLE {
+                ws_phase = WS_DRAIN;
+                ws_set = 0;
+                ws_pass_found = false;
+                ws_activity = false;
+                ws_req_count = ws_req_count.wrapping_add(1);
+            } else {
+                ws_refused_count = ws_refused_count.wrapping_add(1);
+            }
+        }
+        // A resume arriving while the done emission is held
+        // stays in pending until done delivers (next cycle
+        // at the latest once the sink is ready).
+        if !(ws_phase == WS_DONE && ws_done_pending)
+            && self.pending_ws_resume.try_consume().is_some()
+        {
+            if ws_phase == WS_DONE && !ws_done_pending {
+                ws_phase = WS_IDLE;
+                ws_set = 0;
+                ws_resume_count = ws_resume_count.wrapping_add(1);
+            } else if ws_phase == WS_DRAIN || ws_phase == WS_SCAN {
+                // No cancel: the sequence runs to done.
+                ws_refused_count = ws_refused_count.wrapping_add(1);
+            }
+        }
+        let mut ws_perm_seen = false;
 
         // Working copies of small control tables (mutated across the 5 phases,
         // committed atomically in #[commit]).
@@ -3043,6 +3324,10 @@ impl<
         let mut ret_load = self.state_ret_load;
         let mut ret_store = self.state_ret_store;
         let mut ret_ack = self.state_ret_ack;
+        let mut tok_cursor = self.state_tok_cursor;
+        let mut tok_seq = self.state_tok_seq;
+        let mut ret_rr_load = self.state_ret_rr_load;
+        let mut ret_rr_store = self.state_ret_rr_store;
         // Hit stages due this cycle advance before intake, so
         // a same-cycle merge/install/snoop decision patches
         // the captured line instead of racing the data read.
@@ -3081,8 +3366,11 @@ impl<
         let mut dvms = self.state_dvm;
         let mut dvm_hold = self.state_dvm_hold;
         let mut perm_upgs = self.state_perm_upg;
+        let mut perm_join = self.state_perm_join;
+        let mut perm_join_joined_count = 0usize;
+        let mut perm_join_applied_count = 0usize;
         let mut next_perm_upg_id = self.state_perm_upg_id_alloc;
-        let mut shared_ops = [SHARED_OP_EMPTY; 8];
+        let mut shared_ops = [SHARED_OP_EMPTY; PL2_SHARED_OPS];
         let mut shared_op_count = 0usize;
         let mut next_snoop_id_alloc = self.state_snoop_id_alloc;
         let mut next_snoop_seq = self.state_snoop_seq;
@@ -3117,6 +3405,10 @@ impl<
             Some(c) => Some(c),
             None => self.pending_ctrl_cmd.try_consume(),
         };
+        // A store-channel offer during scan is drain activity:
+        // it can merge/install dirty bytes behind the cursor,
+        // so the pass repeats (spec 6.4 drain path).
+        let ws_store_seen = work_store.is_some();
         // Platform endpoint-map configure (§§1.5/6.1): a
         // range installs only while no NC slot, endpoint
         // record or NC intake is live, so it can never
@@ -3212,6 +3504,75 @@ impl<
             legacy_resp
         };
 
+        // Joined returned-state drain (spec 5.1): an older
+        // joined report applies before this tick's grant,
+        // report, merge, CAS and snoop decisions, which all
+        // read the staged permission deltas. A resident line
+        // takes the state as a delta (at most one such drain
+        // per tick, the `PL2_SHARED_OPS` producer bound); a
+        // live MSHR fill folds it into the fill state the
+        // install will carry, unless the demand-wire return
+        // already supplied a newer state, which supersedes
+        // the joined report. Entries with neither stay
+        // joined; nothing is dropped.
+        {
+            let mut drained_resident = false;
+            let mut ji = 0;
+            while ji < PL2_PERM_JOIN_SLOTS {
+                if let Some(upd) = perm_join[ji] {
+                    let la = pure::line_addr_of(upd.line_addr);
+                    let index = pure::extract_index(la, NUM_SETS);
+                    let tg = pure::extract_tag(la, idx_bits);
+                    let mut res_way: Option<usize> = None;
+                    let mut w = 0;
+                    while w < ASSOC {
+                        if self.state_valid[index][w] && self.state_tag[index][w] == tg {
+                            res_way = Some(w);
+                            break;
+                        }
+                        w += 1;
+                    }
+                    if let Some(wy) = res_way {
+                        if !drained_resident && shared_op_count < PL2_SHARED_OPS {
+                            shared_ops[shared_op_count] = SharedOp {
+                                index,
+                                way: wy,
+                                tag: tg,
+                                shared: upd.state == CohState::SharedClean
+                                    || upd.state == CohState::SharedDirty,
+                                dirty: upd.state == CohState::SharedDirty
+                                    || upd.state == CohState::UniqueDirty,
+                                apply_dirty: true,
+                                after_merge: false,
+                            };
+                            shared_op_count = shared_op_count.wrapping_add(1);
+                            perm_join[ji] = None;
+                            perm_join_applied_count = perm_join_applied_count.wrapping_add(1);
+                            drained_resident = true;
+                        }
+                    } else {
+                        let mut mk = 0;
+                        while mk < NUM_MSHRS {
+                            if mshrs[mk].valid
+                                && mshrs[mk].line_addr == la
+                                && mshrs[mk].state < ST_PUSH_PENDING
+                            {
+                                if !mshrs[mk].fill_state_valid {
+                                    mshrs[mk].fill_state = upd.state;
+                                    mshrs[mk].fill_state_valid = true;
+                                    perm_join_applied_count =
+                                        perm_join_applied_count.wrapping_add(1);
+                                }
+                                perm_join[ji] = None;
+                                break;
+                            }
+                            mk += 1;
+                        }
+                    }
+                }
+                ji += 1;
+            }
+        }
         // Permission grant/update intake (spec 5.1/5.4): only
         // a grant matching a live presented request by line
         // and identity retires its slot, exactly once; a
@@ -3231,8 +3592,10 @@ impl<
         // granted-dirty, so SC->UC, SD->UD, and a UC grant
         // for an SD resident all keep the obligation until
         // the write merges to UD. An update records the
-        // returned state of a resident line.
+        // returned state of a resident line, folds into a
+        // live fill, or joins for an absent line (below).
         if let Some(grant) = self.pending_perm_grant.try_consume() {
+            ws_perm_seen = true;
             let la = pure::line_addr_of(grant.line_addr);
             let mut matched = false;
             let mut ui = 0;
@@ -3248,13 +3611,27 @@ impl<
                 }
                 ui += 1;
             }
+            if matched {
+                // The grant is the newer permission event for
+                // the line: a joined report must not drain
+                // over it on a later tick.
+                let mut ji = 0;
+                while ji < PL2_PERM_JOIN_SLOTS {
+                    if let Some(upd) = perm_join[ji] {
+                        if pure::line_addr_of(upd.line_addr) == la {
+                            perm_join[ji] = None;
+                        }
+                    }
+                    ji += 1;
+                }
+            }
             if matched && grant.granted_state != CohState::Invalid {
                 let index = pure::extract_index(la, NUM_SETS);
                 let tg = pure::extract_tag(la, idx_bits);
                 let mut w = 0;
                 while w < ASSOC {
                     if self.state_valid[index][w] && self.state_tag[index][w] == tg {
-                        if shared_op_count < 8 {
+                        if shared_op_count < PL2_SHARED_OPS {
                             shared_ops[shared_op_count] = SharedOp {
                                 index,
                                 way: w,
@@ -3279,30 +3656,87 @@ impl<
             }
         }
         if let Some(upd) = self.pending_perm_update.try_consume() {
+            // Returned-state join (spec 5.1, see
+            // `PermUpdate`): resident applies at once, a live
+            // MSHR fill folds the state into the install, an
+            // absent line joins bounded with backpressure at
+            // the intake. The newest report for a line
+            // supersedes any joined one; an Invalid report
+            // retires the join and creates no copy.
+            let la = pure::line_addr_of(upd.line_addr);
+            let mut ji = 0;
+            while ji < PL2_PERM_JOIN_SLOTS {
+                if let Some(joined) = perm_join[ji] {
+                    if pure::line_addr_of(joined.line_addr) == la {
+                        perm_join[ji] = None;
+                    }
+                }
+                ji += 1;
+            }
+            ws_perm_seen = true;
             if upd.state != CohState::Invalid {
-                let la = pure::line_addr_of(upd.line_addr);
                 let index = pure::extract_index(la, NUM_SETS);
                 let tg = pure::extract_tag(la, idx_bits);
+                let mut res_way: Option<usize> = None;
                 let mut w = 0;
                 while w < ASSOC {
                     if self.state_valid[index][w] && self.state_tag[index][w] == tg {
-                        if shared_op_count < 8 {
-                            shared_ops[shared_op_count] = SharedOp {
-                                index,
-                                way: w,
-                                tag: tg,
-                                shared: upd.state == CohState::SharedClean
-                                    || upd.state == CohState::SharedDirty,
-                                dirty: upd.state == CohState::SharedDirty
-                                    || upd.state == CohState::UniqueDirty,
-                                apply_dirty: true,
-                                after_merge: false,
-                            };
-                            shared_op_count = shared_op_count.wrapping_add(1);
-                        }
+                        res_way = Some(w);
                         break;
                     }
                     w += 1;
+                }
+                if let Some(wy) = res_way {
+                    assert!(
+                        shared_op_count < PL2_SHARED_OPS,
+                        "PL2CacheCL: permission delta cap below producer bound"
+                    );
+                    shared_ops[shared_op_count] = SharedOp {
+                        index,
+                        way: wy,
+                        tag: tg,
+                        shared: upd.state == CohState::SharedClean
+                            || upd.state == CohState::SharedDirty,
+                        dirty: upd.state == CohState::SharedDirty
+                            || upd.state == CohState::UniqueDirty,
+                        apply_dirty: true,
+                        after_merge: false,
+                    };
+                    shared_op_count = shared_op_count.wrapping_add(1);
+                } else {
+                    let mut folded = false;
+                    let mut mk = 0;
+                    while mk < NUM_MSHRS {
+                        if mshrs[mk].valid
+                            && mshrs[mk].line_addr == la
+                            && mshrs[mk].state < ST_PUSH_PENDING
+                        {
+                            mshrs[mk].fill_state = upd.state;
+                            mshrs[mk].fill_state_valid = true;
+                            perm_join_applied_count = perm_join_applied_count.wrapping_add(1);
+                            folded = true;
+                            break;
+                        }
+                        mk += 1;
+                    }
+                    if !folded {
+                        let mut slot: Option<usize> = None;
+                        let mut ji2 = 0;
+                        while ji2 < PL2_PERM_JOIN_SLOTS {
+                            if perm_join[ji2].is_none() {
+                                slot = Some(ji2);
+                                break;
+                            }
+                            ji2 += 1;
+                        }
+                        let si = slot
+                            .expect("PL2CacheCL: perm update intake granted without join capacity");
+                        perm_join[si] = Some(PermUpdate {
+                            line_addr: la,
+                            state: upd.state,
+                        });
+                        perm_join_joined_count = perm_join_joined_count.wrapping_add(1);
+                    }
                 }
             }
         }
@@ -3703,7 +4137,7 @@ impl<
                                     tid: res.tid,
                                     base_cycle,
                                     pred_correct,
-                                    req: L1DPL2LoadReq {
+                                    req: L1DPL2LoadReq {tid: res.tid, order: 0,
                                         phys_addr: res.phys_addr,
                                         size: res.size,
                                         idx: res.idx,
@@ -3861,10 +4295,11 @@ impl<
                 }
             }
             if let Some(tok_fault) = store_token_fault {
-                let mut tk = 0;
-                while tk < RESP_SLOTS {
+                let mut tk = tok_cursor % RESP_SLOTS;
+                let mut scanned_tk = 0usize;
+                while scanned_tk < RESP_SLOTS {
                     if !toks[tk].valid {
-                        toks[tk] = RespToken {
+                        toks[tk] = RespToken {tid: st.tid, order: st.order,
                             valid: true,
                             kind: TOK_STORE,
                             idx: st.idx,
@@ -3889,12 +4324,17 @@ impl<
                             merge_mask: 0,
                             merge_data: CACHE_LINE_ZERO,
                             push_slot: None,
+                            seq: 0,
                         };
+                        toks[tk].seq = tok_seq;
+                        tok_seq = tok_seq.wrapping_add(1);
                         self.ret_insert(&mut ret_store, &toks, tk);
+                        tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                         work_store = None;
                         break;
                     }
-                    tk += 1;
+                    tk = tk.wrapping_add(1) % RESP_SLOTS;
+                    scanned_tk += 1;
                 }
             } else if st.line_mask != 0 {
                 // ADR 0045 kind 1: fire-and-forget Sbuffer drain write.
@@ -3914,13 +4354,15 @@ impl<
                 // response token before the merge side effect.
                 let mut hit_tok: Option<usize> = None;
                 if store_resp_needed {
-                    let mut tk = 0;
-                    while tk < RESP_SLOTS {
+                    let mut tk = tok_cursor % RESP_SLOTS;
+                    let mut scanned_tk = 0usize;
+                    while scanned_tk < RESP_SLOTS {
                         if !toks[tk].valid {
                             hit_tok = Some(tk);
                             break;
                         }
-                        tk += 1;
+                        tk = tk.wrapping_add(1) % RESP_SLOTS;
+                        scanned_tk += 1;
                     }
                 }
                 // Shared resident (spec 3.5/5.1): a local write
@@ -4074,7 +4516,7 @@ impl<
                             touch_count = touch_count.wrapping_add(1);
                         }
                         if let Some(tk) = hit_tok {
-                            toks[tk] = RespToken {
+                            toks[tk] = RespToken {tid: st.tid, order: st.order,
                                 valid: true,
                                 kind: TOK_STORE,
                                 idx: st.idx,
@@ -4099,8 +4541,12 @@ impl<
                                 merge_mask: 0,
                                 merge_data: CACHE_LINE_ZERO,
                                 push_slot: None,
+                                seq: 0,
                             };
+                            toks[tk].seq = tok_seq;
+                            tok_seq = tok_seq.wrapping_add(1);
                             self.ret_insert(&mut ret_store, &toks, tk);
+                            tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                         }
                         work_store = None;
                     }
@@ -4126,7 +4572,7 @@ impl<
                             ui += 1;
                         }
                     }
-                    let dw = PL2Waiter {
+                    let dw = PL2Waiter {tid: st.tid, order: st.order, barrier: st.barrier,
                         idx: st.idx,
                         is_frag1: st.is_frag1,
                         cflow_hint: 0,
@@ -4244,10 +4690,11 @@ impl<
                     // §6.1: maintenance on an NC/IO address is an
                     // unsupported shape; fault before any side effect
                     // instead of completing as a cacheable line op.
-                    let mut tk = 0;
-                    while tk < RESP_SLOTS {
+                    let mut tk = tok_cursor % RESP_SLOTS;
+                    let mut scanned_tk = 0usize;
+                    while scanned_tk < RESP_SLOTS {
                         if !toks[tk].valid {
-                            toks[tk] = RespToken {
+                            toks[tk] = RespToken {tid: st.tid, order: st.order,
                                 valid: true,
                                 kind: TOK_STORE,
                                 idx: st.idx,
@@ -4276,12 +4723,17 @@ impl<
                                 merge_mask: 0,
                                 merge_data: CACHE_LINE_ZERO,
                                 push_slot: None,
+                                seq: 0,
                             };
+                            toks[tk].seq = tok_seq;
+                            tok_seq = tok_seq.wrapping_add(1);
                             self.ret_insert(&mut ret_store, &toks, tk);
+                            tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                             work_store = None;
                             break;
                         }
-                        tk += 1;
+                        tk = tk.wrapping_add(1) % RESP_SLOTS;
+                        scanned_tk += 1;
                     }
                 } else {
                     let index = pure::extract_index(la, NUM_SETS);
@@ -4346,15 +4798,43 @@ impl<
                     // otherwise a token-full retry would re-execute on the
                     // already-cleared line and ack ungated.
                     let mut maint_tok: Option<usize> = None;
-                    let mut mtk = 0;
-                    while mtk < RESP_SLOTS {
+                    let mut mtk = tok_cursor % RESP_SLOTS;
+                    let mut scanned_mtk = 0usize;
+                    while scanned_mtk < RESP_SLOTS {
                         if !toks[mtk].valid {
                             maint_tok = Some(mtk);
                             break;
                         }
-                        mtk += 1;
+                        mtk = mtk.wrapping_add(1) % RESP_SLOTS;
+                        scanned_mtk += 1;
                     }
                     if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
+                        // Maintenance supersedes a joined
+                        // returned-state report for the line:
+                        // FLUSH/INVAL retire it, CLEAN
+                        // discharges only its dirty bit.
+                        {
+                            let mut ji = 0;
+                            while ji < PL2_PERM_JOIN_SLOTS {
+                                if let Some(joined) = perm_join[ji] {
+                                    if pure::line_addr_of(joined.line_addr) == la {
+                                        if is_inval || is_flush {
+                                            perm_join[ji] = None;
+                                        } else if is_clean {
+                                            perm_join[ji] = Some(PermUpdate {
+                                                line_addr: la,
+                                                state: match joined.state {
+                                                    CohState::SharedDirty => CohState::SharedClean,
+                                                    CohState::UniqueDirty => CohState::UniqueClean,
+                                                    other => other,
+                                                },
+                                            });
+                                        }
+                                    }
+                                }
+                                ji += 1;
+                            }
+                        }
                         if is_inval || is_flush {
                             if suppressed_count < 2 {
                                 suppressed_lines[suppressed_count] = la;
@@ -4397,7 +4877,7 @@ impl<
                             }
                         }
                         if let Some(tk) = maint_tok {
-                            toks[tk] = RespToken {
+                            toks[tk] = RespToken {tid: st.tid, order: st.order,
                                 valid: true,
                                 kind: TOK_STORE,
                                 idx: st.idx,
@@ -4422,8 +4902,12 @@ impl<
                                 merge_mask: 0,
                                 merge_data: CACHE_LINE_ZERO,
                                 push_slot: None,
+                                seq: 0,
                             };
+                            toks[tk].seq = tok_seq;
+                            tok_seq = tok_seq.wrapping_add(1);
                             self.ret_insert(&mut ret_store, &toks, tk);
+                            tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                             work_store = None;
                         }
                     }
@@ -4433,10 +4917,11 @@ impl<
                 // fault before issue (§6.1), never a data store.
                 // (Cacheable unknown CBO faults in the rewrite above;
                 // INVAL/CLEAN/FLUSH took the maintenance branch.)
-                let mut tk = 0;
-                while tk < RESP_SLOTS {
+                let mut tk = tok_cursor % RESP_SLOTS;
+                let mut scanned_tk = 0usize;
+                while scanned_tk < RESP_SLOTS {
                     if !toks[tk].valid {
-                        toks[tk] = RespToken {
+                        toks[tk] = RespToken {tid: st.tid, order: st.order,
                             valid: true,
                             kind: TOK_STORE,
                             idx: st.idx,
@@ -4461,12 +4946,17 @@ impl<
                             merge_mask: 0,
                             merge_data: CACHE_LINE_ZERO,
                             push_slot: None,
+                            seq: 0,
                         };
+                        toks[tk].seq = tok_seq;
+                        tok_seq = tok_seq.wrapping_add(1);
                         self.ret_insert(&mut ret_store, &toks, tk);
+                        tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                         work_store = None;
                         break;
                     }
-                    tk += 1;
+                    tk = tk.wrapping_add(1) % RESP_SLOTS;
+                    scanned_tk += 1;
                 }
             } else if st.memory_type != MEM_TYPE_CACHEABLE {
                 // Kind 3: NC/IO store one-shot (§6). Exact shape is
@@ -4582,7 +5072,7 @@ impl<
                         } else {
                             st.phys_addr.wrapping_add(st.size as u64)
                         };
-                        ncs[ni] = NcSlot {
+                        ncs[ni] = NcSlot {tid: st.tid, order: st.order, barrier: st.barrier,
                             valid: true,
                             mem_id: 0,
                             idx: st.idx,
@@ -4595,6 +5085,7 @@ impl<
                             memory_type: st.memory_type,
                             issued: false,
                             done: nc_done,
+                            ready_cycle: cyc,
                             resp_data: 0,
                             resp_beat_data: DCACHE_BEAT_ZERO,
                             bank_map: st.bank_map,
@@ -4765,7 +5256,7 @@ impl<
                     let mut ni = 0;
                     while ni < NUM_NC {
                         if !ncs[ni].valid && self.ep_claim(&mut nc_eps, ep_key) {
-                            ncs[ni] = NcSlot {
+                            ncs[ni] = NcSlot {tid: req.tid, order: req.order, barrier: false,
                                 valid: true,
                                 mem_id: 0,
                                 idx: req.idx,
@@ -4778,6 +5269,7 @@ impl<
                                 memory_type: req.memory_type,
                                 issued: false,
                                 done: nc_done,
+                            ready_cycle: cyc,
                                 resp_data: 0,
                                 resp_beat_data: DCACHE_BEAT_ZERO,
                                 bank_map: req.bank_map,
@@ -4869,13 +5361,15 @@ impl<
                         // hit; without one the load stays held instead of
                         // being consumed with its response dropped.
                         let mut hit_tok: Option<usize> = None;
-                        let mut htk = 0;
-                        while htk < RESP_SLOTS {
+                        let mut htk = tok_cursor % RESP_SLOTS;
+                        let mut scanned_htk = 0usize;
+                        while scanned_htk < RESP_SLOTS {
                             if !toks[htk].valid {
                                 hit_tok = Some(htk);
                                 break;
                             }
-                            htk += 1;
+                            htk = htk.wrapping_add(1) % RESP_SLOTS;
+                            scanned_htk += 1;
                         }
                         if hit_tok.is_some() && (!req.want_refill || push_slot.is_some()) {
                             // FO4 split (4.1): accept registers
@@ -4892,9 +5386,7 @@ impl<
                             let mut bypass_capture = false;
                             let mut vci = 0;
                             while vci < valid_clear_count {
-                                if valid_clears[vci].index == index
-                                    && valid_clears[vci].way == hw
-                                {
+                                if valid_clears[vci].index == index && valid_clears[vci].way == hw {
                                     bypass_capture = true;
                                 }
                                 vci += 1;
@@ -4913,7 +5405,7 @@ impl<
                                 CACHE_LINE_ZERO
                             };
                             if let Some(tk) = hit_tok {
-                                toks[tk] = RespToken {
+                                toks[tk] = RespToken {tid: req.tid, order: req.order,
                                     valid: true,
                                     kind: TOK_LOAD,
                                     idx: req.idx,
@@ -4948,8 +5440,12 @@ impl<
                                     merge_mask,
                                     merge_data,
                                     push_slot,
+                                    seq: 0,
                                 };
+                                toks[tk].seq = tok_seq;
+                                tok_seq = tok_seq.wrapping_add(1);
                                 self.ret_insert(&mut ret_load, &toks, tk);
+                                tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                             }
                             if touch_count < 4 {
                                 touches[touch_count] = SetWay { index, way: hw };
@@ -5061,7 +5557,7 @@ impl<
                         // Held load; rechecks next cycle.
                     } else {
                         // Miss: coalesce into ALLOCATED/MEM_ISSUED CLS_LOAD MSHR or allocate.
-                        let lw = PL2Waiter {
+                        let lw = PL2Waiter {tid: req.tid, order: req.order, barrier: false,
                             idx: req.idx,
                             is_frag1: req.is_frag1,
                             cflow_hint: req.cflow_hint,
@@ -5307,15 +5803,42 @@ impl<
                 }
             }
             let mut maint_tok: Option<usize> = None;
-            let mut mtk = 0;
-            while mtk < RESP_SLOTS {
+            let mut mtk = tok_cursor % RESP_SLOTS;
+            let mut scanned_mtk = 0usize;
+            while scanned_mtk < RESP_SLOTS {
                 if !toks[mtk].valid {
                     maint_tok = Some(mtk);
                     break;
                 }
-                mtk += 1;
+                mtk = mtk.wrapping_add(1) % RESP_SLOTS;
+                scanned_mtk += 1;
             }
             if !maint_hazard && maint_tok.is_some() && (!need_wb || wb_slot.is_some()) {
+                // Maintenance supersedes a joined
+                // returned-state report, as on the store
+                // channel above.
+                {
+                    let mut ji = 0;
+                    while ji < PL2_PERM_JOIN_SLOTS {
+                        if let Some(joined) = perm_join[ji] {
+                            if pure::line_addr_of(joined.line_addr) == la {
+                                if is_inval || is_flush {
+                                    perm_join[ji] = None;
+                                } else if is_clean {
+                                    perm_join[ji] = Some(PermUpdate {
+                                        line_addr: la,
+                                        state: match joined.state {
+                                            CohState::SharedDirty => CohState::SharedClean,
+                                            CohState::UniqueDirty => CohState::UniqueClean,
+                                            other => other,
+                                        },
+                                    });
+                                }
+                            }
+                        }
+                        ji += 1;
+                    }
+                }
                 if is_inval || is_flush {
                     if suppressed_count < 2 {
                         suppressed_lines[suppressed_count] = la;
@@ -5358,7 +5881,7 @@ impl<
                     }
                 }
                 if let Some(tk) = maint_tok {
-                    toks[tk] = RespToken {
+                    toks[tk] = RespToken {tid: 0, order: 0,
                         valid: true,
                         kind: TOK_ACK,
                         idx: 0,
@@ -5383,8 +5906,12 @@ impl<
                         merge_mask: 0,
                         merge_data: CACHE_LINE_ZERO,
                         push_slot: None,
+                        seq: 0,
                     };
+                    toks[tk].seq = tok_seq;
+                    tok_seq = tok_seq.wrapping_add(1);
                     self.ret_insert(&mut ret_ack, &toks, tk);
+                    tok_cursor = tk.wrapping_add(1) % RESP_SLOTS;
                     work_ctrl = None;
                 }
             }
@@ -5669,13 +6196,26 @@ impl<
                         let wb_error =
                             resp.error || (wbs[wk].retain && resp_state == Some(CohState::Invalid));
                         if wbs[wk].retain {
+                            // The retained-clean completion is
+                            // the newer permission event: a
+                            // joined report must not drain
+                            // over it.
+                            let mut ji = 0;
+                            while ji < PL2_PERM_JOIN_SLOTS {
+                                if let Some(joined) = perm_join[ji] {
+                                    if pure::line_addr_of(joined.line_addr) == wb_la {
+                                        perm_join[ji] = None;
+                                    }
+                                }
+                                ji += 1;
+                            }
                             let r_index = pure::extract_index(wb_la, NUM_SETS);
                             let r_tag = pure::extract_tag(wb_la, idx_bits);
                             let mut rw = 0;
                             while rw < ASSOC {
                                 if self.state_valid[r_index][rw]
                                     && self.state_tag[r_index][rw] == r_tag
-                                    && shared_op_count < 8
+                                    && shared_op_count < PL2_SHARED_OPS
                                 {
                                     let (sh, di) = if wb_error {
                                         (self.state_shared[r_index][rw], true)
@@ -5759,6 +6299,7 @@ impl<
                             let lane = ncs[nk].beat_next as usize;
                             if resp.error {
                                 ncs[nk].done = true;
+                                ncs[nk].ready_cycle = cyc;
                                 ncs[nk].resp_error = true;
                             } else {
                                 if lane < 16 {
@@ -5771,6 +6312,7 @@ impl<
                                 }
                                 if nxt >= 16 {
                                     ncs[nk].done = true;
+                                    ncs[nk].ready_cycle = cyc;
                                 } else {
                                     ncs[nk].beat_next = nxt as u8;
                                     ncs[nk].issued = false;
@@ -5822,6 +6364,7 @@ impl<
                                 final_data = ncs[nk].resp_buf;
                             }
                             ncs[nk].done = true;
+                            ncs[nk].ready_cycle = cyc;
                             ncs[nk].resp_error = resp.error;
                             // §6.3: relay the monitor verdict as
                             // returned; a fault carries no verdict.
@@ -6054,8 +6597,40 @@ impl<
                 let returned_dirty = m.fill_state_valid
                     && (m.fill_state == CohState::SharedDirty
                         || m.fill_state == CohState::UniqueDirty);
+                // Joined returned-state report for this line
+                // (spec 5.1): a legacy fill carries no state,
+                // so the joined report decides the install
+                // permission and a joined dirty obligation is
+                // retained. A demand-wire fill state is the
+                // newer acquisition return and supersedes the
+                // joined report, which retires here either
+                // way so it cannot apply to a later fill.
+                let mut joined_state: Option<CohState> = None;
+                {
+                    let mut ji = 0;
+                    while ji < PL2_PERM_JOIN_SLOTS {
+                        if let Some(joined) = perm_join[ji] {
+                            if pure::line_addr_of(joined.line_addr) == m.line_addr {
+                                joined_state = Some(joined.state);
+                                perm_join[ji] = None;
+                            }
+                        }
+                        ji += 1;
+                    }
+                }
+                let joined_applies = joined_state.is_some() && !m.fill_state_valid;
+                if joined_applies {
+                    perm_join_applied_count = perm_join_applied_count.wrapping_add(1);
+                }
+                let joined_shared = joined_applies
+                    && (joined_state == Some(CohState::SharedClean)
+                        || joined_state == Some(CohState::SharedDirty));
+                let joined_dirty = joined_applies
+                    && (joined_state == Some(CohState::SharedDirty)
+                        || joined_state == Some(CohState::UniqueDirty));
                 let install_dirty = m.access_class == CLS_STORE
                     || returned_dirty
+                    || joined_dirty
                     || match existing {
                         Some(ew) => self.state_dirty[index][ew],
                         None => false,
@@ -6073,6 +6648,8 @@ impl<
                     // acquisition is Unique.
                     shared: if m.fill_state_valid {
                         returned_shared
+                    } else if joined_applies {
+                        joined_shared
                     } else {
                         m.access_class != CLS_STORE
                             && match existing {
@@ -6984,25 +7561,37 @@ impl<
             fill_pass += 1;
         }
 
-        // §6.2 scheduler: oldest ready NC slot. Gates, in order:
-        // successor of a live order cut, same-endpoint issue order
-        // and ordered-stream completion, byte-overlap with an older
-        // active operation, strong-IO cross-endpoint order. A
-        // receipt/DBID distinction does not exist on the flat memory
-        // port, so ordered streams wait for completion (conservative
+        // §6.2 scheduler: oldest ready NC slot per hart, with
+        // fair rotation across harts. Gates, in order: successor
+        // of a live order cut, same-endpoint issue order and
+        // ordered-stream completion, byte-overlap with an older
+        // active operation, strong-IO cross-endpoint order.
+        // Hart order position (`tid`, `order`) decides
+        // predecessor/successor and same-hart age when both
+        // sides carry it; accept sequence remains only the
+        // cross-hart physical-order tiebreak and the fallback
+        // for unordered (order = 0) offers. A receipt/DBID
+        // distinction does not exist on the flat memory port, so
+        // ordered streams wait for completion (conservative
         // Endpoint Order; the CHI adapter seam owns ReadReceipt).
-        let mut nc_first: Option<usize> = None;
-        let mut nc_first_seq = u64::MAX;
+        let mut nc_ready = [false; NUM_NC];
         let mut ni = 0;
         while ni < NUM_NC {
             let cand = ncs[ni];
-            if cand.valid && !cand.issued && !cand.done && cand.seq < nc_first_seq {
+            if cand.valid && !cand.issued && !cand.done {
                 let mut blocked = false;
                 let mut oi = 0;
                 while oi < 4 {
-                    if orders[oi].valid
-                        && cand.seq >= orders[oi].nc_cut_seq
-                        && (orders[oi].succ & pure::order_class_of(cand.memory_type)) != 0
+                    let ord = orders[oi];
+                    let successor = cand.tid == ord.tid
+                        && if cand.order != 0 && ord.cut != 0 {
+                            cand.order > ord.cut
+                        } else {
+                            cand.seq >= ord.nc_cut_seq
+                        };
+                    if ord.valid
+                        && successor
+                        && (ord.succ & pure::order_class_of(cand.memory_type)) != 0
                     {
                         blocked = true;
                         break;
@@ -7012,16 +7601,20 @@ impl<
                 let mut oj = 0;
                 while oj < NUM_NC && !blocked {
                     let old = ncs[oj];
-                    if oj != ni && old.valid && !old.done && old.seq < cand.seq {
+                    let older = if oj != ni && old.valid && !old.done {
+                        if old.tid == cand.tid && old.order != 0 && cand.order != 0 {
+                            old.order < cand.order
+                        } else {
+                            old.seq < cand.seq
+                        }
+                    } else {
+                        false
+                    };
+                    if older {
                         if old.endpoint == cand.endpoint
                             && (old.chi_order == CHI_ORDER_ENDPOINT
                                 || cand.chi_order == CHI_ORDER_ENDPOINT)
                         {
-                            // Ordered stream: issue in order and
-                            // wait for the predecessor indication
-                            // (completion on this port). Independent
-                            // normal NC may bypass a blocked older
-                            // slot when bytes are disjoint.
                             blocked = true;
                         }
                         if !blocked
@@ -7032,22 +7625,63 @@ impl<
                             blocked = true;
                         }
                         if !blocked
+                            && old.tid == cand.tid
                             && old.endpoint != cand.endpoint
                             && pure::mem_type_strong_io(old.memory_type)
                             && pure::mem_type_strong_io(cand.memory_type)
                         {
                             blocked = true;
                         }
+                        // A barrier store orders after every older
+                        // same-hart NC operation (§6.2/6.3).
+                        if !blocked && cand.barrier && old.tid == cand.tid {
+                            blocked = true;
+                        }
                     }
                     oj += 1;
                 }
-                if !blocked {
-                    nc_first = Some(ni);
-                    nc_first_seq = cand.seq;
-                }
+                nc_ready[ni] = !blocked;
             }
             ni += 1;
         }
+        // Fair rotation: scan harts starting at the cursor;
+        // the first hart with a ready slot contributes its
+        // oldest ready slot (order position, then accept seq).
+        let mut nc_first: Option<usize> = None;
+        {
+            let mut max_tid = 0usize;
+            let mut i = 0;
+            while i < NUM_NC {
+                if nc_ready[i] && ncs[i].tid > max_tid {
+                    max_tid = ncs[i].tid;
+                }
+                i += 1;
+            }
+            let span = max_tid.wrapping_add(1);
+            let mut step = 0;
+            while step < span && nc_first.is_none() {
+                let hart = self.state_nc_rr_tid.wrapping_add(step) % span;
+                let mut best: Option<usize> = None;
+                let mut i = 0;
+                while i < NUM_NC {
+                    if nc_ready[i] && ncs[i].tid == hart {
+                        let better = match best {
+                            None => true,
+                            Some(b) => {
+                                (ncs[i].order, ncs[i].seq) < (ncs[b].order, ncs[b].seq)
+                            }
+                        };
+                        if better {
+                            best = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                nc_first = best;
+                step += 1;
+            }
+        }
+        let mut next_nc_rr_tid = self.state_nc_rr_tid;
 
         let mut chosen: Option<usize> = None; // 0=WB, 1=FILL, 2=NCIO
         if wb_first.is_some() && wb_occ >= wb_prio_thr {
@@ -7152,7 +7786,9 @@ impl<
                             || (span_addr & 63) as usize + span_size > CACHE_BLK_SIZE
                         {
                             nc_wire_fault = true;
+                            next_nc_rr_tid = ncs[ns].tid.wrapping_add(1);
                             ncs[ns].done = true;
+                            ncs[ns].ready_cycle = cyc;
                             ncs[ns].resp_error = true;
                             ncs[ns].resp_exok = false;
                             next_rr_ptr = cls.wrapping_add(1) % 3;
@@ -7167,6 +7803,11 @@ impl<
                 };
                 next_mem_id = mid.wrapping_add(1) & id_mask;
                 next_rr_ptr = cls.wrapping_add(1) % 3;
+                if cls == 2 {
+                    if let Some(ns) = nc_first {
+                        next_nc_rr_tid = ncs[ns].tid.wrapping_add(1);
+                    }
+                }
                 if cls == 0 {
                     if let Some(ws) = wb_first {
                         if self.chi_demand_wire {
@@ -7503,124 +8144,343 @@ impl<
         // =================================================================
         let mut load_budget = N_RD;
         let mut store_budget = 1usize;
-        let mut ack_budget = 1usize;
+        let ack_budget = 1usize;
 
-        // 5a. Response tokens (hits + maintenance). Return
-        // arbitration is by age (spec 4.2), registered at
-        // insertion into per-channel queues ordered by
-        // (ready_cycle, slot): route reads the load queue
-        // head (a younger token reusing a low slot cannot
-        // overtake an older held token), and store/ack scan
-        // only past gated heads. Budgets stay per channel
-        // (load R, store 1, ack 1), so a stalled channel
-        // never blocks another. Hit data arrives from the
-        // byte-select stage register, patch-maintained; the
-        // only emission-cycle overlay is a held store that
-        // has not merged yet (the narrow residue of the old
-        // fresh-at-response recompute).
+        // 5a. Unified return arbitration (spec 4.2, F12).
+        // The shared load output (budget R) and store output
+        // (budget 1) each select across three sources --
+        // response tokens, NC slots and MSHR waiters -- by
+        // ready age: token `ready_cycle`, NC `ready_cycle`
+        // (done cycle), MSHR waiter ready edge
+        // max(accept+L2_LAT, fill_done+1) for loads and
+        // fill_done+1 for ordered-store waiters. Equal ages
+        // use rotating source priority (`ret_rr_load` /
+        // `ret_rr_store`); a grant advances the cursor past
+        // the winner. Within a source, token queue order
+        // (ready, seq), NC slot order and MSHR slot/waiter
+        // order apply. A not-ready or gated token head does
+        // not block NC/MSHR returns, and budgets stay
+        // per-channel so a stalled channel never blocks
+        // another. Hit data arrives from the byte-select
+        // stage register, patch-maintained; the only
+        // emission-cycle overlay is a held store that has
+        // not merged yet.
         self.hit_stage_advance(&mut toks, &mut push_q, cyc, true);
         while load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-            let tk = match ret_load[0] {
-                Some(v) => v,
+            // Candidate per source: (ready_cycle, class, a, b)
+            // a/b = token slot / NC slot / (MSHR, waiter).
+            let mut cand: [(u64, usize, usize, usize); 3] =
+                [(u64::MAX, 0, 0, 0), (u64::MAX, 1, 0, 0), (u64::MAX, 2, 0, 0)];
+            if let Some(tk) = ret_load[0] {
+                let t = toks[tk];
+                if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
+                    cand[0] = (t.ready_cycle, 0, tk, 0);
+                }
+            }
+            {
+                let mut nk = 0;
+                while nk < NUM_NC {
+                    let nc = ncs[nk];
+                    if nc.valid && nc.done && nc.is_load && nc.ready_cycle < cand[1].0 {
+                        cand[1] = (nc.ready_cycle, 1, nk, 0);
+                    }
+                    nk += 1;
+                }
+            }
+            {
+                let mut mk = 0;
+                while mk < NUM_MSHRS {
+                    if mshrs[mk].valid && mshrs[mk].state >= ST_FILL_DONE {
+                        let mut wi = 0;
+                        while wi < mshrs[mk].num_waiters && wi < MAX_W {
+                            let wt = mshrs[mk].waiters[wi];
+                            if wt.drain_mask == 0 && !wt.resp_issued {
+                                let floor1 = wt.accept_cycle.wrapping_add(l2_lat_u64);
+                                let floor2 = mshrs[mk].fill_done_cycle.wrapping_add(1);
+                                let ready = if floor1 > floor2 { floor1 } else { floor2 };
+                                if cyc >= ready && ready < cand[2].0 {
+                                    cand[2] = (ready, 2, mk, wi);
+                                }
+                            }
+                            wi += 1;
+                        }
+                    }
+                    mk += 1;
+                }
+            }
+            let mut winner: Option<usize> = None;
+            {
+                let mut ci = 0;
+                while ci < 3 {
+                    if cand[ci].0 != u64::MAX {
+                        let better = match winner {
+                            None => true,
+                            Some(w) => {
+                                cand[ci].0 < cand[w].0
+                                    || (cand[ci].0 == cand[w].0
+                                        && (ci + 3 - ret_rr_load) % 3
+                                            < (w + 3 - ret_rr_load) % 3)
+                            }
+                        };
+                        if better {
+                            winner = Some(ci);
+                        }
+                    }
+                    ci += 1;
+                }
+            }
+            let win = match winner {
+                Some(w) => w,
                 None => break,
             };
-            let t = toks[tk];
-            if !t.valid || cyc < t.ready_cycle || !(t.gate_wb.is_none() || t.gate_ok) {
-                break;
-            }
-            let mut resp_data = t.data;
-            let mut resp_beat = t.beat_data;
-            if t.fault == 0 {
-                if let Some(st) = work_store {
-                    if st.memory_type == MEM_TYPE_CACHEABLE
-                        && pure::line_addr_of(st.phys_addr)
-                            == pure::line_addr_of(t.phys_addr)
-                    {
-                        let mut mask = 0u64;
-                        let mut over = CACHE_LINE_ZERO;
-                        if st.line_mask != 0 {
-                            mask = st.line_mask;
-                            over = st.line_data;
-                        } else if st.cbo_type == CBO_ZERO {
-                            mask = pure::span_mask(
-                                pure::byte_offset(st.phys_addr),
-                                st.size as usize,
-                            );
-                        } else if st.cbo_type == CBO_NONE
-                            && st.size != 0
-                            && st.size <= 8
+            if win == 0 {
+                let tk = cand[0].2;
+                let t = toks[tk];
+                let mut resp_data = t.data;
+                let mut resp_beat = t.beat_data;
+                if t.fault == 0 {
+                    if let Some(st) = work_store {
+                        if st.memory_type == MEM_TYPE_CACHEABLE
+                            && pure::line_addr_of(st.phys_addr)
+                                == pure::line_addr_of(t.phys_addr)
                         {
-                            mask = pure::span_mask(
-                                pure::byte_offset(st.phys_addr),
-                                st.size as usize,
-                            );
-                            over = pure::scalar_to_line_at(
-                                st.data,
-                                pure::byte_offset(st.phys_addr),
-                                st.size as usize,
-                            );
-                        }
-                        if mask != 0 {
-                            let line = pure::merge_masked(&t.stage_line, mask, &over);
-                            resp_data = pure::extract_bytes(
-                                &line,
-                                pure::byte_offset(t.phys_addr),
-                                t.size as usize,
-                            );
-                            if t.use_bank_map {
-                                resp_beat =
-                                    pure::extract_beat_bytes(&line, &t.bank_map);
+                            let mut mask = 0u64;
+                            let mut over = CACHE_LINE_ZERO;
+                            if st.line_mask != 0 {
+                                mask = st.line_mask;
+                                over = st.line_data;
+                            } else if st.cbo_type == CBO_ZERO {
+                                mask = pure::span_mask(
+                                    pure::byte_offset(st.phys_addr),
+                                    st.size as usize,
+                                );
+                            } else if st.cbo_type == CBO_NONE
+                                && st.size != 0
+                                && st.size <= 8
+                            {
+                                mask = pure::span_mask(
+                                    pure::byte_offset(st.phys_addr),
+                                    st.size as usize,
+                                );
+                                over = pure::scalar_to_line_at(
+                                    st.data,
+                                    pure::byte_offset(st.phys_addr),
+                                    st.size as usize,
+                                );
+                            }
+                            if mask != 0 {
+                                let line = pure::merge_masked(&t.stage_line, mask, &over);
+                                resp_data = pure::extract_bytes(
+                                    &line,
+                                    pure::byte_offset(t.phys_addr),
+                                    t.size as usize,
+                                );
+                                if t.use_bank_map {
+                                    resp_beat =
+                                        pure::extract_beat_bytes(&line, &t.bank_map);
+                                }
                             }
                         }
                     }
                 }
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: t.tid,
+                    idx: t.idx,
+                    is_frag1: t.is_frag1,
+                    data: resp_data,
+                    fault: t.fault,
+                    cflow_hint: t.cflow_hint,
+                    phys_addr: t.phys_addr,
+                    size: t.size,
+                    beat_data: resp_beat,
+                    bank_map: t.bank_map,
+                    use_bank_map: t.use_bank_map,
+                    exok: t.exok,
+                });
+                toks[tk] = RESP_TOKEN_EMPTY;
+                self.ret_remove(&mut ret_load, 0);
+            } else if win == 1 {
+                let nk = cand[1].2;
+                let nc = ncs[nk];
+                let fault = if nc.resp_error { 1u16 } else { 0u16 };
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: nc.tid,
+                    idx: nc.idx,
+                    is_frag1: nc.is_frag1,
+                    data: nc.resp_data,
+                    fault,
+                    cflow_hint: nc.cflow_hint,
+                    phys_addr: nc.phys_addr,
+                    size: nc.size,
+                    beat_data: nc.resp_beat_data,
+                    bank_map: nc.bank_map,
+                    use_bank_map: nc.use_bank_map,
+                    exok: nc.resp_exok && fault == 0,
+                });
+                ncs[nk] = NC_SLOT_EMPTY;
+            } else {
+                let mk = cand[2].2;
+                let wi = cand[2].3;
+                let wt = mshrs[mk].waiters[wi];
+                // Fresh-at-response: a drain that landed after
+                // the fill is in the waiter response, not the
+                // latched fill version.
+                let (fresh, _cover) = self.fresh_line(
+                    mshrs[mk].line_addr,
+                    mshrs[mk].fill_data,
+                    u64::MAX,
+                    &mshrs,
+                    &wbs,
+                    arr_install,
+                    arr_merge,
+                    work_store,
+                );
+                let val = if mshrs[mk].fault != 0 {
+                    0
+                } else {
+                    pure::extract_bytes(
+                        &fresh,
+                        pure::byte_offset(wt.phys_addr),
+                        wt.size as usize,
+                    )
+                };
+                let beat_data = if mshrs[mk].fault != 0 || !wt.use_bank_map {
+                    DCACHE_BEAT_ZERO
+                } else {
+                    pure::extract_beat_bytes(&fresh, &wt.bank_map)
+                };
+                self.l1d_pl2_load_resp.call(L1DPL2LoadResp {tid: wt.tid,
+                    idx: wt.idx,
+                    is_frag1: wt.is_frag1,
+                    data: val,
+                    fault: mshrs[mk].fault,
+                    cflow_hint: wt.cflow_hint,
+                    phys_addr: wt.phys_addr,
+                    size: wt.size,
+                    beat_data,
+                    bank_map: wt.bank_map,
+                    use_bank_map: wt.use_bank_map,
+                    // Cacheable fill: no monitor operation.
+                    exok: false,
+                });
+                mshrs[mk].waiters[wi].resp_issued = true;
             }
-            self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
-                idx: t.idx,
-                is_frag1: t.is_frag1,
-                data: resp_data,
-                fault: t.fault,
-                cflow_hint: t.cflow_hint,
-                phys_addr: t.phys_addr,
-                size: t.size,
-                beat_data: resp_beat,
-                bank_map: t.bank_map,
-                use_bank_map: t.use_bank_map,
-                exok: t.exok,
-            });
+            ret_rr_load = (win + 1) % 3;
             load_budget = load_budget.wrapping_sub(1);
-            toks[tk] = RESP_TOKEN_EMPTY;
-            self.ret_remove(&mut ret_load, 0);
         }
-        if store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
-            let mut pos = 0;
-            while pos < RESP_SLOTS {
-                match ret_store[pos] {
-                    None => break,
-                    Some(tk) => {
-                        let t = toks[tk];
-                        if t.valid
-                            && cyc >= t.ready_cycle
-                            && (t.gate_wb.is_none() || t.gate_ok)
-                        {
-                            self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
-                                idx: t.idx,
-                                is_frag1: t.is_frag1,
-                                fault: t.fault,
-                                // Token stores are cacheable/
-                                // maintenance: no monitor
-                                // operation, verdict clear.
-                                exok: t.exok,
-                            });
-                            store_budget = store_budget.wrapping_sub(1);
-                            toks[tk] = RESP_TOKEN_EMPTY;
-                            self.ret_remove(&mut ret_store, pos);
-                            break;
+        while store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
+            let mut cand: [(u64, usize, usize, usize); 3] =
+                [(u64::MAX, 0, 0, 0), (u64::MAX, 1, 0, 0), (u64::MAX, 2, 0, 0)];
+            {
+                let mut pos = 0;
+                while pos < RESP_SLOTS {
+                    match ret_store[pos] {
+                        None => break,
+                        Some(tk) => {
+                            let t = toks[tk];
+                            if t.valid
+                                && cyc >= t.ready_cycle
+                                && (t.gate_wb.is_none() || t.gate_ok)
+                            {
+                                cand[0] = (t.ready_cycle, 0, tk, pos);
+                                break;
+                            }
                         }
                     }
+                    pos += 1;
                 }
-                pos += 1;
             }
+            {
+                let mut nk = 0;
+                while nk < NUM_NC {
+                    let nc = ncs[nk];
+                    if nc.valid && nc.done && !nc.is_load && nc.ready_cycle < cand[1].0 {
+                        cand[1] = (nc.ready_cycle, 1, nk, 0);
+                    }
+                    nk += 1;
+                }
+            }
+            {
+                let mut mk = 0;
+                while mk < NUM_MSHRS {
+                    if mshrs[mk].valid && mshrs[mk].state == ST_PUSH_PENDING {
+                        let mut wi = 0;
+                        while wi < mshrs[mk].num_waiters && wi < MAX_W {
+                            let wt = mshrs[mk].waiters[wi];
+                            if wt.resp_needed && !wt.resp_issued {
+                                let ready = mshrs[mk].fill_done_cycle.wrapping_add(1);
+                                if ready < cand[2].0 {
+                                    cand[2] = (ready, 2, mk, wi);
+                                }
+                            }
+                            wi += 1;
+                        }
+                    }
+                    mk += 1;
+                }
+            }
+            let mut winner: Option<usize> = None;
+            {
+                let mut ci = 0;
+                while ci < 3 {
+                    if cand[ci].0 != u64::MAX {
+                        let better = match winner {
+                            None => true,
+                            Some(w) => {
+                                cand[ci].0 < cand[w].0
+                                    || (cand[ci].0 == cand[w].0
+                                        && (ci + 3 - ret_rr_store) % 3
+                                            < (w + 3 - ret_rr_store) % 3)
+                            }
+                        };
+                        if better {
+                            winner = Some(ci);
+                        }
+                    }
+                    ci += 1;
+                }
+            }
+            let win = match winner {
+                Some(w) => w,
+                None => break,
+            };
+            if win == 0 {
+                let tk = cand[0].2;
+                let pos = cand[0].3;
+                let t = toks[tk];
+                self.l1d_pl2_store_resp.call(L1DPL2StoreResp {tid: t.tid,
+                    idx: t.idx,
+                    is_frag1: t.is_frag1,
+                    fault: t.fault,
+                    // Token stores are cacheable/maintenance:
+                    // no monitor operation, verdict clear.
+                    exok: t.exok,
+                });
+                toks[tk] = RESP_TOKEN_EMPTY;
+                self.ret_remove(&mut ret_store, pos);
+            } else if win == 1 {
+                let nk = cand[1].2;
+                let nc = ncs[nk];
+                let fault = if nc.resp_error { 1u16 } else { 0u16 };
+                self.l1d_pl2_store_resp.call(L1DPL2StoreResp {tid: nc.tid,
+                    idx: nc.idx,
+                    is_frag1: nc.is_frag1,
+                    fault,
+                    exok: nc.resp_exok && fault == 0,
+                });
+                ncs[nk] = NC_SLOT_EMPTY;
+            } else {
+                let mk = cand[2].2;
+                let wi = cand[2].3;
+                let wt = mshrs[mk].waiters[wi];
+                self.l1d_pl2_store_resp.call(L1DPL2StoreResp {tid: wt.tid,
+                    idx: wt.idx,
+                    is_frag1: wt.is_frag1,
+                    fault: mshrs[mk].fault,
+                    exok: false,
+                });
+                mshrs[mk].waiters[wi].resp_issued = true;
+            }
+            ret_rr_store = (win + 1) % 3;
+            store_budget = store_budget.wrapping_sub(1);
         }
         if ack_budget > 0 && self.cache_ctrl_ack.rdy() {
             let mut pos = 0;
@@ -7629,10 +8489,7 @@ impl<
                     None => break,
                     Some(tk) => {
                         let t = toks[tk];
-                        if t.valid
-                            && cyc >= t.ready_cycle
-                            && (t.gate_wb.is_none() || t.gate_ok)
-                        {
+                        if t.valid && cyc >= t.ready_cycle && (t.gate_wb.is_none() || t.gate_ok) {
                             self.cache_ctrl_ack
                                 .call(CacheCtrlAck { tag: t.data as u16 });
                             toks[tk] = RESP_TOKEN_EMPTY;
@@ -7645,155 +8502,43 @@ impl<
             }
         }
 
-        // 5b. NC/IO single responses (I4).
-        let mut nk2 = 0;
-        while nk2 < NUM_NC {
-            let nc = ncs[nk2];
-            if nc.valid && nc.done {
-                let fault = if nc.resp_error { 1u16 } else { 0u16 };
-                if nc.is_load {
-                    if load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-                        self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
-                            idx: nc.idx,
-                            is_frag1: nc.is_frag1,
-                            data: nc.resp_data,
-                            fault,
-                            cflow_hint: nc.cflow_hint,
-                            phys_addr: nc.phys_addr,
-                            size: nc.size,
-                            beat_data: nc.resp_beat_data,
-                            bank_map: nc.bank_map,
-                            use_bank_map: nc.use_bank_map,
-                            exok: nc.resp_exok && fault == 0,
-                        });
-                        load_budget = load_budget.wrapping_sub(1);
-                        ncs[nk2] = NC_SLOT_EMPTY;
-                    }
-                } else if store_budget > 0 && self.l1d_pl2_store_resp.rdy() {
-                    self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
-                        idx: nc.idx,
-                        is_frag1: nc.is_frag1,
-                        fault,
-                        exok: nc.resp_exok && fault == 0,
-                    });
-                    store_budget = store_budget.wrapping_sub(1);
-                    ncs[nk2] = NC_SLOT_EMPTY;
-                }
-            }
-            nk2 += 1;
-        }
-
-        // 5c. MSHR load waiter responses + retirement.
-        let mut mk3 = 0;
-        while mk3 < NUM_MSHRS {
-            if mshrs[mk3].valid && mshrs[mk3].state >= ST_FILL_DONE {
-                let mut wi = 0;
-                while wi < mshrs[mk3].num_waiters && wi < MAX_W {
-                    let wt = mshrs[mk3].waiters[wi];
-                    if wt.resp_needed && !wt.resp_issued {
-                        // Ordered zero-mask store: complete only once the
-                        // merged line is installed (ST_PUSH_PENDING), or
-                        // with the fill fault (also ST_PUSH_PENDING).
-                        if mshrs[mk3].state == ST_PUSH_PENDING
-                            && store_budget > 0
-                            && self.l1d_pl2_store_resp.rdy()
-                        {
-                            self.l1d_pl2_store_resp.call(L1DPL2StoreResp {
-                                idx: wt.idx,
-                                is_frag1: wt.is_frag1,
-                                fault: mshrs[mk3].fault,
-                                exok: false,
-                            });
-                            store_budget = store_budget.wrapping_sub(1);
-                            mshrs[mk3].waiters[wi].resp_issued = true;
-                        }
-                    } else if wt.drain_mask == 0 && !wt.resp_issued {
-                        let floor1 = wt.accept_cycle.wrapping_add(l2_lat_u64);
-                        let floor2 = mshrs[mk3].fill_done_cycle.wrapping_add(1);
-                        let ready = if floor1 > floor2 { floor1 } else { floor2 };
-                        if cyc >= ready && load_budget > 0 && self.l1d_pl2_load_resp.rdy() {
-                            // A5/H23 fresh-at-response: a drain that
-                            // landed after the fill is in the waiter
-                            // response, not the latched fill version.
-                            let (fresh, _cover) = self.fresh_line(
-                                mshrs[mk3].line_addr,
-                                mshrs[mk3].fill_data,
-                                u64::MAX,
-                                &mshrs,
-                                &wbs,
-                                arr_install,
-                                arr_merge,
-                                work_store,
-                            );
-                            let val = if mshrs[mk3].fault != 0 {
-                                0
-                            } else {
-                                pure::extract_bytes(
-                                    &fresh,
-                                    pure::byte_offset(wt.phys_addr),
-                                    wt.size as usize,
-                                )
-                            };
-                            let beat_data = if mshrs[mk3].fault != 0 || !wt.use_bank_map {
-                                DCACHE_BEAT_ZERO
-                            } else {
-                                pure::extract_beat_bytes(&fresh, &wt.bank_map)
-                            };
-                            self.l1d_pl2_load_resp.call(L1DPL2LoadResp {
-                                idx: wt.idx,
-                                is_frag1: wt.is_frag1,
-                                data: val,
-                                fault: mshrs[mk3].fault,
-                                cflow_hint: wt.cflow_hint,
-                                phys_addr: wt.phys_addr,
-                                size: wt.size,
-                                beat_data,
-                                bank_map: wt.bank_map,
-                                use_bank_map: wt.use_bank_map,
-                                // Cacheable fill: no monitor
-                                // operation (§6.3 is NC-only).
-                                exok: false,
-                            });
-                            load_budget = load_budget.wrapping_sub(1);
-                            mshrs[mk3].waiters[wi].resp_issued = true;
-                        }
-                    }
-                    wi += 1;
-                }
-
-                // Retire if all waiters done & push gate satisfied.
-                // A load waiter may respond from the fill data
-                // before a deferred install (victim under a
-                // live upgrade, decided snoop): the entry
-                // retires only after installation/fault
-                // settlement (ST_PUSH_PENDING), never losing
-                // the install.
-                let mut all_done = mshrs[mk3].state >= ST_PUSH_PENDING;
-                let mut rwi = 0;
-                while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
-                    if mshrs[mk3].waiters[rwi].drain_mask != 0 {
-                        if mshrs[mk3].state < ST_PUSH_PENDING {
+        // 5c. MSHR retirement: all waiters answered and the
+        // push gate satisfied. A load waiter may respond
+        // from fill data before a deferred install; the
+        // entry retires only after installation/fault
+        // settlement (ST_PUSH_PENDING), never losing the
+        // install.
+        {
+            let mut mk3 = 0;
+            while mk3 < NUM_MSHRS {
+                if mshrs[mk3].valid && mshrs[mk3].state >= ST_FILL_DONE {
+                    let mut all_done = mshrs[mk3].state >= ST_PUSH_PENDING;
+                    let mut rwi = 0;
+                    while rwi < mshrs[mk3].num_waiters && rwi < MAX_W {
+                        if mshrs[mk3].waiters[rwi].drain_mask != 0 {
+                            if mshrs[mk3].state < ST_PUSH_PENDING {
+                                all_done = false;
+                                break;
+                            }
+                            if mshrs[mk3].waiters[rwi].resp_needed
+                                && !mshrs[mk3].waiters[rwi].resp_issued
+                            {
+                                all_done = false;
+                                break;
+                            }
+                        } else if !mshrs[mk3].waiters[rwi].resp_issued {
                             all_done = false;
                             break;
                         }
-                        if mshrs[mk3].waiters[rwi].resp_needed
-                            && !mshrs[mk3].waiters[rwi].resp_issued
-                        {
-                            all_done = false;
-                            break;
-                        }
-                    } else if !mshrs[mk3].waiters[rwi].resp_issued {
-                        all_done = false;
-                        break;
+                        rwi += 1;
                     }
-                    rwi += 1;
+                    let push_ok = !mshrs[mk3].push_needed || mshrs[mk3].push_done;
+                    if all_done && push_ok {
+                        mshrs[mk3] = pure::mshr_entry_empty::<MAX_W>();
+                    }
                 }
-                let push_ok = !mshrs[mk3].push_needed || mshrs[mk3].push_done;
-                if all_done && push_ok {
-                    mshrs[mk3] = pure::mshr_entry_empty::<MAX_W>();
-                }
+                mk3 += 1;
             }
-            mk3 += 1;
         }
 
         // 5d. Service / A/D / feedback / order / async emission.
@@ -8030,8 +8775,14 @@ impl<
                 if (ord.pred & (ORDER_CLASS_NC | ORDER_CLASS_IO)) != 0 {
                     let mut nk = 0;
                     while nk < NUM_NC {
+                        let predecessor = ncs[nk].tid == ord.tid
+                            && if ncs[nk].order != 0 && ord.cut != 0 {
+                                ncs[nk].order <= ord.cut
+                            } else {
+                                ncs[nk].seq < ord.nc_cut_seq
+                            };
                         if ncs[nk].valid
-                            && ncs[nk].seq < ord.nc_cut_seq
+                            && predecessor
                             && (ord.pred & pure::order_class_of(ncs[nk].memory_type)) != 0
                         {
                             complete = false;
@@ -8526,6 +9277,29 @@ impl<
                             );
                             snoops[sidx].line_data = fresh;
                             snoops[sidx].data_valid = snoops[sidx].resp_data && cover == u64::MAX;
+                            // The snoop final state supersedes
+                            // a joined returned-state report
+                            // for the line (spec 5.1/5.3): it
+                            // retires here so a stale
+                            // permission cannot resurrect on a
+                            // later fill; a retained final
+                            // state already stages as a delta
+                            // below. Query and stash-decline
+                            // change no state and keep the join.
+                            if snoops[sidx].op != SnoopOp::Query
+                                && snoops[sidx].op != SnoopOp::StashUnique
+                                && snoops[sidx].op != SnoopOp::StashShared
+                            {
+                                let mut ji = 0;
+                                while ji < PL2_PERM_JOIN_SLOTS {
+                                    if let Some(joined) = perm_join[ji] {
+                                        if pure::line_addr_of(joined.line_addr) == la {
+                                            perm_join[ji] = None;
+                                        }
+                                    }
+                                    ji += 1;
+                                }
+                            }
                             if snoops[sidx].final_invalid {
                                 // A pending upgrade for a departed
                                 // line must not suppress the next
@@ -8563,7 +9337,7 @@ impl<
                                     && snoops[sidx].op != SnoopOp::Query
                                     && snoops[sidx].op != SnoopOp::StashUnique
                                     && snoops[sidx].op != SnoopOp::StashShared
-                                    && shared_op_count < 8
+                                    && shared_op_count < PL2_SHARED_OPS
                                 {
                                     shared_ops[shared_op_count] = SharedOp {
                                         index,
@@ -8696,6 +9470,361 @@ impl<
             }
         }
 
+        // =================================================================
+        // PHASE 7: WARM-SHUTDOWN SEQUENCER (spec 6.4)
+        // =================================================================
+        // Drain predicate: no PL2-accepted local work live.
+        // External snoop/DVM slots are service, not local
+        // work: they continue until link deactivation and
+        // only block the scan at their own line. Internal
+        // victim/maintenance withdrawals are accepted work.
+        let mut ws_quiescent = true;
+        {
+            let mut i = 0;
+            while i < N_RD {
+                if work_loads[i].is_some() {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            if work_store.is_some() || work_ctrl.is_some() {
+                ws_quiescent = false;
+            }
+            let mut i = 0;
+            while i < NUM_MSHRS {
+                if mshrs[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < NUM_WB {
+                if wbs[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < NUM_NC {
+                if ncs[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < PUSH_DEPTH {
+                if push_q[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < RESP_SLOTS {
+                if toks[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < 32 {
+                if svcs[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < 2 {
+                if ads[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < 8 {
+                if pf_fb[i].valid || nc_eps[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < 4 {
+                if orders[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < PL2_PERM_UPG_SLOTS {
+                if perm_upgs[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < PL2_SNOOP_SLOTS {
+                if snoops[i].valid && snoops[i].kind != SNOOP_KIND_EXT {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            let mut lane = 0;
+            while lane < N_RD {
+                let mut d = 0;
+                while d < PL2_SPEC_CAP_DEPTH {
+                    if spec_caps[lane][d].valid {
+                        ws_quiescent = false;
+                    }
+                    d += 1;
+                }
+                lane += 1;
+            }
+            let mut i = 0;
+            while i < PL2_KEEP_DEPTH {
+                if keeps[i].valid {
+                    ws_quiescent = false;
+                }
+                i += 1;
+            }
+            if async_wb.is_some() || async_merge.is_some() {
+                ws_quiescent = false;
+            }
+        }
+        if ws_phase == WS_DRAIN && ws_quiescent {
+            ws_phase = WS_SCAN;
+            ws_set = 0;
+            ws_pass_found = false;
+            ws_activity = false;
+            ws_pass_count = ws_pass_count.wrapping_add(1);
+        } else if ws_phase == WS_SCAN {
+            if ws_store_seen || ws_perm_seen || arr_install.is_some() || arr_merge.is_some() {
+                ws_activity = true;
+            }
+            if ws_set < NUM_SETS {
+                // First resident way in this set whose removal
+                // is not already staged this cycle (an
+                // external snoop final-invalid staged above
+                // removes its way at commit).
+                let mut ws_way: Option<usize> = None;
+                let mut w = 0;
+                while w < ASSOC {
+                    if self.state_valid[ws_set][w] {
+                        let mut staged_clear = false;
+                        let mut vi = 0;
+                        while vi < valid_clear_count {
+                            if valid_clears[vi].index == ws_set && valid_clears[vi].way == w {
+                                staged_clear = true;
+                            }
+                            vi += 1;
+                        }
+                        if !staged_clear && ws_way.is_none() {
+                            ws_way = Some(w);
+                        }
+                    }
+                    w += 1;
+                }
+                match ws_way {
+                    None => {
+                        ws_set = ws_set.wrapping_add(1);
+                    }
+                    Some(wy) => {
+                        ws_pass_found = true;
+                        let la = pure::line_addr_from(self.state_tag[ws_set][wy], ws_set, idx_bits);
+                        // A staged array/permission/presence
+                        // delta for this way, or live same-line
+                        // snoop/writeback/MSHR work, serializes
+                        // first: wait one cycle and re-read the
+                        // committed state. This covers the
+                        // retained-clean completion (success
+                        // clears dirty, error restores it), the
+                        // withdrawal acknowledgment presence
+                        // clear, and an external snoop decision.
+                        let mut ws_wait = false;
+                        if let Some(inst) = arr_install {
+                            if inst.index == ws_set && inst.way == wy {
+                                ws_wait = true;
+                            }
+                        }
+                        if let Some(mg) = arr_merge {
+                            if mg.index == ws_set && mg.way == wy {
+                                ws_wait = true;
+                            }
+                        }
+                        let mut soi = 0;
+                        while soi < shared_op_count {
+                            if shared_ops[soi].index == ws_set && shared_ops[soi].way == wy {
+                                ws_wait = true;
+                            }
+                            soi += 1;
+                        }
+                        let mut ci = 0;
+                        while ci < dirty_clear_count {
+                            if dirty_clears[ci].index == ws_set && dirty_clears[ci].way == wy {
+                                ws_wait = true;
+                            }
+                            ci += 1;
+                        }
+                        let mut ci = 0;
+                        while ci < pres_d_clear_count {
+                            if pres_d_clears[ci].index == ws_set && pres_d_clears[ci].way == wy {
+                                ws_wait = true;
+                            }
+                            ci += 1;
+                        }
+                        let mut ci = 0;
+                        while ci < pres_i_clear_count {
+                            if pres_i_clears[ci].index == ws_set && pres_i_clears[ci].way == wy {
+                                ws_wait = true;
+                            }
+                            ci += 1;
+                        }
+                        let mut ci = 0;
+                        while ci < pres_d_set_count {
+                            if pres_d_sets[ci].index == ws_set && pres_d_sets[ci].way == wy {
+                                ws_wait = true;
+                            }
+                            ci += 1;
+                        }
+                        let mut ci = 0;
+                        while ci < pres_i_set_count {
+                            if pres_i_sets[ci].index == ws_set && pres_i_sets[ci].way == wy {
+                                ws_wait = true;
+                            }
+                            ci += 1;
+                        }
+                        let mut si = 0;
+                        while si < PL2_SNOOP_SLOTS {
+                            if snoops[si].valid && snoops[si].line_addr == la {
+                                ws_wait = true;
+                            }
+                            si += 1;
+                        }
+                        let mut wi = 0;
+                        while wi < NUM_WB {
+                            if wbs[wi].valid && wbs[wi].line_addr == la {
+                                ws_wait = true;
+                            }
+                            wi += 1;
+                        }
+                        let mut mi = 0;
+                        while mi < NUM_MSHRS {
+                            if mshrs[mi].valid && mshrs[mi].line_addr == la {
+                                ws_wait = true;
+                            }
+                            mi += 1;
+                        }
+                        if !ws_wait {
+                            if self.state_dirty[ws_set][wy] {
+                                // Clean dirty retained first
+                                // (WriteCleanFull): the copy and
+                                // its L1 presence survive until
+                                // the clean confirms; an error
+                                // restores dirty above and this
+                                // capture retries. Sbuffer bytes
+                                // not yet drained merge later
+                                // (withdrawal prerequisite) and
+                                // re-dirty the line for a second
+                                // clean before invalidation.
+                                let mut wb_slot: Option<usize> = None;
+                                let mut wi = 0;
+                                while wi < NUM_WB {
+                                    if !wbs[wi].valid && wb_slot.is_none() {
+                                        wb_slot = Some(wi);
+                                    }
+                                    wi += 1;
+                                }
+                                if let Some(ws) = wb_slot {
+                                    if dirty_clear_count < 4 {
+                                        wbs[ws] = WbEntry {
+                                            valid: true,
+                                            line_addr: la,
+                                            line_data: self.state_data[ws_set][wy],
+                                            mem_id: 0,
+                                            issued: false,
+                                            wseq: self.state_line_wseq[ws_set][wy],
+                                            retain: true,
+                                        };
+                                        dirty_clears[dirty_clear_count] = SetWay {
+                                            index: ws_set,
+                                            way: wy,
+                                        };
+                                        dirty_clear_count = dirty_clear_count.wrapping_add(1);
+                                        ws_clean_count = ws_clean_count.wrapping_add(1);
+                                    }
+                                }
+                            } else if self.state_pres_i[ws_set][wy] || self.state_pres_d[ws_set][wy]
+                            {
+                                // Withdraw private L1 copies
+                                // through the internal
+                                // back-invalidation slot; presence
+                                // clears only on acknowledgment.
+                                if self.alloc_internal_snoop(
+                                    &mut snoops,
+                                    &mut next_snoop_id_alloc,
+                                    &mut next_snoop_seq,
+                                    SNOOP_KIND_MAINT,
+                                    la,
+                                    self.state_pres_i[ws_set][wy],
+                                    self.state_pres_d[ws_set][wy],
+                                ) {
+                                    ws_withdraw_count = ws_withdraw_count.wrapping_add(1);
+                                }
+                            } else if valid_clear_count < 4 && dirty_clear_count < 4 {
+                                // Clean, no private copies:
+                                // silent removal (spec 5.1, as
+                                // for a clean victim).
+                                valid_clears[valid_clear_count] = SetWay {
+                                    index: ws_set,
+                                    way: wy,
+                                };
+                                valid_clear_count = valid_clear_count.wrapping_add(1);
+                                dirty_clears[dirty_clear_count] = SetWay {
+                                    index: ws_set,
+                                    way: wy,
+                                };
+                                dirty_clear_count = dirty_clear_count.wrapping_add(1);
+                                if self.state_pf_tag_valid[ws_set][wy] && pf_tag_clear_count < 4 {
+                                    self.pf_fb_enqueue(
+                                        &mut pf_fb,
+                                        self.state_pf_tag_ipf[ws_set][wy],
+                                        self.state_pf_tag_src[ws_set][wy],
+                                        PF_EV_UNUSED,
+                                    );
+                                    pf_tag_clears[pf_tag_clear_count] = SetWay {
+                                        index: ws_set,
+                                        way: wy,
+                                    };
+                                    pf_tag_clear_count = pf_tag_clear_count.wrapping_add(1);
+                                }
+                                ws_invalidate_count = ws_invalidate_count.wrapping_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+            if ws_set >= NUM_SETS {
+                if !ws_pass_found && !ws_activity && ws_quiescent {
+                    ws_phase = WS_DONE;
+                    ws_done_pending = true;
+                    ws_done_count = ws_done_count.wrapping_add(1);
+                } else if ws_quiescent {
+                    ws_set = 0;
+                    ws_pass_found = false;
+                    ws_activity = false;
+                    ws_pass_count = ws_pass_count.wrapping_add(1);
+                } else {
+                    // Accepted work arrived during the pass
+                    // (store drain, fill, clean writeback):
+                    // drain it, then rescan from set zero.
+                    ws_phase = WS_DRAIN;
+                    ws_set = 0;
+                }
+            }
+        }
+        if ws_done_pending && self.warm_shutdown_done.rdy() {
+            self.warm_shutdown_done.call(());
+            ws_done_pending = false;
+        }
+
         self.next_step.set(PL2StepDelta {
             arr_install,
             arr_merge,
@@ -8715,6 +9844,9 @@ impl<
             pres_i_clears,
             shared_op_count,
             shared_ops,
+            next_perm_join: perm_join,
+            perm_join_joined_count,
+            perm_join_applied_count,
             next_dvm: dvms,
             next_dvm_hold: dvm_hold,
             next_perm_upg: perm_upgs,
@@ -8731,6 +9863,7 @@ impl<
             next_tok: toks,
             next_mem_id_alloc: next_mem_id,
             next_rr_ptr,
+            next_nc_rr_tid,
             set_wb_err,
             set_drain_err,
             prefer_unique_unique_count,
@@ -8756,8 +9889,25 @@ impl<
             next_ret_load: ret_load,
             next_ret_store: ret_store,
             next_ret_ack: ret_ack,
+            next_tok_cursor: tok_cursor,
+            next_tok_seq: tok_seq,
+            next_ret_rr_load: ret_rr_load,
+            next_ret_rr_store: ret_rr_store,
             next_endpoint_map: endpoint_map,
             next_endpoint_cfg_refused: endpoint_cfg_refused,
+            next_ws_phase: ws_phase,
+            next_ws_set: ws_set,
+            next_ws_pass_found: ws_pass_found,
+            next_ws_activity: ws_activity,
+            next_ws_done_pending: ws_done_pending,
+            next_ws_req_count: ws_req_count,
+            next_ws_done_count: ws_done_count,
+            next_ws_resume_count: ws_resume_count,
+            next_ws_refused_count: ws_refused_count,
+            next_ws_clean_count: ws_clean_count,
+            next_ws_withdraw_count: ws_withdraw_count,
+            next_ws_invalidate_count: ws_invalidate_count,
+            next_ws_pass_count: ws_pass_count,
         });
     }
 
@@ -8900,6 +10050,7 @@ impl<
             self.state_resp_tok = d.next_tok;
             self.state_mem_id_alloc = d.next_mem_id_alloc;
             self.state_rr_ptr = d.next_rr_ptr;
+            self.state_nc_rr_tid = d.next_nc_rr_tid;
             if d.set_wb_err {
                 probe!(self.state_wb_err_sticky = true);
             }
@@ -8908,19 +10059,28 @@ impl<
             }
             if d.prefer_unique_unique_count > 0 {
                 probe!(
-                    self.state_prefer_unique_unique_action +=
-                        d.prefer_unique_unique_count as u64
+                    self.state_prefer_unique_unique_action += d.prefer_unique_unique_count as u64
                 );
             }
             if d.prefer_unique_shared_count > 0 {
                 probe!(
-                    self.state_prefer_unique_shared_action +=
-                        d.prefer_unique_shared_count as u64
+                    self.state_prefer_unique_shared_action += d.prefer_unique_shared_count as u64
                 );
             }
             self.state_dvm = d.next_dvm;
             self.state_dvm_hold = d.next_dvm_hold;
             self.state_perm_upg = d.next_perm_upg;
+            self.state_perm_join = d.next_perm_join;
+            if d.perm_join_joined_count > 0 {
+                probe!(
+                    self.state_perm_join_joined += d.perm_join_joined_count as u64
+                );
+            }
+            if d.perm_join_applied_count > 0 {
+                probe!(
+                    self.state_perm_join_applied += d.perm_join_applied_count as u64
+                );
+            }
             self.state_perm_upg_id_alloc = d.next_perm_upg_id_alloc;
             self.state_snoop = d.next_snoop;
             self.state_snoop_id_alloc = d.next_snoop_id_alloc;
@@ -8942,8 +10102,25 @@ impl<
             self.state_ret_load = d.next_ret_load;
             self.state_ret_store = d.next_ret_store;
             self.state_ret_ack = d.next_ret_ack;
+            self.state_tok_cursor = d.next_tok_cursor;
+            self.state_tok_seq = d.next_tok_seq;
+            self.state_ret_rr_load = d.next_ret_rr_load;
+            self.state_ret_rr_store = d.next_ret_rr_store;
             self.state_endpoint_map = d.next_endpoint_map;
             self.state_endpoint_cfg_refused = d.next_endpoint_cfg_refused;
+            self.state_ws_phase = d.next_ws_phase;
+            self.state_ws_set = d.next_ws_set;
+            self.state_ws_pass_found = d.next_ws_pass_found;
+            self.state_ws_activity = d.next_ws_activity;
+            self.state_ws_done_pending = d.next_ws_done_pending;
+            self.state_ws_req_count = d.next_ws_req_count;
+            self.state_ws_done_count = d.next_ws_done_count;
+            self.state_ws_resume_count = d.next_ws_resume_count;
+            self.state_ws_refused_count = d.next_ws_refused_count;
+            self.state_ws_clean_count = d.next_ws_clean_count;
+            self.state_ws_withdraw_count = d.next_ws_withdraw_count;
+            self.state_ws_invalidate_count = d.next_ws_invalidate_count;
+            self.state_ws_pass_count = d.next_ws_pass_count;
         }
         self.state_cycle = self.state_cycle.wrapping_add(1);
     }
@@ -8968,8 +10145,14 @@ pub struct PL2ServiceSinkCL {
     // legacy port); demand-wire benches rebind the caller.
     #[state(default = 0)]
     pub state_chi_txn_count: u64,
+    /// Warm-shutdown done emissions sunk standalone (the
+    /// composed CPU rebinds the caller to `SnoopPortCL`).
+    #[state(default = 0)]
+    pub state_ws_done_count: u64,
     #[pending]
     q_chi_txn: PendingBatch<WireTxnReq, 4>,
+    #[pending]
+    q_ws_done: PendingBatch<(), 4>,
     // Standalone snoop auto-acknowledgment: one held ack per
     // channel, emitted the cycle after the request. Departed is
     // reported false: a standalone PL2 has no L1 copy to depart.
@@ -9079,6 +10262,11 @@ impl PL2ServiceSinkCL {
     #[callee]
     pub fn chi_txn_req_in(&mut self, m: WireTxnReq) {
         self.q_chi_txn.push(m);
+    }
+    #[callee]
+    pub fn warm_shutdown_done_in(&mut self, _m: ()) {
+        self.q.push(19);
+        self.q_ws_done.push(());
     }
     #[callee(rdy = !self.pending_d_ack.valid() && self.state_d_ack_hold.is_none())]
     pub fn snoop_inv_req_in(&mut self, m: SnoopInvReq) {
@@ -9205,6 +10393,9 @@ impl PL2ServiceSinkCL {
         }
         for _ in self.q_chi_txn.drain() {
             self.state_chi_txn_count = self.state_chi_txn_count.wrapping_add(1);
+        }
+        for _ in self.q_ws_done.drain() {
+            self.state_ws_done_count = self.state_ws_done_count.wrapping_add(1);
         }
         if let Some(pop) = self.next_d_ack_pop.try_consume() {
             if pop {
@@ -9604,6 +10795,11 @@ pub fn bind_pl2_service_sink<
         sink,
         PL2ServiceSinkCL::chi_txn_req_in_ref(),
     );
+    ratchet::bind(
+        &mut d.warm_shutdown_done,
+        sink,
+        PL2ServiceSinkCL::warm_shutdown_done_in_ref(),
+    );
     drop(d);
     bind_pl2_perm_dvm_sink(dut, sink);
     let mut sk = sink.borrow_mut();
@@ -9657,9 +10853,10 @@ pub fn bind_pl2_service_sink<
     );
 }
 
-/// Bind only the residual PL2 service output whose consumer is
-/// not yet routed in the composed CPU: order-cut completion stays
-/// sunk (counted) until the LSQ order port is wired. ICache/MMU
+/// Bind only the residual PL2 service outputs: order-cut
+/// completion starts sunk (counted) and the composed CPU
+/// rebinds it to the LSQ order consumer (last bind wins).
+/// ICache/MMU
 /// service responses, the ICache prefetch push, prefetch feedback
 /// and the async-fault output are bound by the composition to
 /// their real consumers.
@@ -9705,6 +10902,14 @@ pub fn bind_pl2_service_sink_residual<
         &mut d.pl2_return_hint,
         sink,
         PL2ServiceSinkCL::return_hint_in_ref(),
+    );
+    // Warm-shutdown done starts sunk; the composed CPU
+    // rebinds it to `SnoopPortCL`, which deactivates the
+    // wire only after PL2 quiescence (spec 6.4).
+    ratchet::bind(
+        &mut d.warm_shutdown_done,
+        sink,
+        PL2ServiceSinkCL::warm_shutdown_done_in_ref(),
     );
     drop(d);
     // Permission upgrade and DVM participants start
