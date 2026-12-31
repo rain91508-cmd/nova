@@ -265,9 +265,10 @@ pub struct O3CoreCachehierTb<
     const PAIR_ENABLE: bool = false,
     const FTQ_N: usize = 8,
     const TRACE_ENABLE: bool = false,
+    const ORD_DECODE_W: usize = { crate::cl::params::MAX_WIDTH },
 > {
     pub sim: Sim,
-    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
+    pub cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>,
     pub mem_agent: CompHandle<CacheHierMemAgentCL>,
     pub cfg: CacheHierConfig,
 
@@ -340,7 +341,8 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
-    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
+        const ORD_DECODE_W: usize,
+    > O3CoreCachehierTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     pub fn new_configured(mut cfg: CacheHierConfig) -> Self {
         type CcT = CacheCtrlCL<8, CACHE_BLK_SIZE>;
@@ -351,7 +353,7 @@ impl<
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE> =
+        let cpu: O3Cpu<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, true, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W> =
             O3Cpu::build(&mut sim, "tb_cpu", cfg.trap_latency, cfg.ipred_enabled);
         cpu.mmu.borrow_mut().pma_check_en = cfg.pma_check;
         let mem_agent = sim.add_named("tb_mem_agent", CacheHierMemAgentCL::construct());

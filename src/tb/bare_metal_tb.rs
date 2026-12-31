@@ -286,9 +286,10 @@ pub struct O3CoreBareMetalTb<
     const PAIR_ENABLE: bool = false,
     const FTQ_N: usize = 8,
     const TRACE_ENABLE: bool = false,
+    const ORD_DECODE_W: usize = { crate::cl::params::MAX_WIDTH },
 > {
     pub sim: Sim,
-    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
+    pub core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>,
     pub agent: CompHandle<BareMetalAgentCL>,
     pub cfg: BareMetalConfig,
 
@@ -336,13 +337,14 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
-    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
+        const ORD_DECODE_W: usize,
+    > O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     pub fn new_configured(cfg: BareMetalConfig) -> Self {
         let mut sim = Sim::new();
         sim.set_sched_seed(cfg.sched_seed);
 
-        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE> =
+        let core: O3Core<1, 32, 16, 16, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W> =
             O3Core::build(&mut sim, "tb_core", cfg.trap_latency, cfg.ipred_enabled);
         let agent = sim.add_named("tb_agent", BareMetalAgentCL::construct());
 

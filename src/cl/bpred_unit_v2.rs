@@ -82,8 +82,10 @@ pub enum BpuMode {
     L2TageScDual,
     L2TagePaired,
     L2TageScPaired,
+    L2TageScPaired4,
     #[default]
     L2TageScTrace,
+    L2TageScTrace4,
 }
 
 impl BpuMode {
@@ -98,8 +100,10 @@ impl BpuMode {
             "l2-tage-dual" | "d" => Ok(Self::L2TageDual),
             "l2-tage-sc-dual" | "e5-dual" => Ok(Self::L2TageScDual),
             "l2-tage-paired" | "paired" | "s" => Ok(Self::L2TagePaired),
-            "l2-tage-sc-paired" | "paired-sc" | "s5" => Ok(Self::L2TageScPaired),
+            "l2-tage-sc-paired" | "paired-sc" | "s5" | "w8" => Ok(Self::L2TageScPaired),
+            "l2-tage-sc-paired-4" | "w4" => Ok(Self::L2TageScPaired4),
             "l2-tage-sc-trace" | "t8" | "trace" => Ok(Self::L2TageScTrace),
+            "l2-tage-sc-trace-4" | "t4" => Ok(Self::L2TageScTrace4),
             other => Err(format!(
                 "unknown --bpu-mode '{other}' (expected 1c-gshare, 1c-bimodal, l2-gshare, l2-bimodal, l2-tage, l2-tage-sc, l2-tage-dual, l2-tage-sc-dual, l2-tage-paired, l2-tage-sc-paired, or l2-tage-sc-trace)"
             )),
@@ -118,7 +122,9 @@ impl BpuMode {
             Self::L2TageScDual => "l2-tage-sc-dual",
             Self::L2TagePaired => "l2-tage-paired",
             Self::L2TageScPaired => "l2-tage-sc-paired",
+            Self::L2TageScPaired4 => "l2-tage-sc-paired-4",
             Self::L2TageScTrace => "l2-tage-sc-trace",
+            Self::L2TageScTrace4 => "l2-tage-sc-trace-4",
         }
     }
 }

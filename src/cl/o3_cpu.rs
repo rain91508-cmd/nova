@@ -61,6 +61,7 @@ use crate::cl::lsq_v2::psq::{PsqAsyncFaultOut, PSQ_ASYNC_FAULT_EMPTY};
 use crate::cl::mmu::MMUCL;
 use crate::cl::o3_core::O3Core;
 use crate::cl::params::{
+    MAX_WIDTH,
     BPU_GHR_WIDTH, CACHE_BLK_SIZE, COMMIT_WIDTH, DCACHE_READ_PORTS, L2_HIT_LAT,
     FTQ_ENTRIES, MAX_BPU_HISTORY_DEPTH, MAX_FETCH_REQ_PER_CYCLE, RESPONSE_BUFFER_DEPTH,
 };
@@ -72,7 +73,7 @@ use crate::cl::pl2_cache::{
     IC_PREFETCH_PUSH_EMPTY, PERM_UPDATE_EMPTY, PERM_UPGRADE_GRANT_EMPTY, PERM_UPGRADE_REQ_EMPTY,
     PF_DEST_ICACHE,
 };
-use crate::cl::trace_cache::LiveTraceCacheCL;
+use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
     pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireDvmResp, WireError, WireSnoopResp,
@@ -460,6 +461,8 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     #[caller]
     pub trace_flush_inv_out: Vec<Caller<(), ()>>,
     #[caller]
+    pub decoded_trace_flush_inv_out: Vec<Caller<(), ()>>,
+    #[caller]
     pub pl2_snoop_ack_out: Caller<SnoopInvAck, ()>,
     #[caller]
     pub pl2_ic_ack_out: Caller<IcInvAck, ()>,
@@ -473,6 +476,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
         let mut b = Self::cl_new();
         if TRACE_ENABLE {
             b.trace_flush_inv_out = vec![Caller::unbound()];
+            b.decoded_trace_flush_inv_out = vec![Caller::unbound()];
         }
         b
     }
@@ -869,6 +873,9 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
                     let tc_port = 0usize;
                     if self.trace_flush_inv_out[tc_port].rdy() {
                         self.trace_flush_inv_out[tc_port].call(());
+                    }
+                    if self.decoded_trace_flush_inv_out[tc_port].rdy() {
+                        self.decoded_trace_flush_inv_out[tc_port].call(());
                     }
                 }
                 pops.ic_inv = pops.ic_inv.wrapping_add(1);
@@ -3230,8 +3237,9 @@ pub struct O3Cpu<
     const PAIR_ENABLE: bool = false,
     const FTQ_N: usize = FTQ_ENTRIES,
     const TRACE_ENABLE: bool = false,
+    const ORD_DECODE_W: usize = MAX_WIDTH,
 > {
-    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>,
+    pub core: O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>,
     pub icache: CompHandle<ICacheV2CL<4, 2, CACHE_BLK_SIZE, 4, 8, IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>>,
     pub mmu: CompHandle<MMUCL<64, 16, 32, 256, 8, 4, 8, 16, 4, 8, 4, 2, 2, 7, 1, NT, LANES>>,
     pub l1d:
@@ -3296,7 +3304,8 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
-    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
+        const ORD_DECODE_W: usize,
+    > O3Cpu<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, PREFETCH_PORT, LANES, IC_TWB, IC_RESP, IC_BANKS, IC_BANK_SETS, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type IcT<const TWB: usize, const RD: usize, const L: usize, const B: usize, const BS: usize> =
@@ -3309,7 +3318,7 @@ impl<
         type BrT<const L: usize, const TE: bool> = O3CpuBridgeCL<L, TE>;
 
         let core =
-            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>::build(
+            O3Core::<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>::build(
                 sim,
                 &format!("{prefix}_core"),
                 trap_latency,
@@ -3933,6 +3942,9 @@ impl<
             bind(&mut br.ic_inv_req_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::ic_inv_req_ref());
             if let Some(ref lt) = core.frontend.live_trace {
                 bind(&mut br.trace_flush_inv_out[0], lt, LiveTraceCacheCL::<32, 4>::flush_inv_ref());
+            }
+            if let Some(ref dt) = core.frontend.decoded_trace {
+                bind(&mut br.decoded_trace_flush_inv_out[0], dt, DecodedTraceCacheCL::<64, 4>::flush_inv_ref());
             }
             bind(&mut br.pl2_snoop_ack_out, &pl2, Pl2T::snoop_inv_ack_ref());
             bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());

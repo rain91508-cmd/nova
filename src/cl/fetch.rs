@@ -614,6 +614,8 @@ pub struct FetchCL<
     #[caller]
     pub trace_flush: Vec<Caller<(), ()>>,
     #[caller]
+    pub decoded_trace_flush: Vec<Caller<(), ()>>,
+    #[caller]
     pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
     #[caller]
     pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
@@ -652,6 +654,7 @@ impl<
             f.trace_lookup = vec![Caller::unbound()];
             f.trace_install = vec![Caller::unbound()];
             f.trace_flush = vec![Caller::unbound()];
+            f.decoded_trace_flush = vec![Caller::unbound()];
             f.tct_feedback = vec![Caller::unbound()];
             f.tct_retry_inc = vec![Caller::unbound()];
         }
@@ -766,6 +769,9 @@ impl<
                     let tc_port = 0usize;
                     if self.trace_flush[tc_port].rdy() {
                         self.trace_flush[tc_port].call(());
+                    }
+                    if self.decoded_trace_flush[tc_port].rdy() {
+                        self.decoded_trace_flush[tc_port].call(());
                     }
                 }
                 if ci.icache_flush && !held_fl_valid {

@@ -44,6 +44,7 @@ pub struct O3Core<
     const PAIR_ENABLE: bool = false,
     const FTQ_N: usize = FTQ_ENTRIES,
     const TRACE_ENABLE: bool = false,
+    const ORD_DECODE_W: usize = MAX_WIDTH,
 > {
     pub frontend: FrontendV2<
         NT,
@@ -52,7 +53,7 @@ pub struct O3Core<
         FETCH_QUEUE_DEPTH,
         FETCH_PDB_ENTRIES,
         16,
-        16,
+        24,
         MAX_BPU_HISTORY_DEPTH,
         BPU_GHR_WIDTH,
         CPRED_L1_COUNTERS,
@@ -63,6 +64,7 @@ pub struct O3Core<
         LANES,
         PAIR_ENABLE,
         TRACE_ENABLE,
+        ORD_DECODE_W,
     >,
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
@@ -82,7 +84,8 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
-    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
+        const ORD_DECODE_W: usize,
+    > O3Core<NT, ROB_SZ, LQ_SZ, SQ_SZ, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     pub fn build(sim: &mut Sim, prefix: &str, trap_latency: usize, ipred_enabled: bool) -> Self {
         type FeT<
@@ -95,6 +98,7 @@ impl<
             const P: bool,
             const F: usize,
             const TE: bool,
+            const OW: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -102,7 +106,7 @@ impl<
             FETCH_QUEUE_DEPTH,
             FETCH_PDB_ENTRIES,
             16,
-            16,
+            24,
             MAX_BPU_HISTORY_DEPTH,
             BPU_GHR_WIDTH,
             CPRED_L1_COUNTERS,
@@ -113,12 +117,13 @@ impl<
             L,
             P,
             TE,
+            OW,
         >;
         Self::build_with_config(
             sim,
             prefix,
             trap_latency,
-            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>::default_bpred_config(ipred_enabled),
+            FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>::default_bpred_config(ipred_enabled),
         )
     }
 
@@ -156,6 +161,7 @@ impl<
             const P: bool,
             const F: usize,
             const TE: bool,
+            const OW: usize,
         > = FrontendV2<
             N,
             MAX_WIDTH,
@@ -163,7 +169,7 @@ impl<
             FETCH_QUEUE_DEPTH,
             FETCH_PDB_ENTRIES,
             16,
-            16,
+            24,
             MAX_BPU_HISTORY_DEPTH,
             BPU_GHR_WIDTH,
             CPRED_L1_COUNTERS,
@@ -174,6 +180,7 @@ impl<
             L,
             P,
             TE,
+            OW,
         >;
         type CtrlT<const N: usize, const R: usize> = O3Control<N, R, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>;
         type IewT<const N: usize, const L: usize, const S: usize> = IEW<N, L, S>;
@@ -184,7 +191,7 @@ impl<
         let num_phys = NUM_PHYS_REGS_PER_CLASS;
         let num_arch = NUM_ARCH_REGS_PER_CLASS;
 
-        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>::build_with_preset(
+        let frontend = FeT::<NT, L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>::build_with_preset(
             sim,
             &format!("{prefix}_fe"),
             bpred_cfg,

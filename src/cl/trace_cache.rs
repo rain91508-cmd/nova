@@ -553,3 +553,161 @@ impl<const SETS: usize, const WAYS: usize> LiveTraceCacheCL<SETS, WAYS> {
         }
     }
 }
+
+// ---- C11 (FE-8): Decoded-Template Trace Cache (bypassing ordinary DecodeCL) ----
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct DecodedTraceEntry {
+    pub valid: bool,
+    pub pc: u64,
+    pub mach: u32,
+    pub is_true_nop: bool,
+    pub is_ctrl: bool,
+    pub is_direct_control: bool,
+    pub is_uncond_control: bool,
+    pub direct_target: u64,
+    pub direct_target_valid: bool,
+    pub dr_template: crate::cl::types::DynInstDecodeRename,
+}
+
+pub const DECODED_TRACE_ENTRY_EMPTY: DecodedTraceEntry = DecodedTraceEntry {
+    valid: false,
+    pc: 0,
+    mach: 0,
+    is_true_nop: false,
+    is_ctrl: false,
+    is_direct_control: false,
+    is_uncond_control: false,
+    direct_target: 0,
+    direct_target_valid: false,
+    dr_template: crate::cl::types::DYN_INST_DR_EMPTY,
+};
+
+#[derive(Clone, Copy, Debug, ClTrace)]
+pub struct DecodedTraceLookupResp {
+    pub hit: bool,
+    pub entry: DecodedTraceEntry,
+}
+
+/// Decoded-template trace cache (`SETS` sets x `WAYS` ways) storing pre-decoded
+/// `DynInstDecodeRename` templates for ordinary-Decode bypass (FE-8).
+#[cl_component]
+pub struct DecodedTraceCacheCL<const SETS: usize = 64, const WAYS: usize = 4> {
+    #[state(default = [[DECODED_TRACE_ENTRY_EMPTY; WAYS]; SETS])]
+    pub entries: [[DecodedTraceEntry; WAYS]; SETS],
+    #[state(default = [0; SETS])]
+    pub rr_way: [u8; SETS],
+
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_installs: ProbeState<u64>,
+    #[probe(state, layer = "perf", default = 0)]
+    pub perf_flushes: ProbeState<u64>,
+
+    #[pending]
+    pending_installs: ratchet::PendingBatch<DecodedTraceEntry, 8>,
+    #[pending]
+    pending_flush: ratchet::Pending<()>,
+    #[pending]
+    pending_inv_flush: ratchet::Pending<()>,
+}
+
+impl<const SETS: usize, const WAYS: usize> DecodedTraceCacheCL<SETS, WAYS> {
+    pub fn construct() -> Self {
+        assert!(SETS > 0 && SETS.is_power_of_two());
+        assert!(WAYS > 0);
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const SETS: usize, const WAYS: usize> DecodedTraceCacheCL<SETS, WAYS> {
+    fn set_of(&self, pc: u64) -> usize {
+        ((pc.wrapping_shr(1)) as usize) & (SETS - 1)
+    }
+
+    #[callee]
+    pub fn lookup(&self, key: (u64, u32)) -> DecodedTraceLookupResp {
+        let (pc, mach) = key;
+        let set = self.set_of(pc);
+        let mut w = 0usize;
+        while w < WAYS {
+            let e = self.entries[set][w];
+            if e.valid && e.pc == pc && e.mach == mach {
+                return DecodedTraceLookupResp { hit: true, entry: e };
+            }
+            w = w.wrapping_add(1);
+        }
+        DecodedTraceLookupResp {
+            hit: false,
+            entry: DECODED_TRACE_ENTRY_EMPTY,
+        }
+    }
+
+    #[callee(rdy = self.pending_installs.len() < 8)]
+    pub fn install(&mut self, entry: DecodedTraceEntry) {
+        self.pending_installs.push(entry);
+    }
+
+    #[callee]
+    pub fn flush_all(&mut self) {
+        self.pending_flush.set(());
+    }
+
+    #[callee]
+    pub fn flush_inv(&mut self) {
+        self.pending_inv_flush.set(());
+    }
+
+    #[commit]
+    pub fn commit(&mut self) {
+        let fl_local = self.pending_flush.try_consume().is_some();
+        let fl_inv = self.pending_inv_flush.try_consume().is_some();
+        if fl_local || fl_inv {
+            let mut s = 0usize;
+            while s < SETS {
+                let mut w = 0usize;
+                while w < WAYS {
+                    self.entries[s][w].valid = false;
+                    w = w.wrapping_add(1);
+                }
+                s = s.wrapping_add(1);
+            }
+            self.pending_installs.clear();
+            probe!(self.perf_flushes += 1);
+            return;
+        }
+        for req in self.pending_installs.drain() {
+            if !req.valid {
+                continue;
+            }
+            let set = self.set_of(req.pc);
+            let mut hit_way: Option<usize> = None;
+            let mut empty_way: Option<usize> = None;
+            let mut w = 0usize;
+            while w < WAYS {
+                let e = self.entries[set][w];
+                if e.valid && e.pc == req.pc && e.mach == req.mach {
+                    hit_way = Some(w);
+                    break;
+                }
+                if !e.valid && empty_way.is_none() {
+                    empty_way = Some(w);
+                }
+                w = w.wrapping_add(1);
+            }
+            let way = match hit_way {
+                Some(hw) => hw,
+                None => match empty_way {
+                    Some(ew) => ew,
+                    None => {
+                        let rw = (self.rr_way[set] as usize) % WAYS;
+                        self.rr_way[set] = ((rw.wrapping_add(1)) % WAYS) as u8;
+                        rw
+                    }
+                },
+            };
+            self.entries[set][way] = req;
+            probe!(self.perf_installs += 1);
+        }
+    }
+}

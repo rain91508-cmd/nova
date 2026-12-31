@@ -67,7 +67,8 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
-    > CosimTestbench for O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE>
+        const ORD_DECODE_W: usize,
+    > CosimTestbench for O3CoreBareMetalTb<L2_ENABLE, LATENCY, L1_CPRED, L2_CPRED, LANES, PAIR_ENABLE, FTQ_N, TRACE_ENABLE, ORD_DECODE_W>
 {
     fn control(&self) -> &O3Control<1, 32, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS> {
         &self.core.control
@@ -113,6 +114,7 @@ impl<
         const PAIR_ENABLE: bool,
         const FTQ_N: usize,
         const TRACE_ENABLE: bool,
+        const ORD_DECODE_W: usize,
     > CosimTestbench
     for O3CoreCachehierTb<
         L2_ENABLE,
@@ -127,6 +129,7 @@ impl<
         PAIR_ENABLE,
         FTQ_N,
         TRACE_ENABLE,
+        ORD_DECODE_W,
     >
 {
     fn control(&self) -> &O3Control<1, 32, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS> {
@@ -2815,8 +2818,18 @@ pub fn run_elf_cosim_with_sail_mode(
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }
+        BpuMode::L2TageScPaired4 => {
+            let mut tb = O3CoreBareMetalTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, false, 4>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
         BpuMode::L2TageScTrace => {
             let mut tb = O3CoreBareMetalTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, true>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2TageScTrace4 => {
+            let mut tb = O3CoreBareMetalTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, true, 4>::new_configured(tb_cfg);
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }
@@ -2921,8 +2934,18 @@ pub fn run_elf_cachehier_cosim_with_sail_mode(
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }
+        BpuMode::L2TageScPaired4 => {
+            let mut tb = O3CoreCachehierTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, false, 4>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
         BpuMode::L2TageScTrace => {
             let mut tb = O3CoreCachehierTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, true>::new_configured(tb_cfg);
+            tb.load_elf(elf_path)?;
+            Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
+        }
+        BpuMode::L2TageScTrace4 => {
+            let mut tb = O3CoreCachehierTb::<true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, true, 4>::new_configured(tb_cfg);
             tb.load_elf(elf_path)?;
             Ok(run_cosim_with_sail_events(&mut tb, &eff_cfg, &events))
         }
