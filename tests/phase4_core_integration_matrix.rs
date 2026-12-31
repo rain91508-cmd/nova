@@ -392,56 +392,107 @@ fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
         MAX_BPU_HISTORY_DEPTH, MAX_WIDTH,
     };
 
-    let presets = [
-        FrontendBuildPreset::P,
-        FrontendBuildPreset::D,
-        FrontendBuildPreset::E4,
-        FrontendBuildPreset::E5,
-        FrontendBuildPreset::S,
-        FrontendBuildPreset::W4,
-        FrontendBuildPreset::W8,
-        FrontendBuildPreset::T4,
-        FrontendBuildPreset::T8,
-    ];
+    let handle = std::thread::Builder::new()
+        .name("o3core_preset_elab".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            let presets = [
+                FrontendBuildPreset::P,
+                FrontendBuildPreset::D,
+                FrontendBuildPreset::E4,
+                FrontendBuildPreset::E5,
+                FrontendBuildPreset::S,
+                FrontendBuildPreset::W4,
+                FrontendBuildPreset::W8,
+                FrontendBuildPreset::T4,
+                FrontendBuildPreset::T8,
+            ];
 
-    for preset in presets {
-        let mut sim = Sim::new();
-        let bpred_cfg = FrontendV2::<
-            1, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
-            MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 4,
-            CPRED_GSHARE, CPRED_TAGE,
-        >::default_bpred_config(true);
-        let core = O3Core::<1, 32, 16, 16, true, 4, CPRED_GSHARE, CPRED_TAGE>::build_with_preset(
-            &mut sim,
-            "core",
-            4,
-            bpred_cfg,
-            preset,
-        );
-        assert_eq!(core.trace_cfg, FrontendTraceConfig::preset(preset));
-        assert_eq!(core.frontend.trace_cfg, FrontendTraceConfig::preset(preset));
-        assert!(core.frontend.trace_dir.is_none());
-        assert!(core.frontend.trace_buf.is_none());
-    }
+            for preset in presets {
+                let mut sim = Sim::new();
+                let bpred_cfg = FrontendV2::<
+                    1, MAX_WIDTH, FTQ_ENTRIES, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
+                    MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 4,
+                    CPRED_GSHARE, CPRED_TAGE,
+                >::default_bpred_config(true);
+                let core = O3Core::<1, 32, 16, 16, true, 4, CPRED_GSHARE, CPRED_TAGE>::build_with_preset(
+                    &mut sim,
+                    "core",
+                    4,
+                    bpred_cfg,
+                    preset,
+                );
+                assert_eq!(core.trace_cfg, FrontendTraceConfig::preset(preset));
+                assert_eq!(core.frontend.trace_cfg, FrontendTraceConfig::preset(preset));
+                assert!(core.frontend.trace_dir.is_none());
+                assert!(core.frontend.trace_buf.is_none());
+            }
 
-    // Verify full live T8 core elaborates with paired frontend, 16-entry FTQ, and live trace cache.
-    let mut sim_t8 = Sim::new();
-    let bpred_t8 = FrontendV2::<
-        1, MAX_WIDTH, 16, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
-        MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 5,
-        CPRED_GSHARE, CPRED_TAGE, 2, true, true,
-    >::default_bpred_config(true);
-    let core_t8 = O3Core::<1, 32, 16, 16, true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, true>::build_with_preset(
-        &mut sim_t8,
-        "core_t8",
-        4,
-        bpred_t8,
-        FrontendBuildPreset::T8,
-    );
-    assert!(core_t8.frontend.trace_dir.is_some());
-    assert!(core_t8.frontend.trace_buf.is_some());
-    assert!(core_t8.frontend.trace_cache.is_some());
-    assert!(core_t8.frontend.delivery_q.is_some());
-    assert!(core_t8.control.trace_builder.is_some(), "T8 O3Core must wire live TraceBuilderCL");
-    assert_eq!(core_t8.trace_cfg, FrontendTraceConfig::preset(FrontendBuildPreset::T8));
+            // Verify full live T8 core elaborates with paired frontend, 16-entry FTQ, and live trace cache.
+            let mut sim_t8 = Sim::new();
+            let bpred_t8 = FrontendV2::<
+                1, MAX_WIDTH, 16, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
+                MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 5,
+                CPRED_GSHARE, CPRED_TAGE, 2, true, true,
+            >::default_bpred_config(true);
+            let core_t8 = O3Core::<1, 32, 16, 16, true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, true>::build_with_preset(
+                &mut sim_t8,
+                "core_t8",
+                4,
+                bpred_t8,
+                FrontendBuildPreset::T8,
+            );
+            assert!(core_t8.frontend.trace_dir.is_some());
+            assert!(core_t8.frontend.trace_buf.is_some());
+            assert!(core_t8.frontend.trace_cache.is_some());
+            assert!(core_t8.frontend.delivery_q.is_some());
+            assert!(core_t8.control.trace_builder.is_some(), "T8 O3Core must wire live TraceBuilderCL");
+            assert_eq!(core_t8.trace_cfg, FrontendTraceConfig::preset(FrontendBuildPreset::T8));
+        })
+        .expect("spawn o3core_preset_elab thread");
+
+    handle.join().expect("O3Core preset matrix elaboration panicked");
+}
+
+#[test]
+fn phase4a_o3core_cachehier_tb_trace_elaboration() {
+    use nova::cl::bpred_unit_v2::{CPRED_GSHARE, CPRED_TAGE};
+    use nova::tb::cachehier_tb::{CacheHierConfig, O3CoreCachehierTb};
+
+    // O3CoreCachehierTb::new_configured builds O3Cpu (O3Core + ICacheV2CL +
+    // O3CpuBridgeCL + L1DCacheCL + PL2CacheCL + MMUCL) and runs sim.elaborate().
+    // Run on a 32 MiB stack matching nova_run so large O3Cpu frames fit.
+    let handle = std::thread::Builder::new()
+        .name("cachehier_trace_elab".to_string())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            // T8 (l2-tage-sc-trace)
+            let tb_t8 = O3CoreCachehierTb::<
+                true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, true, 8,
+            >::new_configured(CacheHierConfig::default());
+            assert!(tb_t8.cpu.core.frontend.trace_dir.is_some());
+            assert!(tb_t8.cpu.core.frontend.trace_buf.is_some());
+            assert!(tb_t8.cpu.core.frontend.trace_cache.is_some());
+            assert!(tb_t8.cpu.core.frontend.delivery_q.is_some());
+            assert!(tb_t8.cpu.core.control.trace_builder.is_some());
+            drop(tb_t8);
+
+            // T4 (l2-tage-sc-trace-4, ORD_DECODE_W = 4)
+            let tb_t4 = O3CoreCachehierTb::<
+                true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, true, 4,
+            >::new_configured(CacheHierConfig::default());
+            assert!(tb_t4.cpu.core.frontend.trace_dir.is_some());
+            assert!(tb_t4.cpu.core.control.trace_builder.is_some());
+            drop(tb_t4);
+
+            // W8 (l2-tage-sc-paired, trace disabled)
+            let tb_w8 = O3CoreCachehierTb::<
+                true, 5, CPRED_GSHARE, CPRED_TAGE, 2, 8, 40, 4, 2, true, 16, false, 8,
+            >::new_configured(CacheHierConfig::default());
+            assert!(tb_w8.cpu.core.frontend.trace_dir.is_none());
+            assert!(tb_w8.cpu.core.control.trace_builder.is_none());
+        })
+        .expect("spawn cachehier_trace_elab thread");
+
+    handle.join().expect("O3CoreCachehierTb elaboration panicked");
 }
