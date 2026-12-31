@@ -205,7 +205,7 @@ impl<
             trap_latency,
             num_phys,
             num_arch,
-            TRACE_ENABLE || trace_cfg.trace_enable,
+            TRACE_ENABLE,
         );
         let iew = IewT::<NT, LQ_SZ, SQ_SZ>::build(sim, &format!("{prefix}_iew"));
 
@@ -222,7 +222,6 @@ impl<
             &frontend.trace_buf,
         ) {
             let mut tb_mut = tb.borrow_mut();
-            tb_mut.enable_live_publish_ports();
             bind(
                 &mut tb_mut.dir_install[0],
                 tdir,

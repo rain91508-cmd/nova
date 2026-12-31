@@ -450,10 +450,9 @@ impl<
         let rename = sim.add_named(&format!("{prefix}_rename"), ren_comp);
         let commit = sim.add_named(&format!("{prefix}_commit"), cmt_comp);
         let trace_builder = if trace_enable {
-            Some(sim.add_named(
-                &format!("{prefix}_trace_builder"),
-                TraceBuilderCL::<32, NT>::construct_live(),
-            ))
+            let mut tb_comp = TraceBuilderCL::<32, NT>::construct_live();
+            tb_comp.enable_live_publish_ports();
+            Some(sim.add_named(&format!("{prefix}_trace_builder"), tb_comp))
         } else {
             None
         };

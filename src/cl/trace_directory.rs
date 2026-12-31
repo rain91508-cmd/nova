@@ -432,6 +432,14 @@ pub struct TraceDirectoryCL<
     #[pending(vis = bypass)]
     pending_inv: PendingBatch<TraceDirInvKind, 4>,
     #[pending(vis = bypass)]
+    pending_inv_all: Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_inv_all_ext: Pending<bool>,
+    #[pending(vis = bypass)]
+    pending_inv_line: PendingBatch<ICacheLineRef, 4>,
+    #[pending(vis = bypass)]
+    pending_inv_line_ext: PendingBatch<ICacheLineRef, 4>,
+    #[pending(vis = bypass)]
     pending_set_cont: Pending<TraceContinuationState>,
     #[pending(vis = bypass)]
     pending_cancel_cont: Pending<bool>,
@@ -619,13 +627,25 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
 
     #[callee(vis = bypass)]
     pub fn invalidate_all(&mut self) {
-        self.pending_inv.push(TraceDirInvKind::All);
+        self.pending_inv_all.set(true);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn invalidate_all_ext(&mut self) {
+        self.pending_inv_all_ext.set(true);
     }
 
     #[callee(vis = bypass)]
     pub fn invalidate_line_ref(&mut self, lref: ICacheLineRef) {
         if lref.valid {
-            self.pending_inv.push(TraceDirInvKind::ByLineRef(lref));
+            self.pending_inv_line.push(lref);
+        }
+    }
+
+    #[callee(vis = bypass)]
+    pub fn invalidate_line_ref_ext(&mut self, lref: ICacheLineRef) {
+        if lref.valid {
+            self.pending_inv_line_ext.push(lref);
         }
     }
 
@@ -769,6 +789,77 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
         }
 
         // 4. Invalidations ALWAYS win on the publication edge (TraceCache §4.1).
+        let inv_all = self.pending_inv_all.try_consume().unwrap_or(false)
+            || self.pending_inv_all_ext.try_consume().unwrap_or(false);
+        if inv_all {
+            let mut i = 0usize;
+            while i < ENTRIES {
+                if self.entries[i].valid {
+                    self.entries[i].valid = false;
+                    let nv = self.versions[i].wrapping_add(1);
+                    self.versions[i] = if nv == 0 { 1 } else { nv };
+                    if self.pending_cont.valid && (self.pending_cont.pred_entry_idx as usize) == i {
+                        self.pending_cont = TRACE_CONT_EMPTY;
+                    }
+                    probe!(self.perf_invalidations += 1);
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        for lref in self.pending_inv_line.drain() {
+            let mut i = 0usize;
+            while i < ENTRIES {
+                let e = self.entries[i];
+                if e.valid {
+                    let mut hit = false;
+                    let n = (e.path.ft_count as usize).min(TRACE_MAX_FTS_TOTAL);
+                    let mut k = 0usize;
+                    while k < n {
+                        if e.path.line_refs[k].valid && e.path.line_refs[k] == lref {
+                            hit = true;
+                        }
+                        k = k.wrapping_add(1);
+                    }
+                    if hit {
+                        self.entries[i].valid = false;
+                        let nv = self.versions[i].wrapping_add(1);
+                        self.versions[i] = if nv == 0 { 1 } else { nv };
+                        if self.pending_cont.valid && (self.pending_cont.pred_entry_idx as usize) == i {
+                            self.pending_cont = TRACE_CONT_EMPTY;
+                        }
+                        probe!(self.perf_invalidations += 1);
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        for lref in self.pending_inv_line_ext.drain() {
+            let mut i = 0usize;
+            while i < ENTRIES {
+                let e = self.entries[i];
+                if e.valid {
+                    let mut hit = false;
+                    let n = (e.path.ft_count as usize).min(TRACE_MAX_FTS_TOTAL);
+                    let mut k = 0usize;
+                    while k < n {
+                        if e.path.line_refs[k].valid && e.path.line_refs[k] == lref {
+                            hit = true;
+                        }
+                        k = k.wrapping_add(1);
+                    }
+                    if hit {
+                        self.entries[i].valid = false;
+                        let nv = self.versions[i].wrapping_add(1);
+                        self.versions[i] = if nv == 0 { 1 } else { nv };
+                        if self.pending_cont.valid && (self.pending_cont.pred_entry_idx as usize) == i {
+                            self.pending_cont = TRACE_CONT_EMPTY;
+                        }
+                        probe!(self.perf_invalidations += 1);
+                    }
+                }
+                i = i.wrapping_add(1);
+            }
+        }
         for inv in self.pending_inv.drain() {
             let mut i = 0usize;
             while i < ENTRIES {

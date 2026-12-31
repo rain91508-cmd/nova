@@ -3464,7 +3464,7 @@ impl<
                 bind(
                     &mut ic.trace_revoke_out[0],
                     tdir,
-                    TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref(),
+                    TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ext_ref(),
                 );
             }
         }
@@ -4047,7 +4047,7 @@ impl<
             );
             bind(&mut br.ic_inv_req_out, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::ic_inv_req_ref());
             if let Some(ref tdir) = core.frontend.trace_dir {
-                bind(&mut br.trace_dir_flush_inv_out[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
+                bind(&mut br.trace_dir_flush_inv_out[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ext_ref());
             }
             bind(&mut br.pl2_snoop_ack_out, &pl2, Pl2T::snoop_inv_ack_ref());
             bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());
