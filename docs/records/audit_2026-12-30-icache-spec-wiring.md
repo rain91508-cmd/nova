@@ -875,3 +875,122 @@ partial: this run is M-mode bare translation and does not
 exercise privilege, paging, guest fence, or identity
 translation. Census moves to 63 covered, 46 partial, and
 5 implementation-absent of 114.
+
+## Composed Sv39 paging cachehier evidence (2026-12-31)
+
+New test tests/composed_paging_cachehier.rs runs one program
+on the cachehier testbench. The form is dual lanes, paired
+prediction, trace on, 4 banks, TWB 8, ring 40, FTQ 16.
+M-mode boot writes satp for an Sv39 root with ASID 1. Boot
+then drops to S-mode with mret. S-mode executes through the
+ICache under translation. No code change was necessary. No
+defect was found. The first hang was a test defect: MPRV
+stayed set for the M-mode exit store, and the store faulted
+as a user access. The program now records that fault as
+evidence and clears MPRV before data access.
+
+Evidence, exit 0, 7774 committed, 13857 cycles. Phase
+bitmap 0x7FF: all 11 phases pass. Trace under paging:
+published 228, directory installs 228, directory lookups
+4825, invalidations 26. Check-only sent 1652, check hits
+1631, check misses 0, revokes 0. The hot loop runs 800
+iterations in S-mode with fence.i between the halves. The
+sum check passes. Trace identity matches under the S-mode
+translation context.
+
+Privilege and context: M-mode fetch continues with satp
+set and MPRV set with MPP as user. A data load in that
+state faults with cause 13. Fetch uses actual privilege.
+MPRV applies to data only. In S-mode, a user page with
+execute permission faults on fetch. A supervisor page
+executes. An ASID switch to a second root changes the alt
+page target. The global page gives the same target under
+both ASIDs. A return to ASID 1 gives the first target.
+
+Translation: a 2 MiB megapage leaf serves two stubs at
+offset 0 and offset 0x8000. The offset splice is native.
+Fetch faults: a no-execute leaf, an unmapped page, and a
+user page each trap to the S handler with cause 12. The
+handler records scause and stval, sets sepc to the resume
+address in sscratch, and returns with sret. Four faults
+in total. The fourth fault is the permission phase below.
+The composed fault cause is 12 from the neighbour walk.
+The block access fault cause 1 leg stays with its block
+evidence.
+
+Fence scope and sweep: a PTE remap with no fence gives the
+stale target. A scoped sfence.vma by address and ASID
+exposes the new target. A remap with an other-ASID
+sfence.vma keeps the stale target. An sfence.vma with no
+scope exposes the new target. An address-only sfence.vma
+exposes a remapped global page. Execute permission
+removal: the alt page executes, the PTE loses execute
+permission, a scoped sfence.vma runs, and fetch faults
+with cause 12 and stval at the alt address. Permission
+restoration and a scoped fence make the page execute
+again. No stale permission survives the fence. The global
+retention observation is not asserted: an address and
+ASID fence exposed the remapped global target in this
+run, by sweep or by eviction. The architecture permits
+either result.
+
+Fence.i in S-mode: a store changes a resident stub word.
+A call before fence.i gives the old marker. A call after
+fence.i gives the new marker. Identity: an S-mode stub at
+a virtual address equal to its physical address clears
+satp, fetches with a bare root, restores satp, and
+returns. Paging works after the excursion. M-mode boot
+is also identity fetch with satp set.
+
+Guest forms are not reachable in the composed form.
+misa reads 0x800000000034112f. The H bit is clear.
+hfence.vvma and hfence.gvma in M-mode trap with cause 2,
+illegal instruction. The handler records the cause and
+skips each instruction. sfence.vma in M-mode executes.
+Guest translation and the guest fence need the H
+extension in the composed configuration. That is a
+configuration fact, not an ICache defect. The MMU
+two-stage mechanism keeps its MMU census evidence.
+
+Reset: a second test runs the same program, then resets.
+Before reset: ITLB 3 valid, DTLB 1 valid, ICache tags 16
+valid, flush epoch 58. After reset: ITLB 0, DTLB 0, L2
+TLB 0, ICache tags 0, replacement bits 0, epoch 0. The
+neighbour TLB reset is observable composed.
+
+Row mapping, neighbour rows from the composed trace
+section. Rows 0.4, 3.1b, 4.2a, 4.2b, 4.7b, and 4.9 close.
+Row 0.4: fresh permission and fence sweep are composed;
+tag contents keep the state census. Row 3.1b: context,
+actual privilege, and MPRV are composed. Row 4.2a: the
+neighbour TLB and walk run composed. Row 4.2b: response
+permission, fault, and megapage splice are composed.
+Row 4.7b: scope selectivity and sweep are composed; ack
+waits fence in block evidence; walk drain is MMU-internal
+with MMU fence evidence. Row 4.9: reset of tags,
+replacement, and neighbour TLBs is composed; miss entry
+and park slot legs keep block evidence.
+
+Rows 4.2c, 4.2d, 4.7a, 4.7f, 4.7g, D1, D3, and D4 stay
+partial. Row 4.2c: context names the address space
+composed; a multi-hit is a neighbour violation and is
+not composed. Row 4.2d: walk fault to Fetch is composed;
+context latch at acceptance and no TLB fill on walk fault
+keep block and MMU evidence. Row 4.7a: fence form 1 is
+composed; virtualized and guest forms need H. Row 4.7f:
+the guest fence is not reachable composed, per misa
+above. Row 4.7g: identity fetch is composed; a flush by
+virtual address with a zero root has no composed
+producer. Rows D1, D3, and D4 gain dual-lane paging,
+fault, and fence evidence and stay partial on Fetch
+retention and phase legs.
+
+Census moves to 69 covered, 40 partial, and 5
+implementation-absent of 114. Six rows close. No row
+regresses.
+
+Verification, release profile: composed_paging_cachehier
+2, composed_trace_cachehier 1, icache_uvm 37, fetch 14,
+frontend_defaults 4, mmu 4, itlb 10, mmu_uvm 16. Total 88
+passed, 0 failed. Gates pass. Uncommitted on branch
+icache-audit-fixes. No push.
