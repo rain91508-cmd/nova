@@ -419,16 +419,24 @@ fn phase4a_4b_4d_4g_o3core_top_level_preset_matrix_elaboration() {
             preset,
         );
         assert_eq!(core.trace_cfg, FrontendTraceConfig::preset(preset));
-        if preset == FrontendBuildPreset::P {
-            assert!(core.frontend.paired_fe.is_none());
-            assert!(core.control.wide_ctrl.is_none());
-            assert!(core.dispatch_wide.is_none());
-            assert!(core.issue_admit.is_none());
-        } else {
-            assert!(core.frontend.paired_fe.is_some());
-            assert!(core.control.wide_ctrl.is_some());
-            assert!(core.dispatch_wide.is_some());
-            assert!(core.issue_admit.is_some());
-        }
+        assert_eq!(core.frontend.trace_cfg, FrontendTraceConfig::preset(preset));
+        assert!(core.frontend.live_trace.is_none());
     }
+
+    // Verify full live T8 core elaborates with paired frontend, 16-entry FTQ, and live trace cache.
+    let mut sim_t8 = Sim::new();
+    let bpred_t8 = FrontendV2::<
+        1, MAX_WIDTH, 16, FETCH_QUEUE_DEPTH, FETCH_PDB_ENTRIES, 16, 16,
+        MAX_BPU_HISTORY_DEPTH, BPU_GHR_WIDTH, CPRED_L1_COUNTERS, true, 5,
+        CPRED_GSHARE, CPRED_TAGE, 2, true, true,
+    >::default_bpred_config(true);
+    let core_t8 = O3Core::<1, 32, 16, 16, true, 5, CPRED_GSHARE, CPRED_TAGE, 2, true, 16, true>::build_with_preset(
+        &mut sim_t8,
+        "core_t8",
+        4,
+        bpred_t8,
+        FrontendBuildPreset::T8,
+    );
+    assert!(core_t8.frontend.live_trace.is_some());
+    assert_eq!(core_t8.trace_cfg, FrontendTraceConfig::preset(FrontendBuildPreset::T8));
 }

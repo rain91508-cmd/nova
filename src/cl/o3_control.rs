@@ -20,10 +20,10 @@ use crate::cl::params::{
     FrontendBuildPreset, ALLOC_WIDTH, COMMIT_WIDTH, ISSUE_WIDTH_BRANCH, MAX_THREADS, MAX_WIDTH,
     NUM_RENAMEABLE_CLASSES, SQUASH_WIDTH,
 };
-use crate::cl::rename::{RenameCL, RenameWideCtrlCL};
+use crate::cl::rename::RenameCL;
 use crate::cl::tlbi_controller::TidSinkCL;
-use crate::cl::rename_map::{RecoveryMapCL, RenameMapCL};
-use crate::cl::rob::{RobPerUopCommitCL, ROBCL, ROB_POLICY_DYNAMIC};
+use crate::cl::rename_map::RenameMapCL;
+use crate::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
 use crate::cl::types::{
     BACCommitInfo, BranchType, CommitOutputBus, DispatchBackwardContrib, FrontendBackwardCtrl,
     IEWBackwardContrib, IEWSquashReq, IQBackwardContrib, RenameBackwardCtrl,
@@ -368,25 +368,6 @@ pub struct O3Control<
     pub rename_map: CompHandle<RenameMapCL<NT, NUM_CKPT, 32, ROB_SZ>>,
     pub free_list: CompHandle<FreeList<MAX_PHYS, ALLOC_WIDTH>>,
     pub tlbi_sink: CompHandle<TidSinkCL>,
-    pub wide_ctrl: Option<WideControlExt<NT, ROB_SZ>>,
-}
-
-/// Phase 4B/4D wide-backend control CL blocks composed into `O3Control`
-/// for non-parity presets (`D`, `E4`, `E5`, `S`, `W4`, `W8`, `T4`, `T8`).
-pub struct WideControlExt<const NT: usize = MAX_THREADS, const ROB_SZ: usize = 32> {
-    pub recovery_map: CompHandle<RecoveryMapCL<8, ROB_SZ, NT>>,
-    pub rob_per_uop: CompHandle<RobPerUopCommitCL<ROB_SZ, 8>>,
-    pub rename_wide: CompHandle<RenameWideCtrlCL<16>>,
-}
-
-impl<const NT: usize, const ROB_SZ: usize> WideControlExt<NT, ROB_SZ> {
-    pub fn build(sim: &mut Sim, prefix: &str) -> Self {
-        Self {
-            recovery_map: sim.add_named(&format!("{prefix}_rec_map"), RecoveryMapCL::<8, ROB_SZ, NT>::construct()),
-            rob_per_uop: sim.add_named(&format!("{prefix}_rob_uop"), RobPerUopCommitCL::<ROB_SZ, 8>::construct()),
-            rename_wide: sim.add_named(&format!("{prefix}_ren_wide"), RenameWideCtrlCL::<16>::construct()),
-        }
-    }
 }
 
 impl<
@@ -420,7 +401,7 @@ impl<
         trap_latency: usize,
         num_phys_regs: [usize; NUM_RENAMEABLE_CLASSES],
         num_arch_regs: [usize; NUM_RENAMEABLE_CLASSES],
-        preset: FrontendBuildPreset,
+        _preset: FrontendBuildPreset,
     ) -> Self {
         type BridgeT<const N: usize> = O3ControlBridgeCL<N>;
         type RenT<const N: usize, const CK: usize, const R: usize> = RenameCL<N, 16, CK, R>;
@@ -502,12 +483,6 @@ impl<
             );
         }
 
-        let wide_ctrl = if preset == FrontendBuildPreset::P {
-            None
-        } else {
-            Some(WideControlExt::<NT, ROB_SZ>::build(sim, prefix))
-        };
-
         Self {
             bridge,
             rename,
@@ -516,7 +491,6 @@ impl<
             rename_map,
             free_list,
             tlbi_sink,
-            wide_ctrl,
         }
     }
 }

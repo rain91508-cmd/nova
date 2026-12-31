@@ -12,10 +12,9 @@
 use crate::cl::bpred_unit_v2::{BPredConfig, CPRED_GSHARE};
 use crate::cl::commit::CommitCL;
 use crate::cl::csr_file::CSRFile;
-use crate::cl::dispatch::{DispatchCL, DispatchWideFifoCL};
+use crate::cl::dispatch::DispatchCL;
 use crate::cl::frontend::{FrontendBridgeCL, FrontendV2};
 use crate::cl::iew::{IEWBridgeCL, IEW};
-use crate::cl::iq::{IssueAdmissionCL, IssueAdmissionLimits};
 use crate::cl::lsq_v2::core_adapter::{LsqV2CoreBridgeCL, CORE_LQ_SZ, CORE_SQ_SZ};
 use crate::cl::o3_control::{O3Control, O3ControlBridgeCL};
 use crate::cl::params::{
@@ -29,7 +28,7 @@ use crate::cl::rename::RenameCL;
 use crate::cl::rename_map::RenameMapCL;
 use crate::cl::rob::ROBCL;
 use crate::cl::scoreboard::Scoreboard;
-use ratchet::{bind, CompHandle, Sim};
+use ratchet::{bind, Sim};
 
 /// Composed 35-component out-of-order CPU core.
 pub struct O3Core<
@@ -68,8 +67,6 @@ pub struct O3Core<
     pub control: O3Control<NT, ROB_SZ, COMMIT_WIDTH, 8, NUM_PHYS_INT_REGS>,
     pub iew: IEW<NT, LQ_SZ, SQ_SZ>,
     pub trace_cfg: FrontendTraceConfig,
-    pub dispatch_wide: Option<CompHandle<DispatchWideFifoCL<16, MAX_WIDTH>>>,
-    pub issue_admit: Option<CompHandle<IssueAdmissionCL<32>>>,
 }
 
 impl<
@@ -320,37 +317,11 @@ impl<
             );
         }
 
-        let (dispatch_wide, issue_admit) = if preset == FrontendBuildPreset::P {
-            (None, None)
-        } else {
-            (
-                Some(sim.add_named(
-                    &format!("{prefix}_disp_wide"),
-                    DispatchWideFifoCL::<16, MAX_WIDTH>::construct(),
-                )),
-                Some(sim.add_named(
-                    &format!("{prefix}_issue_admit"),
-                    IssueAdmissionCL::<32>::construct(IssueAdmissionLimits {
-                        total_width: trace_cfg.rename_width,
-                        per_cluster: [
-                            trace_cfg.int_insert_width,
-                            trace_cfg.fp_insert_width,
-                            trace_cfg.branch_insert_width,
-                            trace_cfg.vector_insert_width,
-                            trace_cfg.mem_insert_width,
-                        ],
-                    }),
-                )),
-            )
-        };
-
         Self {
             frontend,
             control,
             iew,
             trace_cfg,
-            dispatch_wide,
-            issue_admit,
         }
     }
 }
