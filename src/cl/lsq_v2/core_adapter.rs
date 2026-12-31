@@ -293,7 +293,7 @@ struct CoreIssueDelta {
     v2_st_pa_sent: usize,
     v2_sc_resp_sent: usize,
     v2_vec_resp_sent: usize,
-    v2_wakeup_sent: usize,
+    v2_wakeup_drop_mask: u32,
     v2_st_cmt_cnt: usize,
     v2_st_cmt: [usize; 4],
     v2_st_done_cnt: usize,
@@ -341,7 +341,7 @@ const CORE_ISSUE_DELTA_EMPTY: CoreIssueDelta = CoreIssueDelta {
     v2_st_pa_sent: 0,
     v2_sc_resp_sent: 0,
     v2_vec_resp_sent: 0,
-    v2_wakeup_sent: 0,
+    v2_wakeup_drop_mask: 0,
     v2_st_cmt_cnt: 0,
     v2_st_cmt: [0; 4],
     v2_st_done_cnt: 0,
@@ -644,8 +644,19 @@ pub struct LsqV2CoreBridgeCL<
     v2_vec_resp_q: [MbCreateVecLoadOut; 4],
     #[state(default = 0)]
     v2_vec_resp_len: usize,
-    #[state(default = [PARENT_WAKEUP_EMPTY; 8])]
-    v2_wakeup_q: [ParentWakeupOut; 8],
+    // Wakeup queue with per-entry age. The Parent blind pop
+    // assumes the C4 fast-data / C3 status timing at its own
+    // boundary; composition registers status, echo and the
+    // scalar response through this bridge, so an early pop
+    // forwarded at once would issue dependents before the
+    // data (or its NACK) can land. Early pops therefore hold
+    // here until the composed data path can satisfy the
+    // operand read; a NACK that arrives while its early pop
+    // is held cancels both and never reaches the IQ.
+    #[state(default = [PARENT_WAKEUP_EMPTY; 16])]
+    v2_wakeup_q: [ParentWakeupOut; 16],
+    #[state(default = [0usize; 16])]
+    v2_wakeup_age: [usize; 16],
     #[state(default = 0)]
     v2_wakeup_len: usize,
     // Staged async-fault records (LSQ spec 3.8): fire-and-forget,
@@ -937,6 +948,20 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             si = si.wrapping_add(1);
         }
         ready
+    }
+
+    /// Squash epoch for `tid`, the same era identity legacy
+    /// translation stamps on `TranslateReq`. The composed
+    /// direct DTLB lane reads it in the acceptance cycle so a
+    /// paired request carries the current epoch, never a
+    /// fabricated one.
+    #[callee]
+    pub fn direct_epoch_read(&self, tid: usize) -> u64 {
+        if tid < NT {
+            self.state_epoch[tid]
+        } else {
+            0
+        }
     }
 
     #[callee(rdy = self.pending_xlate_res.len() < 8, vis = bypass)]
@@ -1766,29 +1791,65 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         }
         delta.v2_sc_resp_sent = sr_i;
 
-        // Wakeup correction signals to IQ: early pop, NACK
-        // retraction, compensating real for dropped passes.
+        // Wakeup correction signals to IQ: early pop held for
+        // composed data-path alignment (see queue state), NACK
+        // retraction, compensating real for dropped passes. A
+        // NACK matching a held early pop cancels both; the IQ
+        // never saw the pop, so no retraction is owed there.
+        let mut drop_mask = 0u32;
         let mut wk_i = 0usize;
         while wk_i < self.v2_wakeup_len {
             let wk = self.v2_wakeup_q[wk_i];
-            if wk.kind == WAKE_EARLY {
-                if self.fu_early_complete.rdy() {
-                    self.fu_early_complete.call(FUEarlyCompleteMsg {
-                        cluster_id: wk.cluster_id,
-                        iq_local_id: wk.iq_local_id,
-                        seqnum: ProbeVal::new(0),
-                    });
+            if wk.kind != WAKE_EARLY && drop_mask & (1u32 << wk_i) == 0 {
+                let mut held_at = 16usize;
+                let mut hj = 0usize;
+                while hj < wk_i {
+                    let h = self.v2_wakeup_q[hj];
+                    if h.kind == WAKE_EARLY
+                        && h.cluster_id == wk.cluster_id
+                        && h.iq_local_id == wk.iq_local_id
+                        && drop_mask & (1u32 << hj) == 0
+                    {
+                        held_at = hj;
+                        break;
+                    }
+                    hj += 1;
                 }
-            } else if wk.kind == WAKE_NACK {
-                if self.fu_nack.rdy() {
-                    self.fu_nack.call((wk.cluster_id, wk.iq_local_id));
+                if wk.kind == WAKE_NACK && held_at < 16 {
+                    drop_mask |= (1u32 << wk_i) | (1u32 << held_at);
+                } else if wk.kind == WAKE_NACK {
+                    if self.fu_nack.rdy() {
+                        self.fu_nack.call((wk.cluster_id, wk.iq_local_id));
+                        drop_mask |= 1u32 << wk_i;
+                    }
+                } else if self.fu_real_complete.rdy() {
+                    self.fu_real_complete.call((wk.cluster_id, wk.iq_local_id));
+                    drop_mask |= 1u32 << wk_i;
+                    if held_at < 16 {
+                        drop_mask |= 1u32 << held_at;
+                    }
                 }
-            } else if self.fu_real_complete.rdy() {
-                self.fu_real_complete.call((wk.cluster_id, wk.iq_local_id));
             }
-            wk_i = wk_i.wrapping_add(1);
+            wk_i += 1;
         }
-        delta.v2_wakeup_sent = wk_i;
+        let mut wk_i = 0usize;
+        while wk_i < self.v2_wakeup_len {
+            let wk = self.v2_wakeup_q[wk_i];
+            if wk.kind == WAKE_EARLY
+                && self.v2_wakeup_age[wk_i] >= 3
+                && drop_mask & (1u32 << wk_i) == 0
+                && self.fu_early_complete.rdy()
+            {
+                self.fu_early_complete.call(FUEarlyCompleteMsg {
+                    cluster_id: wk.cluster_id,
+                    iq_local_id: wk.iq_local_id,
+                    seqnum: ProbeVal::new(0),
+                });
+                drop_mask |= 1u32 << wk_i;
+            }
+            wk_i += 1;
+        }
+        delta.v2_wakeup_drop_mask = drop_mask;
 
         // Emit normal scalar + vector store execute responses once STA + STD (or CBO) AND RAW P0->P3 settle (VSQ §3.2).
         let mut sri = 0usize;
@@ -2484,14 +2545,19 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 self.v2_vec_resp_len = rem;
             }
-            if d.v2_wakeup_sent > 0 {
-                let rem = self.v2_wakeup_len.saturating_sub(d.v2_wakeup_sent);
+            {
+                let mut kept = 0usize;
                 let mut r = 0usize;
-                while r < rem {
-                    self.v2_wakeup_q[r] = self.v2_wakeup_q[r.wrapping_add(d.v2_wakeup_sent)];
-                    r = r.wrapping_add(1);
+                while r < self.v2_wakeup_len {
+                    if d.v2_wakeup_drop_mask & (1u32 << r) == 0 {
+                        self.v2_wakeup_q[kept] = self.v2_wakeup_q[r];
+                        self.v2_wakeup_age[kept] =
+                            self.v2_wakeup_age[r].wrapping_add(1);
+                        kept += 1;
+                    }
+                    r += 1;
                 }
-                self.v2_wakeup_len = rem;
+                self.v2_wakeup_len = kept;
             }
         }
 
@@ -2807,8 +2873,9 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
         for wk in self.pending_v2_wakeup.drain() {
-            if wk.valid && self.v2_wakeup_len < 8 {
+            if wk.valid && self.v2_wakeup_len < 16 {
                 self.v2_wakeup_q[self.v2_wakeup_len] = wk;
+                self.v2_wakeup_age[self.v2_wakeup_len] = 0;
                 self.v2_wakeup_len = self.v2_wakeup_len.wrapping_add(1);
             }
         }

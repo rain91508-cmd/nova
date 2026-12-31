@@ -53,6 +53,7 @@
 use crate::cl::bpred_unit_v2::{BPredUnitV2CL, CPRED_GSHARE};
 use crate::cl::cache_ctrl::CacheCtrlCL;
 use crate::cl::csr_file::CSRFile;
+use crate::cl::direct_dtlb_lane::DirectDtlbLaneCL;
 use crate::cl::frontend::FrontendBridgeCL;
 use crate::cl::icache_v2::ICacheV2CL;
 use crate::cl::l1dcache::{L1DCacheCL, L1D_NUM_SBUF_LINES};
@@ -3247,6 +3248,12 @@ pub struct O3Cpu<
     pub pl2: CompHandle<PL2CacheCL<32, 4, 8, 8, 4, 2, 8, DCACHE_READ_PORTS, L2_HIT_LAT, 32, 2, 4, 4, 2, 2>>,
     pub cache_ctrl: CompHandle<CacheCtrlCL<8, CACHE_BLK_SIZE>>,
     pub bridge: CompHandle<O3CpuBridgeCL<LANES, TRACE_ENABLE>>,
+    /// Composed paired-load direct DTLB lane (ADR-0005/0010):
+    /// Parent direct requests merge with the legacy bridge
+    /// translation stream here, off the registered bridge
+    /// queues, with three reserved MMU load lanes and a
+    /// disjoint direct tag space.
+    pub direct_lane: CompHandle<DirectDtlbLaneCL<NT>>,
     /// PL2 residual service boundary sink: order-cut completion
     /// routes to the LSQ (rebound in build); only the return
     /// hint stays counted here.
@@ -3334,6 +3341,10 @@ impl<
         let pl2 = sim.add_named(&format!("{prefix}_pl2"), Pl2T::construct_demand_wire());
         let cache_ctrl = sim.add_named(&format!("{prefix}_cctrl"), CcT::construct());
         let bridge = sim.add_named(&format!("{prefix}_bridge"), BrT::<LANES, TRACE_ENABLE>::construct());
+        let direct_lane = sim.add_named(
+            &format!("{prefix}_direct_dtlb_lane"),
+            DirectDtlbLaneCL::<NT>::construct(),
+        );
         let pl2_service_sink = sim.add_named(
             &format!("{prefix}_pl2_service_sink"),
             PL2ServiceSinkCL::construct(),
@@ -3432,7 +3443,14 @@ impl<
             );
             bind(&mut ic.itlb_req, &mmu, MmuT::<NT, LANES>::itlb_req_ref());
             bind(&mut ic.itlb_req2, &mmu, MmuT::<NT, LANES>::itlb_req2_ref());
-            bind(&mut ic.mmu_fence, &mmu, MmuT::<NT, LANES>::mmu_fence_ref());
+            // Fence notices route through the direct lane so
+            // epoch-killed translation re-presents instead of
+            // leaking a direct slot or legacy in-flight entry.
+            bind(
+                &mut ic.mmu_fence,
+                &direct_lane,
+                DirectDtlbLaneCL::<NT>::fence_in_ref(),
+            );
             bind(
                 &mut ic.flush_ack,
                 &dvm_participant,
@@ -3462,10 +3480,14 @@ impl<
         );
         {
             let mut m = mmu.borrow_mut();
+            // MMU data results demultiplex in the direct lane
+            // by tag identity: direct outcomes reach the Parent
+            // in the response cycle (C1 hit), legacy results
+            // forward into the registered bridge queue.
             bind(
                 &mut m.translate_result,
-                &bridge,
-                BrT::<LANES, TRACE_ENABLE>::mmu_translate_result_in_ref(),
+                &direct_lane,
+                DirectDtlbLaneCL::<NT>::result_in_ref(),
             );
             bind(
                 &mut m.itlb_resp,
@@ -3534,10 +3556,9 @@ impl<
             );
             // Paired status/echo route to the LSQ Parent router
             // (ADR-0005), not the bridge sink. The Parent paired
-            // prologue/continuation bind to L1D below; joint
-            // acceptance still refuses until the direct DTLB lane
-            // (MMU slice, B63) replaces the never-ready sink, so
-            // scalar loads keep the Parent direct-lane fallback.
+            // prologue/continuation bind to L1D below and the
+            // direct DTLB request binds to the composed direct
+            // lane, so joint acceptance fires in composition.
             bind(
                 &mut d.lsq_dcache_paired_status,
                 &core.iew.lsq_v2.sub.parent,
@@ -3598,6 +3619,62 @@ impl<
                 &mut p.ext_paired_continuation,
                 &l1d,
                 L1dT::lsq_dcache_paired_continuation_ref(),
+            );
+            // Joint acceptance direct leg: replaces the
+            // subsystem never-ready sink (last bind wins).
+            bind(
+                &mut p.ext_direct_dtlb_req,
+                &direct_lane,
+                DirectDtlbLaneCL::<NT>::direct_req_in_ref(),
+            );
+        }
+        {
+            // Direct lane context and result routing. Context
+            // reads the CSR file on its own read port and the
+            // squash epoch from the LSQ core bridge: the same
+            // sources legacy LSQ translation uses, sampled in
+            // the acceptance cycle.
+            let mut dl = direct_lane.borrow_mut();
+            bind(
+                &mut dl.csr_vm_read,
+                &core.iew.csr_file,
+                CSRFile::<NT, NUM_PHYS_FFLAGS_REGS, WRITE_PORTS_FFLAGS>::read_vm_context_ref(2),
+            );
+            bind(
+                &mut dl.epoch_read,
+                &core.iew.lsq,
+                LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::direct_epoch_read_ref(),
+            );
+            bind(
+                &mut dl.mmu_translate_req,
+                &mmu,
+                MmuT::<NT, LANES>::translate_req_ref(),
+            );
+            bind(
+                &mut dl.parent_direct_resp,
+                &core.iew.lsq_v2.sub.parent,
+                crate::cl::lsq_v2::parent::LsqV2ParentCL::<
+                    { crate::cl::lsq_v2::config::PARITY_VLQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_VSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_PSQ_SIZE },
+                    { crate::cl::lsq_v2::config::PARITY_ORB_SIZE },
+                    NT,
+                >::direct_dtlb_resp_ref(),
+            );
+            bind(
+                &mut dl.legacy_result_out,
+                &bridge,
+                BrT::<LANES, TRACE_ENABLE>::mmu_translate_result_in_ref(),
+            );
+            bind(
+                &mut dl.mmu_fence_out,
+                &mmu,
+                MmuT::<NT, LANES>::mmu_fence_ref(),
+            );
+            bind(
+                &mut dl.mmu_tlbi_out,
+                &mmu,
+                MmuT::<NT, LANES>::mmu_tlbi_inv_ref(),
             );
         }
         {
@@ -3908,7 +3985,14 @@ impl<
             );
             bind(&mut br.ic_itlb_resp, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::itlb_resp_ref());
             bind(&mut br.ic_itlb_resp2, &icache, IcT::<IC_TWB, IC_RESP, LANES, IC_BANKS, IC_BANK_SETS>::itlb_resp2_ref());
-            bind(&mut br.mmu_translate_req, &mmu, MmuT::<NT, LANES>::translate_req_ref());
+            // Legacy translation merges in the direct lane
+            // under its four-lane in-flight cap; the three
+            // direct load lanes stay reserved (ADR-0005).
+            bind(
+                &mut br.mmu_translate_req,
+                &direct_lane,
+                DirectDtlbLaneCL::<NT>::legacy_req_in_ref(),
+            );
             bind(
                 &mut br.l1d_store_pa_req,
                 &l1d,
@@ -4001,7 +4085,11 @@ impl<
                 &core.iew.lsq,
                 LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::lsq_tlbi_inv_ref(),
             );
-            bind(&mut tc.mmu_tlbi_inv, &mmu, MmuT::<NT, LANES>::mmu_tlbi_inv_ref());
+            bind(
+                &mut tc.mmu_tlbi_inv,
+                &direct_lane,
+                DirectDtlbLaneCL::<NT>::tlbi_in_ref(),
+            );
             bind(
                 &mut tc.tlbi_complete,
                 &dvm_participant,
@@ -4050,6 +4138,7 @@ impl<
             pl2,
             cache_ctrl,
             bridge,
+            direct_lane,
             pl2_service_sink,
             async_fault_recorder,
             prefetch_port,

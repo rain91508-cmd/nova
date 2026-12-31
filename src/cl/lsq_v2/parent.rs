@@ -1090,8 +1090,10 @@ pub struct LsqV2ParentCL<
     pl2_hint_q: [Pl2ReturnHint; 8],
     #[state(default = 0)]
     pl2_hint_q_len: usize,
+    // Batch covers a full MMU answer cycle (seven lanes) plus
+    // same-cycle C1 fast-miss deadlines for the load lanes.
     #[pending(vis = bypass)]
-    pending_direct_resp: PendingBatch<DirectDtlbResp, 8>,
+    pending_direct_resp: PendingBatch<DirectDtlbResp, 16>,
 
     // ---- Child feedback buffers (breaks all §5 cycles) ----
     #[pending(vis = bypass)]
@@ -1435,8 +1437,9 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub ext_async_fault: Caller<PsqAsyncFaultOut, ()>,
     /// Paired prologue to L1D (spec 1.1), jointly issued with
-    /// `ext_direct_dtlb_req`; bound to a never-ready sink until
-    /// the composed neighbours are wired.
+    /// `ext_direct_dtlb_req`; the subsystem default sink is
+    /// never ready, the composed CPU binds L1D and the direct
+    /// DTLB lane in its place.
     #[caller]
     pub ext_paired_prologue: Caller<PairedLoadPrologue, ()>,
     /// Paired PA continuation to L1D (spec 1.4) at C1.
@@ -3125,7 +3128,16 @@ impl<
                                     cflow_hint: lrq_idx,
                                     vaddr: cand.vaddr,
                                     size: cand.size,
-                                    use_bank_map: false,
+                                    // Real byte selection: the
+                                    // candidate bank map names
+                                    // exactly the scalar bytes
+                                    // (spec 3.1 mapped form), so
+                                    // the paired demand, PL2
+                                    // offer and beat echo all
+                                    // carry the same selection
+                                    // the independent PA form
+                                    // already uses.
+                                    use_bank_map: true,
                                     bank_map: cand.bank_map,
                                 })
                                 .is_some();
