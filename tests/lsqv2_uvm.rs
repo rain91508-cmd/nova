@@ -4173,6 +4173,7 @@ impl AdapterEnv {
                         dest_valid: true,
                         is_signed: false,
                         is_acquire: false,
+                        strictly_ordered: false,
                         sq_idx: None,
                         force_virt: false,
                         vec_uop: Self::vec_uop(alloc, 0, 32, 4),
@@ -4356,6 +4357,7 @@ impl AdapterEnv {
                     dest_valid: true,
                     is_signed: false,
                     is_acquire: false,
+                    strictly_ordered: false,
                     sq_idx: None,
                     force_virt: false,
                     vec_uop: Self::vec_uop(alloc, vl, 32, 4),
@@ -4752,7 +4754,9 @@ fn residual_scenario_promotion_represent_sta() -> Coverage {
 
 fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_present_sta: bool) -> Coverage {
     use nova::cl::lsq_v2::psq::{PsqDcacheRespIn, PsqUopKey};
-    use nova::cl::lsq_v2::vsq::{VsqEntry, VsqEntryRef, VSQ_ENTRY_EMPTY};
+    use nova::cl::lsq_v2::vsq::{
+        VsqEntry, VsqEntryRef, VsqHeldDests, VSQ_ENTRY_EMPTY, VSQ_HELD_DESTS_EMPTY,
+    };
 
     #[cl_component]
     pub struct ParentStubCL {
@@ -4872,6 +4876,12 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         }
         #[callee(vis = bypass)]
         pub fn order_release(&mut self, _rel: (usize, usize)) {}
+        #[callee]
+        pub fn held_dests(&mut self, _tid: usize) -> VsqHeldDests {
+            VSQ_HELD_DESTS_EMPTY
+        }
+        #[callee]
+        pub fn dest_rel(&mut self, _r: VsqEntryRef) {}
         #[commit]
         pub fn commit_logs(&mut self) {
             for _ in self.p_sta.drain() {
@@ -4944,6 +4954,8 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         bind(&mut b.v2_vsq_entry_read, &stub, ParentStubCL::vsq_read_ref());
         bind(&mut b.v2_order_cut, &stub, ParentStubCL::order_cut_ref());
         bind(&mut b.v2_order_release, &stub, ParentStubCL::order_release_ref());
+        bind(&mut b.v2_held_dests, &stub, ParentStubCL::held_dests_ref());
+        bind(&mut b.v2_dest_rel, &stub, ParentStubCL::dest_rel_ref());
     }
     macro_rules! ext {
         ($req:ty, $ret:ty, $callee:ident) => {{
@@ -6416,8 +6428,8 @@ fn census1_scenario_publication_frontiers() -> Coverage {
     let p = env.published();
     assert!(!p.sq_empty, "published sq_empty=true with a live store (Parent 3.4)");
     assert!(
-        p.has_stores_to_wb,
-        "published has_stores_to_wb=false with a live store (Parent 3.4)"
+        !p.has_stores_to_wb,
+        "published has_stores_to_wb=true before canWB (bc count form, Parent 3.4)"
     );
     assert_eq!(p.free_lq, 24, "published free_lq (bc_free_lq_entries)");
     assert_eq!(
@@ -6837,8 +6849,9 @@ fn lsqv2_uvm_pyo3ci_top_line_cross_wrap() {
 mod dev2 {
     use nova::cl::lsq_v2::config::{MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
     use nova::cl::lsq_v2::psq::{
-        PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDeferredRawOut, PsqDrainPaReq,
-        PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReserveCreditsReq,
+        PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut,
+        PsqDrainPaReq, PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
+        PsqReserveCreditsReq, PsqRespPendingOut, PsqSetCanWbReq,
         PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
         PsqWriteDataReq, PSQ_IDX_NONE, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
         WD_FORM_RESOLVE,
@@ -6853,9 +6866,14 @@ mod dev2 {
         DTLB_TRANSLATE_RESULT_EMPTY, VEC_MODE_UNIT_STRIDE,
     };
     use nova::cl::lsq_v2::vsq::{
-        VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp,
-        VsqFreeNotifyReq, VsqRedirectCleanReq, VsqRetireWalkReq, VsqSetCanWbReq,
-        VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY,
+        VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqEnqAllocReq,
+        VsqEnqAllocResp, VsqEntryRef, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
+        VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
+        VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
+    };
+    use nova::cl::lsq_v2::parent::{
+        LsqV2Subsystem, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
+        ParentInsertStoreResp,
     };
     use nova::cl::lsq_v2::load_unit::{
         LoadUnitCL, PairedAccepted, PairedDirectOutcome, ScalarExecLoadReq,
@@ -6888,6 +6906,12 @@ mod dev2 {
         p_afault: PendingBatch<PsqAsyncFaultOut, 4>,
         #[pending]
         p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
+        #[state(default = [PsqRespPendingOut { valid: false, tid: 0, vsq_pos: 0, set: false }; 8])]
+        pub resp_log: [PsqRespPendingOut; 8],
+        #[state(default = 0)]
+        pub resp_cnt: usize,
+        #[pending]
+        p_resp: PendingBatch<PsqRespPendingOut, 4>,
     }
     impl Dev2PsqSinkCL {
         pub fn construct() -> Self {
@@ -6920,6 +6944,10 @@ mod dev2 {
         pub fn recv_ncsc(&mut self, r: PsqNcScVerdictOut) {
             self.p_ncsc.push(r);
         }
+        #[callee]
+        pub fn recv_resp_pending(&mut self, r: PsqRespPendingOut) {
+            self.p_resp.push(r);
+        }
         #[commit]
         pub fn commit_logs(&mut self) {
             for _ in self.p_drain.drain() {
@@ -6930,12 +6958,23 @@ mod dev2 {
             for _ in self.p_def.drain() {}
             for _ in self.p_afault.drain() {}
             for _ in self.p_ncsc.drain() {}
+            for r in self.p_resp.drain() {
+                if self.resp_cnt < 8 {
+                    self.resp_log[self.resp_cnt] = r;
+                    self.resp_cnt += 1;
+                }
+            }
         }
     }
 
     struct PsqEnv {
         sim: Sim,
         psq: CompHandle<PsqSmall>,
+        sink: CompHandle<Dev2PsqSinkCL>,
+        can_wb: Caller<PsqSetCanWbReq, ()>,
+        dc_resp: Caller<PsqDcacheRespIn, ()>,
+        id_can_wb: ExternalId,
+        id_dc_resp: ExternalId,
         resv: Caller<PsqReserveCreditsReq, ()>,
         waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp>,
         wdata: Caller<PsqWriteDataReq, bool>,
@@ -6965,6 +7004,11 @@ mod dev2 {
                 bind(&mut p.out_deferred_raw, &sink, Dev2PsqSinkCL::recv_def_ref());
                 bind(&mut p.out_async_fault, &sink, Dev2PsqSinkCL::recv_afault_ref());
                 bind(&mut p.out_nc_sc_verdict, &sink, Dev2PsqSinkCL::recv_ncsc_ref());
+                bind(
+                    &mut p.out_resp_pending,
+                    &sink,
+                    Dev2PsqSinkCL::recv_resp_pending_ref(),
+                );
             }
             let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
             let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
@@ -6991,10 +7035,21 @@ mod dev2 {
             let id_cancel = sim.declare_external(&cancel_ret);
             let id_w1a = sim.declare_external(&w1a);
             let id_zero_part = sim.declare_external(&zero_part);
+            let mut can_wb: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
+            let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
+            bind(&mut can_wb, &psq, PsqSmall::set_can_wb_ref());
+            bind(&mut dc_resp, &psq, PsqSmall::dcache_store_resp_ref());
+            let id_can_wb = sim.declare_external(&can_wb);
+            let id_dc_resp = sim.declare_external(&dc_resp);
             sim.elaborate().expect("elaborate dev2 PSQ");
             Self {
                 sim,
                 psq,
+                sink,
+                can_wb,
+                dc_resp,
+                id_can_wb,
+                id_dc_resp,
                 resv,
                 waddr,
                 wdata,
@@ -7448,6 +7503,9 @@ mod dev2 {
             rob_heads: [head, 0, 0, 0, 0, 0, 0, 0],
             retire_ready_pos: 4,
             resp_frontier_pos: 4,
+            rob_head: 0,
+            blocked_pos: u64::MAX,
+            data_ready_pos: 0,
         };
         sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk(10)))]);
         sim.tick();
@@ -7863,5 +7921,471 @@ mod dev2 {
             rob_extended_key(2, 5),
             ROB_ID_W
         ));
+    }
+
+    // ---- DEV2-S2 producers + published frontier ----
+
+    #[test]
+    fn dev2_s2_frontier_prefix_cancel_skip_zero_part_min1() {
+        // PSQ §3.8 prefix fold: zero-participation passes,
+        // cancel-marked skips (Parent §3.4 skip term), the
+        // first holding entry sets frontier = min - 1.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1), (2, 2)]);
+        env.tick_zero_part(0);
+        // Cancel pos2 only (redirect from pos2): pos1 pre-STA
+        // is the first holder, frontier = 0 for every fold.
+        let (sim, redirect, id) = (&mut env.sim, &mut env.redirect, env.id_redir);
+        sim.tick_parts(&mut [(id, &mut || {
+            redirect.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 2 })
+        })]);
+        sim.tick();
+        let fr = env.psq.borrow().frontiers_read((0, 3));
+        assert_eq!(fr.visibility, 0, "visibility min-1 at pre-STA pos1");
+        assert_eq!(fr.st_addr_ready, 0, "st_addr_ready min-1");
+        assert_eq!(fr.drain, 0, "drain min-1");
+        assert_eq!(fr.retire_ready_pos, 1, "retire_ready oldest holder");
+        assert_eq!(fr.psq_cmt_ptr, 1, "cmt fold oldest holder");
+        // Cancel pos1 too: no holder remains (zero-part +
+        // cancelled skip), frontier = tip sentinel, SQ empty
+        // by folds but cancel-marked keeps sq_empty false
+        // until physical free (Parent §3.4 sq_empty).
+        let (sim, redirect, id) = (&mut env.sim, &mut env.redirect, env.id_redir);
+        sim.tick_parts(&mut [(id, &mut || {
+            redirect.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 1 })
+        })]);
+        sim.tick();
+        let fr = env.psq.borrow().frontiers_read((0, 3));
+        assert_eq!(fr.visibility, 3, "cancelled entries hold no frontier");
+        assert_eq!(fr.retire_ready_pos, 3, "cancelled skip retire fold");
+        assert_eq!(fr.psq_cmt_ptr, 3, "cancelled skip cmt fold");
+        assert!(!fr.sq_empty, "cancel-marked stays sq_empty candidate");
+    }
+
+    #[test]
+    fn dev2_s2_resp_pending_set_on_drain_clear_on_last_resp() {
+        // W36/W37: PSQ drain accept sets resp_pending, the
+        // entry's last response clears it (PSQ §3.5).
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0)]);
+        let resps = env.tick_wa(&[PsqEnv::wa_req(0, 0)]);
+        assert!(resps[0].ok, "write_addr accepted");
+        let nacks = env.tick_wd(&[PsqEnv::wd_req(
+            WD_FORM_CFLOW,
+            resps[0].ps_idx as usize,
+            0,
+            0x11,
+        )]);
+        assert_eq!(nacks, vec![false], "write_data accepted");
+        let mut positions = [0u64; 16];
+        positions[0] = 0;
+        let (sim, can_wb, id) = (&mut env.sim, &mut env.can_wb, env.id_can_wb);
+        sim.tick_parts(&mut [(id, &mut || {
+            can_wb.call(PsqSetCanWbReq { tid: 0, len: 1, positions })
+        })]);
+        for _ in 0..6 {
+            env.sim.tick();
+        }
+        assert_eq!(env.sink.borrow().cnt, 1, "one drain beat issued");
+        {
+            let s = env.sink.borrow();
+            assert_eq!(s.resp_cnt, 1, "resp_pending set event count");
+            assert!(s.resp_log[0].valid && s.resp_log[0].set, "set arm");
+            assert_eq!(s.resp_log[0].vsq_pos, 0, "set names the entry");
+        }
+        // Response for the beat tag clears (last outstanding).
+        let tag = env
+            .psq
+            .borrow()
+            .outstanding_beats
+            .iter()
+            .position(|b| b.valid)
+            .expect("outstanding beat");
+        let (sim, dc_resp, id) = (&mut env.sim, &mut env.dc_resp, env.id_dc_resp);
+        sim.tick_parts(&mut [(id, &mut || {
+            dc_resp.call(PsqDcacheRespIn { tag_idx: tag, fault: 0, exok: true })
+        })]);
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        let s = env.sink.borrow();
+        assert_eq!(s.resp_cnt, 2, "resp_pending clear event count");
+        assert!(s.resp_log[1].valid && !s.resp_log[1].set, "clear arm");
+        assert_eq!(s.resp_log[1].vsq_pos, 0, "clear names the entry");
+    }
+
+    #[test]
+    fn dev2_s2_vsq_barrier_hold_and_grant_prefix() {
+        // VSQ §3.2 #1b head grant + #3 trap grant, §3.6
+        // barrier hold read for the Parent frontier fold.
+        let mut sim = Sim::new();
+        let vsq = sim.add_named("dev2_s2_vsq", VsqSmall::construct());
+        let sink = sim.add_named("dev2_s2_vsq_sink", Dev2VsqSinkCL::construct());
+        {
+            let mut v = vsq.borrow_mut();
+            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
+            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
+            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+        }
+        let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
+        let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
+        let mut retire: Caller<VsqRetireWalkReq, ()> = Caller::unbound();
+        let mut ready: Caller<bool, ()> = Caller::unbound();
+        bind(&mut enq, &vsq, VsqSmall::enq_alloc_ref());
+        bind(&mut exec, &vsq, VsqSmall::set_executed_ref());
+        bind(&mut retire, &vsq, VsqSmall::retire_walk_ref());
+        bind(&mut ready, &sink, Dev2VsqSinkCL::set_ready_ref());
+        let id_enq = sim.declare_external(&enq);
+        let id_exec = sim.declare_external(&exec);
+        let id_retire = sim.declare_external(&retire);
+        let id_ready = sim.declare_external(&ready);
+        sim.elaborate().expect("elaborate dev2 s2 VSQ");
+        sim.tick_parts(&mut [(id_ready, &mut || ready.call(true))]);
+        // Fence placeholder pos0 rob9, siblings pos1..3 rob10..12
+        // chunks 0,1,2; sibling 2 (pos3) blocked / faulting.
+        let mut items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0].rob_idx = 9;
+        items[0].barrier = true;
+        items[0].is_fence = true;
+        items[0].ns_ls_elem = 0;
+        for i in 1..4 {
+            items[i].rob_idx = 9 + i as u32;
+            items[i].uop_idx = (i - 1) as u8;
+            items[i].chunk_idx = (i - 1) as u8;
+            items[i].sew = 32;
+            items[i].ns_ls_elem = 1;
+        }
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 4, items });
+        })]);
+        sim.tick();
+        // Barrier hold: fence unprocessed holds bp/placeholder
+        // arms. resp_frontier passes an entry when no entry at
+        // or older has resp_pending (PSQ §3.8): fence pos0 has
+        // no older entry, so the resp arm does not hold.
+        let hold: VsqBarrierHold = vsq.borrow().barrier_hold((0, 0));
+        assert_eq!(hold.bp_pos, 0, "barrier_processed hold at fence");
+        assert_eq!(hold.placeholder_pos, 0, "placeholder hold at fence");
+        assert_eq!(hold.fence_resp_pos, u64::MAX, "no older resp_pending: resp arm passes");
+        // Execute siblings; pos3 faults.
+        let mut exec_items = [VSQ_EXEC_ITEM_EMPTY; 5];
+        for i in 1..4 {
+            exec_items[i - 1].tid = 0;
+            exec_items[i - 1].pos = i as u64;
+            exec_items[i - 1].uop_idx = (i - 1) as u8;
+            if i == 3 {
+                exec_items[i - 1].fault = VsqFaultRec {
+                    valid: true,
+                    elem: 0,
+                    fault_info: nova::cl::types::FaultInfo {
+                        fault_valid: true,
+                        ..FAULT_NONE
+                    },
+                };
+            }
+        }
+        let _ = VSQ_FAULT_NONE;
+        sim.tick_parts(&mut [(id_exec, &mut || {
+            exec.call(VsqSetExecutedReq { tid: 0, len: 3, items: exec_items })
+        })]);
+        sim.tick();
+        // Trap/head grant walk: rob_head at sibling base,
+        // blocked at pos3, retire/data ready through pos2.
+        // Fence pos0 is not barrier_processed, so no grant yet:
+        // the prefix stops at the placeholder.
+        let walk = VsqRetireWalkReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(0),
+            retire_pos: 0,
+            rob_head_len: 0,
+            rob_heads: [0; 8],
+            retire_ready_pos: 3,
+            resp_frontier_pos: 4,
+            rob_head: 10,
+            blocked_pos: 3,
+            data_ready_pos: 3,
+        };
+        sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk))]);
+        for _ in 0..4 {
+            sim.tick();
+        }
+        assert_eq!(sink.borrow().can_wb_cnt, 0, "grant past unprocessed fence");
+        // Process the fence directly (Parent walk producer),
+        // then the grant fires for pos1..2 only.
+        vsq.borrow_mut().entries[0].barrier_processed = true;
+        vsq.borrow_mut().entries[0].executed = true;
+        sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk))]);
+        for _ in 0..6 {
+            sim.tick();
+        }
+        let s = sink.borrow();
+        let mut positions: Vec<u64> = Vec::new();
+        for i in 0..s.can_wb_cnt {
+            for k in 0..s.can_wb_log[i].len {
+                positions.push(s.can_wb_log[i].positions[k]);
+            }
+        }
+        assert_eq!(positions, vec![1, 2], "grant prefix below fault/blocked");
+        let v = vsq.borrow();
+        assert!(v.entries[1].can_wb && v.entries[1].retired, "pos1 granted");
+        assert!(v.entries[2].can_wb && v.entries[2].retired, "pos2 granted");
+        assert!(!v.entries[3].can_wb, "faulting/blocked sibling not granted");
+        drop(v);
+        drop(s);
+        // Fence resp arm: a younger fence pos4 holds while
+        // resp_frontier (holder-1 form) is below it, passes
+        // once resp_frontier reaches it.
+        let mut items2 = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items2[0].rob_idx = 13;
+        items2[0].barrier = true;
+        items2[0].is_fence = true;
+        items2[0].ns_ls_elem = 0;
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 1, items: items2 });
+        })]);
+        sim.tick();
+        assert_eq!(
+            vsq.borrow().barrier_hold((0, 2)).fence_resp_pos,
+            4,
+            "fence resp hold while resp_frontier < pos"
+        );
+        assert_eq!(
+            vsq.borrow().barrier_hold((0, 4)).fence_resp_pos,
+            u64::MAX,
+            "resp past fence clears resp arm"
+        );
+        let _ = VsqEntryRef { tid: 0, pos: 0 };
+    }
+
+    #[test]
+    fn dev2_s2_admission_eorn_insert_room_sq_snap_amo_std() {
+        // Parent §3.1 #2 admission conjunction (eorn threshold
+        // + insert room) and §3.7 sq_snap / amo_std_done.
+        type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
+        type Par = nova::cl::lsq_v2::parent::LsqV2ParentCL<24, 32, 16, 8, 1>;
+        let mut sim = Sim::new();
+        let sub = Sub::build(&mut sim, "dev2_s2", 16);
+        let sink = sim.add_named("dev2_s2_sink", super::LsqV2UvmSinkCL::construct());
+        {
+            let mut p = sub.parent.borrow_mut();
+            bind(&mut p.ext_scalar_resp, &sink, super::LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(&mut p.ext_vec_resp, &sink, super::LsqV2UvmSinkCL::recv_vec_ref());
+            bind(&mut p.ext_vrf_write, &sink, super::LsqV2UvmSinkCL::recv_vrf_ref());
+            bind(&mut p.ext_violation, &sink, super::LsqV2UvmSinkCL::recv_viol_ref());
+            bind(&mut p.ext_dcache_load_pa, &sink, super::LsqV2UvmSinkCL::recv_load_pa_ref());
+            bind(&mut p.ext_dcache_store_pa, &sink, super::LsqV2UvmSinkCL::recv_store_pa_ref());
+            bind(&mut p.ext_async_fault, &sink, super::LsqV2UvmSinkCL::recv_afault_ref());
+            bind(&mut p.ext_kill_rc, &sink, super::LsqV2UvmSinkCL::recv_kill_rc_ref());
+            bind(&mut p.ext_store_replay, &sink, super::LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(&mut p.ext_dtlb_req, &sink, super::LsqV2UvmSinkCL::recv_mmu_ref());
+        }
+        let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+        let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
+        let mut ex_std: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+        bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
+        bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
+        bind(&mut ex_std, &sub.parent, Par::execute_store_data_ref());
+        let id_is = sim.declare_external(&ins_st);
+        let id_il = sim.declare_external(&ins_ld);
+        let id_std = sim.declare_external(&ex_std);
+        sim.elaborate().expect("elaborate dev2 s2 subsystem");
+        for _ in 0..4 {
+            sim.tick();
+        }
+        // Same-cycle older store rob1 + load rob2: sq_snap
+        // includes the older store (frontier 1).
+        let mut r_st = ParentInsertStoreResp::default();
+        let mut r_ld = ParentInsertLoadResp::default();
+        sim.tick_parts(&mut [
+            (id_is, &mut || {
+                r_st = ins_st.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(1),
+                    pc: 0x8000_1000,
+                    rob_idx: 1,
+                    mem_size: 4,
+                    ..ParentInsertStoreReq::default()
+                });
+            }),
+            (id_il, &mut || {
+                r_ld = ins_ld.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(2),
+                    pc: 0x8000_1004,
+                    rob_idx: 2,
+                    mem_size: 4,
+                    dest_phys_reg: 20,
+                    ..ParentInsertLoadReq::default()
+                });
+            }),
+        ]);
+        assert!(r_st.accepted && r_ld.accepted, "dispatch accepted");
+        for _ in 0..4 {
+            sim.tick();
+        }
+        {
+            let par = sub.parent.borrow();
+            let rec = par
+                .state_pending_lq
+                .iter()
+                .find(|r| r.valid && r.rob_idx == 2)
+                .expect("pending load record");
+            assert_eq!(rec.sq_snap, 1, "sq_snap includes same-cycle older store");
+        }
+        // AMO pair rob3: sq_snap excludes own SQ half (=1),
+        // amo_std_done marks on STD accept transit.
+        let mut r_amo_st = ParentInsertStoreResp::default();
+        let mut r_amo_ld = ParentInsertLoadResp::default();
+        sim.tick_parts(&mut [
+            (id_is, &mut || {
+                r_amo_st = ins_st.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(3),
+                    pc: 0x8000_1008,
+                    rob_idx: 3,
+                    mem_size: 4,
+                    is_atomic: true,
+                    amo_op: 1,
+                    amo_pair_lq_idx: 1,
+                    dest_phys_reg: 21,
+                    ..ParentInsertStoreReq::default()
+                });
+            }),
+            (id_il, &mut || {
+                r_amo_ld = ins_ld.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(3),
+                    pc: 0x8000_1008,
+                    rob_idx: 3,
+                    mem_size: 4,
+                    is_atomic: true,
+                    dest_phys_reg: 21,
+                    amo_sq_phys_idx: 1,
+                    ..ParentInsertLoadReq::default()
+                });
+            }),
+        ]);
+        assert!(r_amo_st.accepted && r_amo_ld.accepted, "AMO dispatch accepted");
+        for _ in 0..4 {
+            sim.tick();
+        }
+        {
+            let par = sub.parent.borrow();
+            let rec = par
+                .state_pending_lq
+                .iter()
+                .find(|r| r.valid && r.rob_idx == 3)
+                .expect("AMO pending record");
+            assert_eq!(rec.sq_snap, 1, "AMO sq_snap pre-own-reserve");
+            assert!(!rec.amo_std_done, "amo_std_done before STD");
+            assert_eq!(r_amo_ld.lq_idx, 1, "AMO load lq_idx");
+            let ve = sub.vsq.borrow().entries[1];
+            assert_eq!(ve.amo_pair_lq_idx, 1, "VSQ amo_pair_lq_idx latched");
+        }
+        sim.tick_parts(&mut [(id_std, &mut || {
+            ex_std.call(ExecStoreDataReq {
+                valid: true,
+                tid: 0,
+                vsq_id: r_amo_st.vsq_id,
+                vsq_pos: r_amo_st.vsq_pos,
+                scalar_data: 0x77,
+                ..EXEC_STORE_DATA_EMPTY
+            })
+        })]);
+        for _ in 0..6 {
+            sim.tick();
+        }
+        {
+            let par = sub.parent.borrow();
+            let rec = par
+                .state_pending_lq
+                .iter()
+                .find(|r| r.valid && r.rob_idx == 3)
+                .expect("AMO pending record after STD");
+            assert!(rec.amo_std_done, "amo_std_done marked on STD accept");
+        }
+        // Eorn threshold: shrink eorn to 0 (replay debit form),
+        // free_credits must stay >= IORN - eorn = 8 after a take.
+        sub.psq.borrow_mut().eorn = 0;
+        let free0 = sub.psq.borrow().free_credits;
+        let mut rob = 10u32;
+        loop {
+            let free = sub.psq.borrow().free_credits;
+            if free <= 8 {
+                break;
+            }
+            let mut r = ParentInsertStoreResp::default();
+            sim.tick_parts(&mut [(id_is, &mut || {
+                r = ins_st.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(rob as u64),
+                    pc: 0x8000_2000,
+                    rob_idx: rob,
+                    mem_size: 4,
+                    ..ParentInsertStoreReq::default()
+                });
+            })]);
+            assert!(r.accepted, "store dispatch accepted (park is admission)");
+            rob += 1;
+            for _ in 0..3 {
+                sim.tick();
+            }
+            assert!(rob < 40, "eorn admission never parked");
+        }
+        // One more store at the threshold: admission must
+        // park it in NSQ, not take credits below the floor.
+        {
+            let mut r = ParentInsertStoreResp::default();
+            sim.tick_parts(&mut [(id_is, &mut || {
+                r = ins_st.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(rob as u64),
+                    pc: 0x8000_2000,
+                    rob_idx: rob,
+                    mem_size: 4,
+                    ..ParentInsertStoreReq::default()
+                });
+            })]);
+            assert!(r.accepted, "threshold store dispatch accepted (park)");
+        }
+        for _ in 0..6 {
+            sim.tick();
+        }
+        let free1 = sub.psq.borrow().free_credits;
+        assert!(
+            free1 >= 8,
+            "eorn threshold crossed: free_credits {free0} -> {free1} < IORN-eorn=8"
+        );
+        assert!(
+            sub.parent.borrow().state_nsq.iter().any(|n| n.valid && n.parked),
+            "eorn-blocked store parks in NSQ, never silently admitted"
+        );
+        // Insert room: VLQ depth 24; fill loads, next rejects.
+        let mut accepted = 0usize;
+        for i in 0..40u32 {
+            let mut r = ParentInsertLoadResp::default();
+            sim.tick_parts(&mut [(id_il, &mut || {
+                r = ins_ld.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(100 + i as u64),
+                    pc: 0x8000_3000,
+                    rob_idx: 100 + i,
+                    mem_size: 4,
+                    dest_phys_reg: 30,
+                    ..ParentInsertLoadReq::default()
+                });
+            })]);
+            if r.accepted {
+                accepted += 1;
+            } else {
+                break;
+            }
+            sim.tick();
+        }
+        assert!(
+            accepted <= 24,
+            "insert_load accepted {accepted} past VLQ room 24"
+        );
+        assert!(accepted >= 20, "insert room rejected early at {accepted}");
     }
 }

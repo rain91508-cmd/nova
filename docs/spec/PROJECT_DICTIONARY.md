@@ -80,7 +80,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | first-arrival initialisation | noun | The write, made by a slot's first arrival, that fills every remaining element from the policy value. |
 | flow | noun | One element-sized unit of a uop before cflow formation. The flow count of a uop is its `nsLsElem`. A store uop in unit-stride mode reserves a cflow bound instead. |
 | free edge | noun | The edge at which one uop's IQ entry residence ends and its tracking entry drops. |
-| frontier | noun | The prefix pointer of one queue: every entry below the pointer satisfies the frontier's condition, and no entry at or above the pointer does. |
+| frontier | noun | The published prefix key of one queue: every entry at or below the key satisfies the frontier's condition. The key is the oldest holding entry minus one. If no entry holds, the key is the enqueue tip. The published `visibility` frontier is the single frontier for RAW registration and release. |
 | generation | noun | The formation of one cycle's new cflows at their sources, where each new cflow allocates its LRQ entry. |
 | global park | noun | The condition in which one thread's credit-blocked head parks every later store dispatch in all threads |
 | grant | verb | To accept one queued write for issue in the current pass. |

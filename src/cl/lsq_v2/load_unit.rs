@@ -998,6 +998,8 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_direct_outcome: PendingBatch<PairedDirectOutcome, 8>,
     #[pending]
     pending_non_spec: PendingBatch<(usize, u32), 4>,
+    #[pending]
+    pending_excl_clear: PendingBatch<usize, 4>,
 
     pub rob_id_w: u32,
 }
@@ -1199,6 +1201,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_non_spec.push(pair);
     }
 
+    /// Parent `excl_in_flight` clear (W41: NC SC Comp,
+    /// orphan, squash): a held post-commit NC LR pass
+    /// proceeds next cycle.
+    #[callee]
+    pub fn excl_clear(&mut self, tid: usize) {
+        self.pending_excl_clear.push(tid);
+    }
+
     #[callee]
     pub fn scalar_ld_free(&self) -> usize {
         16usize.saturating_sub(self.scalar_ld_q_len)
@@ -1371,6 +1381,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
             if tid < NT {
                 self.non_spec_head_valid[tid] = true;
                 self.non_spec_head_rob[tid] = rob_idx;
+            }
+        }
+        for tid in self.pending_excl_clear.drain() {
+            if tid < NT {
+                self.excl_in_flight[tid] = false;
             }
         }
 
@@ -2002,8 +2017,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                     out.rsv_paddr = p.line_paddr;
                                     out.rsv_size = p.uop.size;
                                 } else if is_nc_lr && matched_dc.valid {
-                                    self.excl_in_flight[p.uop.tid] = false;
+                                    // exok=1: excl_in_flight
+                                    // stays until NC SC Comp /
+                                    // orphan clear (Parent W41);
+                                    // only exok=0 clears here.
                                     if !matched_dc.exok {
+                                        self.excl_in_flight[p.uop.tid] = false;
                                         out.fire_async_fault = true;
                                         out.async_fault_type = ASYNC_FAULT_NC_LR_UNSUPPORTED;
                                         out.async_fault_addr = p.line_paddr;

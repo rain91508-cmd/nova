@@ -2595,6 +2595,9 @@ pub struct LSQInsertLoadReq {
     pub dest_valid: bool,
     pub is_signed: bool,
     pub is_acquire: bool,
+    /// Frozen at dispatch from decode (Block §3.1):
+    /// SC-class load half is strictly ordered.
+    pub strictly_ordered: bool,
     pub sq_idx: Option<usize>,
     pub force_virt: bool,
     pub vec_uop: VecLsqUop,
@@ -2619,6 +2622,7 @@ pub const LSQ_INSERT_LOAD_REQ_EMPTY: LSQInsertLoadReq = LSQInsertLoadReq {
     dest_valid: false,
     is_signed: false,
     is_acquire: false,
+    strictly_ordered: false,
     sq_idx: None,
     force_virt: false,
     vec_uop: VEC_LSQ_UOP_EMPTY,

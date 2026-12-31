@@ -23,6 +23,7 @@ use nova::cl::lsq_v2::merge_buffer::{
 use nova::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut, PsqDrainPaReq,
     PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem, PsqNcScVerdictOut, PsqReissueTlbOut,
+    PsqRespPendingOut,
     PsqReserveCreditsReq, PsqReserveItem, PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn,
     PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq,
     FWD_OUT_DATA_INVALID, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, PSQ_ASYNC_FAULT_EMPTY,
@@ -164,6 +165,8 @@ pub struct PsqSinkCL {
     p_afault: PendingBatch<PsqAsyncFaultOut, 4>,
     #[pending]
     p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
+    #[pending]
+    p_resp: PendingBatch<PsqRespPendingOut, 8>,
 }
 
 impl PsqSinkCL {
@@ -198,8 +201,13 @@ impl PsqSinkCL {
     pub fn recv_ncsc(&mut self, r: PsqNcScVerdictOut) {
         self.p_ncsc.push(r);
     }
+    #[callee]
+    pub fn recv_resp_pending(&mut self, r: PsqRespPendingOut) {
+        self.p_resp.push(r);
+    }
     #[commit]
     pub fn commit_logs(&mut self) {
+        for _ in self.p_resp.drain() {}
         for r in self.p_drain.drain() {
             if self.drain_cnt < 8 {
                 self.drain_log[self.drain_cnt] = r;
@@ -567,6 +575,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
         bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
         bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
     }
 
     let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
@@ -953,6 +962,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
         bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
         bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
         bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
     }
 
     let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();

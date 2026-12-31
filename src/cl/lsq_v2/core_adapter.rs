@@ -45,7 +45,7 @@ use crate::cl::lsq_v2::types::{
     self, DtlbTranslateReq, DtlbTranslateResult, VecLsqUop, CFLOW_BEAT_EMPTY,
     DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY,
 };
-use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef};
+use crate::cl::lsq_v2::vsq::{VirtualStoreQueueCL, VsqEntry, VsqEntryRef, VsqHeldDests};
 use crate::cl::mem_iq::{MEM_LANES, MEM_LANE_VECTOR_LOAD, MEM_LANE_VECTOR_STORE};
 use crate::cl::params::{CACHE_BLK_SIZE, MAX_DEST_REGS, MAX_THREADS};
 use crate::cl::pl2_cache::{OrderDone, OrderReq, ORDER_CLASS_CACHEABLE, ORDER_CLASS_IO, ORDER_CLASS_NC};
@@ -85,6 +85,7 @@ pub struct CoreLqEntry {
     is_lr: bool,
     is_atomic: bool,
     is_acquire: bool,
+    strictly_ordered: bool,
     amo_sq_idx: usize,
     has_amo_sq: bool,
     force_virt: bool,
@@ -129,6 +130,7 @@ const CORE_LQ_EMPTY: CoreLqEntry = CoreLqEntry {
     is_lr: false,
     is_atomic: false,
     is_acquire: false,
+    strictly_ordered: false,
     amo_sq_idx: 0,
     has_amo_sq: false,
     force_virt: false,
@@ -842,6 +844,10 @@ pub struct LsqV2CoreBridgeCL<
     #[caller]
     pub v2_non_spec: Caller<(usize, u32), ()>,
     #[caller]
+    pub v2_held_dests: Caller<usize, VsqHeldDests>,
+    #[caller]
+    pub v2_dest_rel: Caller<VsqEntryRef, ()>,
+    #[caller]
     pub v2_violation_ack: Caller<usize, ()>,
     #[caller]
     pub v2_dc_load_resp: Caller<LoadPaResp, ()>,
@@ -879,6 +885,7 @@ pub struct LsqV2CoreBridgeCL<
     pub lq_pt: usize,
     pub sq_pt: usize,
     pub vsq_id_w: u32,
+    pub lq_id_w: u32,
     /// Width of the index field in Parent direct-DTLB tags
     /// (`types::pure::encode_req_tag`); mirrors the subsystem
     /// build's per-thread max queue depth so `is_sq` decodes
@@ -892,9 +899,10 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         let lq_pt = LQ_SZ / NT;
         let sq_pt = SQ_SZ / NT;
         let vsq_id_w = (crate::cl::lsq_v2::config::ceil_log2(PARITY_VSQ_SIZE) + 2) as u32;
+        let lq_id_w = (crate::cl::lsq_v2::config::ceil_log2(lq_pt) + 2) as u32;
         let max_pt = if lq_pt > sq_pt { lq_pt } else { sq_pt };
         let req_tag_idx_w = crate::cl::lsq_v2::config::ceil_log2(max_pt);
-        Self::cl_new(lq_pt, sq_pt, vsq_id_w, req_tag_idx_w)
+        Self::cl_new(lq_pt, sq_pt, vsq_id_w, lq_id_w, req_tag_idx_w)
     }
 }
 
@@ -913,7 +921,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         let base = tid.wrapping_mul(self.lq_pt);
         let pending_same = self.pending_ins_load.len();
         let slot = base.wrapping_add(self.lq_tail[tid].wrapping_add(pending_same) % self.lq_pt);
-        let sq_snap = self.sq_alloc_counter[tid].wrapping_add(self.pending_ins_store.len() as u64);
+        // Pre-own-reserve sq_snap (Parent §3.7): VSQ tip
+        // plus same-cycle strictly older pending stores;
+        // own AMO/aq half (equal alloc_no) excluded.
+        // Stored at dispatch, never recomputed or clamped.
+        let mut older = 0u64;
+        for (_s, _a, ps) in self.pending_ins_store.iter() {
+            if ps.tid == tid && ps.alloc_no < req.alloc_no {
+                older = older.wrapping_add(1);
+            }
+        }
+        let sq_snap = self.v2_sq_enq_ptr[tid].wrapping_add(older);
         self.pending_ins_load.push((slot, sq_snap, req));
         slot
     }
@@ -1264,7 +1282,42 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 barrier: req.barrier,
                 is_fence: req.is_fence_store,
                 amo_op: pure::map_legacy_amo_op(req.amo_op),
-                amo_pair_lq_idx: 0,
+                amo_pair_lq_idx: {
+                    // Pairing: pending AMO load half naming
+                    // this store slot; its VLQ age key from
+                    // the enqueue tip plus pending order.
+                    let mut pair_idx = 0u32;
+                    if req.is_atomic {
+                        let mut li = 0u64;
+                        for (_ls, _snap, lr) in self.pending_ins_load.iter() {
+                            if lr.tid == req.tid
+                                && lr.is_atomic
+                                && lr.sq_idx == Some(*slot)
+                            {
+                                pair_idx = types::pure::age_key(
+                                    self.v2_lq_enq_ptr[req.tid].wrapping_add(li),
+                                    self.lq_id_w,
+                                );
+                                break;
+                            }
+                            if lr.tid == req.tid {
+                                li = li.wrapping_add(1);
+                            }
+                        }
+                        if pair_idx == 0 {
+                            let mut i = 0usize;
+                            while i < LQ_SZ {
+                                let e = self.lq[i];
+                                if e.valid && e.has_amo_sq && e.amo_sq_idx == *slot {
+                                    pair_idx = e.v2_lq_idx;
+                                    break;
+                                }
+                                i = i.wrapping_add(1);
+                            }
+                        }
+                    }
+                    pair_idx
+                },
                 force_virt: req.force_virt,
                 dest_phys_reg: req.dest_phys_reg,
                 cluster_id: req.cluster_id,
@@ -1279,26 +1332,16 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             }
         }
 
-        for (slot, _sq_snap, req) in self.pending_ins_load.iter() {
+        for (slot, sq_snap, req) in self.pending_ins_load.iter() {
             if sq_active && req.tid == sq_req.tid && req.alloc_no > sq_req.boundary_alloc_no {
                 continue;
             }
             let mut vu = req.vec_uop;
             vu.dest_vec_reg = req.dest_phys_reg;
             let v2_rob = pure::rob_extended_key(req.rob_gen, req.rob_idx);
-            // Include only stores strictly older than this load (alloc_no < req.alloc_no),
-            // automatically excluding younger same-cycle stores, AMO's own paired store, and aq placeholder.
-            let mut sq_snap_pos = if req.tid < NT { self.v2_sq_enq_ptr[req.tid] } else { 0 };
-            let mut si_o = 0usize;
-            while si_o < delta.v2_st_ins_cnt {
-                if st_ins_tid[si_o] == req.tid && st_ins_alloc[si_o] < req.alloc_no {
-                    let nxt = delta.v2_st_ins[si_o].2.wrapping_add(1);
-                    if nxt > sq_snap_pos {
-                        sq_snap_pos = nxt;
-                    }
-                }
-                si_o = si_o.wrapping_add(1);
-            }
+            // Stored dispatch capture (pre-own-reserve);
+            // never recomputed in the router.
+            let sq_snap_pos = *sq_snap;
             let mut amo_vsq_id = 0u32;
             if req.is_atomic {
                 if let Some(sidx) = req.sq_idx {
@@ -1326,7 +1369,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 is_lr: req.is_lr,
                 is_atomic: req.is_atomic,
                 is_acquire: req.is_acquire,
-                strictly_ordered: false,
+                strictly_ordered: req.strictly_ordered,
                 force_virt: req.force_virt,
                 dest_phys_reg: req.dest_phys_reg,
                 cluster_id: req.cluster_id,
@@ -1980,6 +2023,46 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     }
                     k = k.wrapping_add(1);
                 }
+                // W47: committing load overwriting an NC SC
+                // held dest marks dest_release_pending.
+                {
+                    let held = self.v2_held_dests.call(cl.tid);
+                    if held.len > 0 {
+                        let mut k2 = 0usize;
+                        while k2 < self.lq_count[cl.tid] {
+                            let hidx = base
+                                .wrapping_add(self.lq_head[cl.tid].wrapping_add(k2) % self.lq_pt);
+                            let e = self.lq[hidx];
+                            if e.valid && e.alloc_no <= cl.up_to_alloc_no && e.dest_valid {
+                                let mut hi = 0usize;
+                                while hi < held.len {
+                                    let hd = held.items[hi];
+                                    if hd.valid && hd.dest_phys_reg == e.dest_phys_reg {
+                                        let mut si = 0usize;
+                                        while si < SQ_SZ {
+                                            let se = self.sq[si];
+                                            if se.valid
+                                                && se.tid == cl.tid
+                                                && se.v2_vsq_pos == hd.pos
+                                                && se.alloc_no < e.alloc_no
+                                            {
+                                                let _ = self.v2_dest_rel.try_call(
+                                                    VsqEntryRef {
+                                                        tid: cl.tid,
+                                                        pos: hd.pos,
+                                                    },
+                                                );
+                                            }
+                                            si = si.wrapping_add(1);
+                                        }
+                                    }
+                                    hi = hi.wrapping_add(1);
+                                }
+                            }
+                            k2 = k2.wrapping_add(1);
+                        }
+                    }
+                }
                 if found {
                     let vctx = self.csr_vm_read.call(cl.tid);
                     let _ = self.v2_commit_loads.try_call(ParentCommitLoadsReq {
@@ -2097,6 +2180,47 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     if drained {
                         delta.v2_st_done[delta.v2_st_done_cnt] = hidx;
                         delta.v2_st_done_cnt = delta.v2_st_done_cnt.wrapping_add(1);
+                    }
+                }
+            }
+            // W47: committing store overwriting an NC SC
+            // held dest marks dest_release_pending.
+            if cmt_st_valid && cmt_st_req.tid == t {
+                let held = self.v2_held_dests.call(t);
+                if held.len > 0 {
+                    let mut k2 = 0usize;
+                    while k2 < self.sq_count[t] {
+                        let hidx =
+                            base.wrapping_add(self.sq_head[t].wrapping_add(k2) % self.sq_pt);
+                        let e = self.sq[hidx];
+                        if e.valid && e.alloc_no <= cmt_st_req.up_to_alloc_no && e.dest_valid {
+                            let mut hi = 0usize;
+                            while hi < held.len {
+                                let hd = held.items[hi];
+                                if hd.valid
+                                    && hd.dest_phys_reg == e.dest_phys_reg
+                                    && hd.pos != e.v2_vsq_pos
+                                {
+                                    let mut si = 0usize;
+                                    while si < SQ_SZ {
+                                        let se = self.sq[si];
+                                        if se.valid
+                                            && se.tid == t
+                                            && se.v2_vsq_pos == hd.pos
+                                            && se.alloc_no < e.alloc_no
+                                        {
+                                            let _ = self.v2_dest_rel.try_call(VsqEntryRef {
+                                                tid: t,
+                                                pos: hd.pos,
+                                            });
+                                        }
+                                        si = si.wrapping_add(1);
+                                    }
+                                }
+                                hi = hi.wrapping_add(1);
+                            }
+                        }
+                        k2 = k2.wrapping_add(1);
                     }
                 }
             }
@@ -2316,6 +2440,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 is_lr: req.is_lr,
                 is_atomic: req.is_atomic,
                 is_acquire: req.is_acquire,
+                strictly_ordered: req.strictly_ordered,
                 amo_sq_idx: req.sq_idx.unwrap_or(0),
                 has_amo_sq: req.sq_idx.is_some(),
                 force_virt: req.force_virt,
@@ -2659,19 +2784,15 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.pc = e.pc;
                 req.lq_idx = e.v2_lq_idx;
                 req.lq_pos = e.v2_lq_pos;
-                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_ptr[e.tid] {
-                    self.v2_sq_enq_ptr[e.tid]
-                } else {
-                    e.v2_sq_snap_pos
-                };
-                req.sq_snap = types::pure::age_key(snap_pos, self.vsq_id_w);
+                // Stored sq_snap, never clamped at execute.
+                req.sq_snap = types::pure::age_key(e.v2_sq_snap_pos, self.vsq_id_w);
                 req.vaddr = el.eff_addr;
                 req.size = e.mem_size;
                 req.is_signed = e.is_signed;
                 req.dest_phys_reg = e.dest_phys_reg;
                 req.is_lr = e.is_lr;
                 req.is_amo_half = e.is_atomic;
-                req.strictly_ordered = false;
+                req.strictly_ordered = e.strictly_ordered;
                 req.aq_class = e.is_acquire || e.is_atomic;
                 req.force_virt = e.force_virt;
                 req.cluster_id = el.cluster_id;
@@ -2744,12 +2865,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.uop_idx = e.vec_uop.uop_idx;
                 req.lq_idx = e.v2_lq_idx;
                 req.lq_pos = e.v2_lq_pos;
-                let snap_pos = if e.v2_sq_snap_pos > self.v2_sq_enq_ptr[e.tid] {
-                    self.v2_sq_enq_ptr[e.tid]
-                } else {
-                    e.v2_sq_snap_pos
-                };
-                req.sq_snap = types::pure::age_key(snap_pos, self.vsq_id_w);
+                req.sq_snap = types::pure::age_key(e.v2_sq_snap_pos, self.vsq_id_w);
                 req.sre_id = if e.sre_id >= 0 { e.sre_id as u32 } else { 0 };
                 req.pc = e.pc;
                 req.mb_index = MB_IDX_NONE;
@@ -3201,6 +3317,8 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_commit_loads, &sub.parent, ParT::<NT>::commit_loads_ref());
             bind(&mut b.v2_commit_stores, &sub.parent, ParT::<NT>::commit_stores_ref());
             bind(&mut b.v2_non_spec, &sub.parent, ParT::<NT>::non_spec_inst_ready_ref());
+            bind(&mut b.v2_held_dests, &sub.parent, ParT::<NT>::nc_sc_held_dests_ref());
+            bind(&mut b.v2_dest_rel, &sub.parent, ParT::<NT>::mark_dest_release_pending_ref());
             bind(&mut b.v2_violation_ack, &sub.parent, ParT::<NT>::violation_ack_ref());
             bind(&mut b.v2_dc_load_resp, &sub.parent, ParT::<NT>::dcache_load_resp_ref());
             bind(&mut b.v2_dc_store_resp, &sub.parent, ParT::<NT>::dcache_store_resp_ref());

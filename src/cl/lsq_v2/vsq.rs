@@ -215,7 +215,55 @@ pub struct VsqRetireWalkReq {
     pub retire_ready_pos: u64,
     /// Parent-published `resp_frontier` (monotone extended position, for FENCE).
     pub resp_frontier_pos: u64,
+    /// ROB-head key for the trap/head grant (VSQ §3.2
+    /// #1b/#3); 0 when no head is published.
+    pub rob_head: u32,
+    /// Oldest NSQ-parked sibling position (head-grant
+    /// blocked uop), or `u64::MAX` when none is blocked.
+    pub blocked_pos: u64,
+    /// Parent-published `data_ready` hold position
+    /// (trap-grant data condition, PSQ §3.4).
+    pub data_ready_pos: u64,
 }
+
+/// Barrier hold positions for the Parent frontier fold
+/// (PSQ §3.8): oldest live unmarked entry in each arm,
+/// or `u64::MAX` when the arm holds nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqBarrierHold {
+    /// Oldest barrier entry with `barrier_processed` clear
+    /// (st_addr_ready / visibility hold).
+    pub bp_pos: u64,
+    /// Oldest barrier placeholder with
+    /// `barrier_processed` clear (drain hold).
+    pub placeholder_pos: u64,
+    /// Oldest FENCE placeholder `resp_frontier` has not
+    /// passed (drain / visibility fence arm).
+    pub fence_resp_pos: u64,
+}
+
+/// One NC SC held dest (Parent §3.4 `nc_sc_held_dests`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqHeldDest {
+    pub valid: bool,
+    pub pos: u64,
+    pub dest_phys_reg: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqHeldDests {
+    pub len: usize,
+    pub items: [VsqHeldDest; 4],
+}
+
+pub const VSQ_HELD_DESTS_EMPTY: VsqHeldDests = VsqHeldDests {
+    len: 0,
+    items: [VsqHeldDest {
+        valid: false,
+        pos: 0,
+        dest_phys_reg: 0,
+    }; 4],
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct VsqCancelAfterReq {
@@ -696,6 +744,72 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         self.enq_ptr[tid].wrapping_sub(1)
     }
 
+    /// Barrier hold scan (PSQ §3.8, VSQ §3.6): the Parent
+    /// folds these positions into the published
+    /// st_addr_ready / drain / visibility frontiers.
+    #[callee]
+    pub fn barrier_hold(&self, key: (usize, u64)) -> VsqBarrierHold {
+        let (tid, resp_frontier_pos) = key;
+        let mut hold = VsqBarrierHold {
+            bp_pos: u64::MAX,
+            placeholder_pos: u64::MAX,
+            fence_resp_pos: u64::MAX,
+        };
+        if tid >= NT {
+            return hold;
+        }
+        let pt = self.pt();
+        let mut p = self.dealloc_ptr[tid];
+        while p < self.enq_ptr[tid] {
+            let idx = tid * pt + ((p as usize) % pt);
+            let e = self.entries[idx];
+            if e.allocated && !e.marked && e.barrier {
+                if !e.barrier_processed {
+                    if hold.bp_pos == u64::MAX {
+                        hold.bp_pos = p;
+                    }
+                    if e.ns_ls_elem == 0 && hold.placeholder_pos == u64::MAX {
+                        hold.placeholder_pos = p;
+                    }
+                }
+                if e.is_fence && e.ns_ls_elem == 0 && resp_frontier_pos < p
+                    && hold.fence_resp_pos == u64::MAX
+                {
+                    hold.fence_resp_pos = p;
+                }
+            }
+            p += 1;
+        }
+        hold
+    }
+
+    /// NC SC held-dest list (Parent §3.4): unverdicted
+    /// `sc_verdict_pending` entries and their dest regs,
+    /// oldest first, capped at the batch width.
+    #[callee]
+    pub fn held_dests(&self, tid: usize) -> VsqHeldDests {
+        let mut out = VSQ_HELD_DESTS_EMPTY;
+        if tid >= NT {
+            return out;
+        }
+        let pt = self.pt();
+        let mut p = self.dealloc_ptr[tid];
+        while p < self.enq_ptr[tid] && out.len < 4 {
+            let idx = tid * pt + ((p as usize) % pt);
+            let e = self.entries[idx];
+            if e.allocated && !e.marked && e.sc_verdict_pending {
+                out.items[out.len] = VsqHeldDest {
+                    valid: true,
+                    pos: p,
+                    dest_phys_reg: e.dest_phys_reg,
+                };
+                out.len += 1;
+            }
+            p += 1;
+        }
+        out
+    }
+
     #[callee]
     pub fn entry_read(&self, req: VsqEntryRef) -> VsqEntry {
         assert!(req.tid < NT, "VSQ::entry_read tid out of range");
@@ -1028,6 +1142,122 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     }
                 }
                 i += 1;
+            }
+        }
+
+        // Trap/head grant producer (VSQ §3.2 #1b head
+        // grant, #3 trap grant): scan the retire prefix;
+        // ready siblings below a faulting sibling (trap,
+        // data condition met) or below an NSQ-blocked
+        // sibling of the ROB-head instruction (head) take
+        // canWB early through the same batch apply_grant
+        // feeds. An unprocessed placeholder stops the scan.
+        if self.pending_retire.valid() {
+            let rw = self.pending_retire.peek();
+            let tid = rw.tid;
+            if tid < NT {
+                let mut grant_pos = [0u64; UOP_NUM_MAX];
+                let mut grant_len = 0usize;
+                let mut ph_pos = [0u64; UOP_NUM_MAX];
+                let mut ph_len = 0usize;
+                let mut first_rob = 0u32;
+                let mut last_chunk = 0u8;
+                let mut last_pos = 0u64;
+                let mut stop_pos = u64::MAX;
+                let mut stop_fault = false;
+                let mut stop_chunk = 0u8;
+                let mut stop_rob = 0u32;
+                let mut p = self.retire_ptr[tid];
+                while p < self.enq_ptr[tid] {
+                    let idx = tid * pt + ((p as usize) % pt);
+                    let e = self.entries[idx];
+                    if e.marked {
+                        p += 1;
+                        continue;
+                    }
+                    if e.barrier && e.ns_ls_elem == 0 {
+                        if e.barrier_processed && ph_len < UOP_NUM_MAX {
+                            ph_pos[ph_len] = p;
+                            ph_len += 1;
+                            p += 1;
+                            continue;
+                        }
+                        stop_pos = p;
+                        break;
+                    }
+                    let ready = e.allocated
+                        && !e.retired
+                        && e.executed
+                        && !e.fault.valid
+                        && !e.zero_participation
+                        && p < rw.retire_ready_pos;
+                    if ready && grant_len < UOP_NUM_MAX {
+                        if grant_len == 0 {
+                            first_rob = e.rob_idx;
+                        }
+                        last_chunk = e.chunk_idx;
+                        last_pos = p;
+                        grant_pos[grant_len] = p;
+                        grant_len += 1;
+                        p += 1;
+                        continue;
+                    }
+                    stop_pos = p;
+                    stop_fault = e.fault.valid && e.executed;
+                    stop_chunk = e.chunk_idx;
+                    stop_rob = e.rob_idx;
+                    break;
+                }
+                let trap_grant = grant_len > 0
+                    && stop_fault
+                    && stop_chunk > last_chunk
+                    && last_pos < rw.data_ready_pos
+                    && (first_rob == rw.rob_head || stop_rob == rw.rob_head);
+                let head_grant = grant_len > 0
+                    && rw.blocked_pos != u64::MAX
+                    && stop_pos <= rw.blocked_pos
+                    && first_rob == rw.rob_head;
+                if trap_grant || head_grant {
+                    if can_wb_batch.len > 0 && can_wb_batch.tid != tid {
+                        if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
+                            self.staged_can_wb = can_wb_batch;
+                        } else {
+                            assert!(
+                                self.skid_can_wb_len < 4,
+                                "VSQ::set_can_wb skid overflow: canWB batch would be lost"
+                            );
+                            self.skid_can_wb[self.skid_can_wb_len] = can_wb_batch;
+                            self.skid_can_wb_len += 1;
+                        }
+                        can_wb_batch = VSQ_SET_CAN_WB_EMPTY;
+                    }
+                    can_wb_batch.tid = tid;
+                    let mut i = 0usize;
+                    while i < ph_len {
+                        let idx = tid * pt + ((ph_pos[i] as usize) % pt);
+                        self.entries[idx].retired = true;
+                        i += 1;
+                    }
+                    let mut i = 0usize;
+                    while i < grant_len {
+                        let gp = grant_pos[i];
+                        let idx = tid * pt + ((gp as usize) % pt);
+                        self.entries[idx].can_wb = true;
+                        self.entries[idx].retired = true;
+                        if can_wb_batch.len < VSQ_CAN_WB_MAX {
+                            can_wb_batch.vsq_ids[can_wb_batch.len] =
+                                types::pure::age_key(gp, w);
+                            can_wb_batch.positions[can_wb_batch.len] = gp;
+                            can_wb_batch.len += 1;
+                        }
+                        i += 1;
+                    }
+                    // Advance retire_ptr over granted prefix
+                    // and processed placeholders, skipping marks.
+                    while self.retire_ptr[tid] <= last_pos {
+                        self.retire_ptr[tid] += 1;
+                    }
+                }
             }
         }
 

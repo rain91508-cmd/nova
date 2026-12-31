@@ -34,6 +34,7 @@ use crate::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAllocTlbTxnReq, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut,
     PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFrontiers, PsqFwdQueryItem,
     PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReplaySearchReq,
+    PsqRespPendingOut,
     PsqReplaySearchResp, PsqReserveCreditsReq, PsqReserveItem,
     PsqSetCanWbReq, PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopEntryInfo, PsqUopKey,
     PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY,
@@ -63,7 +64,8 @@ use crate::cl::lsq_v2::store_unit::{
     VstdDeliveredReq, ZeroPartEvent, STA_LANES, VEC_EXEC_STORE_EMPTY,
 };
 use crate::cl::lsq_v2::types::{
-    self, DtlbTranslateReq, DtlbTranslateResult, UopId, VecLsqUop, ASYNC_FAULT_NC_STORE_COMP,
+    self, DtlbTranslateReq, DtlbTranslateResult, UopId, VecLsqUop, ASYNC_FAULT_NC_LR_UNSUPPORTED,
+    ASYNC_FAULT_NC_STORE_COMP,
     CMD_ATOM_W, CMD_ST, DTLB_TRANSLATE_REQ_EMPTY, VEC_LSQ_UOP_EMPTY, VIOL_BREAKER,
     VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
@@ -77,10 +79,11 @@ use crate::cl::lsq_v2::vlq::{
     VLQ_ENQ_ITEM_EMPTY, VLQ_FS_IDX_INVALID, VLQ_MARK_ITEM_EMPTY,
 };
 use crate::cl::lsq_v2::vsq::{
-    VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
-    VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
-    VsqRetireWalkReq, VsqRobLookupResp, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
-    VSQ_EXEC_ITEM_EMPTY, VSQ_EXEC_MAX, VSQ_FAULT_NONE, VSQ_RETIRE_HEADS_MAX,
+    VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp,
+    VsqEnqItem, VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqHeldDests,
+    VsqRedirectCleanReq, VsqRetireWalkReq, VsqRobLookupResp, VsqSetCanWbReq, VsqSetExecutedReq,
+    VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_EXEC_MAX, VSQ_FAULT_NONE,
+    VSQ_HELD_DESTS_EMPTY, VSQ_RETIRE_HEADS_MAX,
 };
 use crate::cl::types::{
     DirectDtlbReq, DirectDtlbResp, FaultInfo, PairedLoadContinuation, PairedLoadPrologue,
@@ -891,6 +894,16 @@ pub struct LsqV2ParentCL<
     pub excl_lr_rob_idx: [u32; NT],
     #[state(default = [false; NT])]
     pub excl_lr_resp_landed: [bool; NT],
+    /// NC LR `sq_snap` age key for the orphan clear
+    /// (Parent W41: landed ∧ drain not before snap).
+    #[state(default = [0; NT])]
+    pub excl_lr_sq_snap: [u32; NT],
+    /// Published NC SC held-dest list per tid (Parent
+    /// §3.4), refreshed in the frontier poll.
+    #[state(default = [VSQ_HELD_DESTS_EMPTY; NT])]
+    pub state_held_dests: [VsqHeldDests; NT],
+    #[state(default = [false; NT])]
+    pub excl_lu_clear_owed: [bool; NT],
 
     #[state(default = [VIOLATION_HOLD_EMPTY; NT])]
     pub state_violation_hold: [ViolationHold; NT],
@@ -1026,6 +1039,24 @@ pub struct LsqV2ParentCL<
     next_nsq_promote: PendingBatch<(usize, usize), 4>,
     #[pending]
     next_ins_store_resv: PendingBatch<(usize, u64), STORE_INSERT_PORTS>,
+    /// AMO STD accept marks (Parent §3.7): (tid, vsq_id).
+    #[pending]
+    next_amo_std_done: PendingBatch<(usize, u32), 4>,
+    /// excl_in_flight producer events (Parent W41):
+    /// set (tid, rob_idx, sq_snap), landed tid, clear tid.
+    #[pending]
+    next_excl_set: PendingBatch<(usize, u32, u32), 4>,
+    #[pending]
+    next_excl_landed: PendingBatch<usize, 4>,
+    #[pending]
+    next_excl_clear: PendingBatch<usize, 4>,
+    /// LoadUnit excl_clear forwards owed next once.
+    #[pending]
+    next_excl_lu_clear: PendingBatch<usize, 4>,
+    #[pending]
+    next_held_dests: Pending<[VsqHeldDests; NT]>,
+    #[pending]
+    next_excl_lu_sent: PendingBatch<usize, 4>,
 
     #[state(default = PSQ_ASYNC_FAULT_EMPTY)]
     staged_async_fault: PsqAsyncFaultOut,
@@ -1154,6 +1185,10 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     fb_psq_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
     #[pending(vis = bypass)]
+    fb_psq_resp_pending: PendingBatch<PsqRespPendingOut, 8>,
+    #[pending(vis = bypass)]
+    pending_dest_rel_mark: PendingBatch<VsqEntryRef, 4>,
+    #[pending(vis = bypass)]
     fb_mb_vrf: PendingBatch<MbVrfWriteBatch, 4>,
     #[pending(vis = bypass)]
     fb_mb_create: PendingBatch<MbCreateVecLoadOut, 4>,
@@ -1232,6 +1267,16 @@ pub struct LsqV2ParentCL<
     pub c_vsq_entry_live: Caller<VsqEntryRef, bool>,
     #[caller]
     pub c_vsq_resp_frontier: Caller<usize, u64>,
+    #[caller]
+    pub c_vsq_resp_set: Caller<VsqEntryRef, ()>,
+    #[caller]
+    pub c_vsq_resp_clr: Caller<VsqEntryRef, ()>,
+    #[caller]
+    pub c_vsq_dest_rel: Caller<VsqEntryRef, ()>,
+    #[caller]
+    pub c_vsq_barrier_hold: Caller<(usize, u64), VsqBarrierHold>,
+    #[caller]
+    pub c_vsq_held_dests: Caller<usize, VsqHeldDests>,
 
     #[caller]
     pub c_ss_check: Caller<SsCheckReq, SsCheckResp>,
@@ -1342,6 +1387,8 @@ pub struct LsqV2ParentCL<
     pub c_psq_uop_info: Caller<(usize, u64), PsqUopEntryInfo>,
     #[caller]
     pub c_psq_replay_search: Caller<PsqReplaySearchReq, PsqReplaySearchResp>,
+    #[caller]
+    pub c_psq_eorn: Caller<(), usize>,
 
     #[caller]
     pub c_mb_alloc: Caller<MbAllocSlotReq, MbAllocSlotResp>,
@@ -1408,6 +1455,8 @@ pub struct LsqV2ParentCL<
     pub c_psq_fwd_query: Caller<PsqForwardQueryReq, ()>,
     #[caller]
     pub c_lu_non_spec: Caller<(usize, u32), ()>,
+    #[caller]
+    pub c_lu_excl_clear: Caller<usize, ()>,
     #[caller]
     pub c_lu_s2_rar: Caller<usize, RarQueryItem>,
     #[caller]
@@ -1672,8 +1721,18 @@ impl<
         // over-capacity insert past the dispatch broadcast is
         // a hard raise there (Parent §3.1 #3).
         let need_fs = need_mb && req.vec_uop.uop_idx == 0;
+        // VLQ insert room (Parent §3.1 #2): the Parent-owned
+        // free shadow less this cycle's pending inserts of
+        // the same tid; a full VLQ NACKs, never overwrites.
+        let mut pending_tid_cnt = 0usize;
+        for pl in self.pending_ins_load.iter() {
+            if pl.tid == req.tid {
+                pending_tid_cnt = pending_tid_cnt.wrapping_add(1);
+            }
+        }
         if self.state_recovery[req.tid]
             || pending_cnt >= LOAD_INSERT_PORTS
+            || self.state_free_lq[req.tid] <= pending_tid_cnt
             || (need_fs && self.state_fs_free_count <= pending_sib0_cnt)
         {
             return ParentInsertLoadResp {
@@ -1702,7 +1761,19 @@ impl<
         // `free_credits` (Parent §0/§3.1 #2). A callee-side
         // gate or parked response could only read a sampled
         // shadow and disagree with admission.
-        if self.state_recovery[req.tid] || pending_cnt >= STORE_INSERT_PORTS {
+        // VSQ insert room (Parent §3.1 #2; NSQ holder room
+        // is the same bound, holder indexed pos % pt): a
+        // full VSQ NACKs, never overwrites a live holder.
+        let mut pending_tid_cnt = 0usize;
+        for ps in self.pending_ins_store.iter() {
+            if ps.tid == req.tid {
+                pending_tid_cnt = pending_tid_cnt.wrapping_add(1);
+            }
+        }
+        if self.state_recovery[req.tid]
+            || pending_cnt >= STORE_INSERT_PORTS
+            || self.state_free_sq[req.tid] <= pending_tid_cnt
+        {
             return ParentInsertStoreResp {
                 accepted: false,
                 vsq_id: 0,
@@ -1908,6 +1979,25 @@ impl<
         self.fb_psq_ncsc.push(r);
     }
     #[callee]
+    pub fn fb_recv_psq_resp_pending(&mut self, r: PsqRespPendingOut) {
+        self.fb_psq_resp_pending.push(r);
+    }
+    /// W47 dest-release mark from Commit (overwriter of an
+    /// NC SC held dest); forwarded to VSQ in the router.
+    #[callee]
+    pub fn mark_dest_release_pending(&mut self, req: VsqEntryRef) {
+        self.pending_dest_rel_mark.push(req);
+    }
+    /// Published NC SC held-dest list (Parent §3.4).
+    #[callee]
+    pub fn nc_sc_held_dests(&self, tid: usize) -> VsqHeldDests {
+        if tid < NT {
+            self.state_held_dests[tid]
+        } else {
+            VSQ_HELD_DESTS_EMPTY
+        }
+    }
+    #[callee]
     pub fn fb_recv_mb_vrf(&mut self, r: MbVrfWriteBatch) {
         self.fb_mb_vrf.push(r);
     }
@@ -2072,6 +2162,37 @@ impl<
 
     #[once]
     pub fn up_route(&mut self) {
+        // excl_in_flight LoadUnit clear forwards owed from
+        // SC Comp / orphan / squash (Parent W41).
+        {
+            let mut et = 0usize;
+            while et < NT {
+                if self.excl_lu_clear_owed[et]
+                    && self.c_lu_excl_clear.try_call(et).is_some()
+                {
+                    self.next_excl_lu_sent.push(et);
+                }
+                et = et.wrapping_add(1);
+            }
+        }
+        // W36/W37 resp_pending producer events PSQ -> VSQ.
+        for rp in self.fb_psq_resp_pending.iter() {
+            if rp.valid {
+                let req = VsqEntryRef {
+                    tid: rp.tid,
+                    pos: rp.vsq_pos,
+                };
+                if rp.set {
+                    let _ = self.c_vsq_resp_set.try_call(req);
+                } else {
+                    let _ = self.c_vsq_resp_clr.try_call(req);
+                }
+            }
+        }
+        // W47 dest-release marks Commit -> VSQ.
+        for dr in self.pending_dest_rel_mark.iter() {
+            let _ = self.c_vsq_dest_rel.try_call(*dr);
+        }
         // Order allocator working copy; committed via Next
         // at the end of this route pass. The effective live
         // set folds this cycle's bridge cut/release edges.
@@ -2693,7 +2814,22 @@ impl<
                     pa_req.order = ord_next[pa_req.tid];
                     ord_next[pa_req.tid] = ord_next[pa_req.tid].wrapping_add(1);
                 }
-                if self.ext_dcache_load_pa.try_call(pa_req).is_some() && pa_req.lrq_allocated {
+                let pa_accepted = self.ext_dcache_load_pa.try_call(pa_req).is_some();
+                if pa_accepted && pa_req.excl && pa_req.tid < NT {
+                    // excl_in_flight set at NC LR post-commit
+                    // read issue (Parent W41); rob/sq_snap from
+                    // the pending record.
+                    let mut pj = 0usize;
+                    while pj < VLQ_SZ {
+                        let rec = self.state_pending_lq[pj];
+                        if rec.valid && rec.tid == pa_req.tid && rec.lq_idx == pa_req.idx as u32 {
+                            self.next_excl_set.push((pa_req.tid, rec.rob_idx, rec.sq_snap));
+                            break;
+                        }
+                        pj = pj.wrapping_add(1);
+                    }
+                }
+                if pa_accepted && pa_req.lrq_allocated {
                     self.acct_dc_issued(&mut acct, pa_req.tid, pa_lrq_idx);
                     let idx = self.acct_find_txn(&acct, pa_req.tid, pa_lrq_idx);
                     if idx < 16 {
@@ -2932,6 +3068,24 @@ impl<
                             }
                         }
                     }
+                    if s3.fire_async_fault
+                        && s3.async_fault_type == ASYNC_FAULT_NC_LR_UNSUPPORTED
+                        && s3.tid < NT
+                    {
+                        // NC LR exok=0: resp landed, excl clears.
+                        self.next_excl_landed.push(s3.tid);
+                        self.next_excl_clear.push(s3.tid);
+                        self.next_excl_lu_clear.push(s3.tid);
+                    }
+                    if s3.completed
+                        && s3.tid < NT
+                        && self.excl_in_flight[s3.tid]
+                        && self.excl_lr_rob_idx[s3.tid] == s3.rob_idx
+                    {
+                        // NC LR exok=1 resp landed; excl stays
+                        // until SC Comp / orphan (Parent W41).
+                        self.next_excl_landed.push(s3.tid);
+                    }
                     if s3.fire_async_fault {
                         let _ = self.ext_async_fault.try_call(PsqAsyncFaultOut {
                             valid: true,
@@ -2954,10 +3108,11 @@ impl<
         let mut dr_f = [0u32; NT];
         let mut dr_dv = [0u32; NT];
         let mut vis_f = [0u32; NT];
-        let mut raw_vis_f = [0u32; NT];
         let mut sq_emp = [true; NT];
         let mut retire_ready_pos = [0u64; NT];
+        let mut data_ready_pos = [0u64; NT];
         let mut resp_frontier_pos = [0u64; NT];
+        let mut held_next = [VSQ_HELD_DESTS_EMPTY; NT];
         let sbuf_empty = self.ext_sbuf_empty.try_call(()).unwrap_or(true);
         let free_credits = self.c_psq_free_credits.call(());
         let mut pub_next = [PUBLISHED_FRONTIERS_EMPTY; NT];
@@ -2969,15 +3124,75 @@ impl<
         let mut ft_i = 0usize;
         while ft_i < NT {
             ld_wb[ft_i] = self.c_vlq_ld_wb.call(ft_i);
-            let pf = self.c_psq_frontiers.call((ft_i, self.state_vsq_enq_ptr[ft_i]));
-            st_ar[ft_i] = pf.st_addr_ready;
-            dr_f[ft_i] = pf.drain;
-            dr_dv[ft_i] = pf.data_ready;
-            vis_f[ft_i] = pf.visibility;
-            raw_vis_f[ft_i] = pf.raw_visibility;
-            sq_emp[ft_i] = pf.sq_empty;
-            retire_ready_pos[ft_i] = pf.retire_ready_pos;
             resp_frontier_pos[ft_i] = self.c_vsq_resp_frontier.call(ft_i);
+            let pf = self.c_psq_frontiers.call((ft_i, self.state_vsq_enq_ptr[ft_i]));
+            // Barrier/placeholder/fence arms fold into the
+            // PSQ prefix folds in position space (PSQ §3.8);
+            // published key is min-1, tip when no holder.
+            let bh = self
+                .c_vsq_barrier_hold
+                .call((ft_i, resp_frontier_pos[ft_i]));
+            held_next[ft_i] = self.c_vsq_held_dests.call(ft_i);
+            let tip = pf.tip_pos;
+            let drain_arm = if bh.placeholder_pos < bh.fence_resp_pos {
+                bh.placeholder_pos
+            } else {
+                bh.fence_resp_pos
+            };
+            let vis_arm = if bh.bp_pos < bh.fence_resp_pos {
+                bh.bp_pos
+            } else {
+                bh.fence_resp_pos
+            };
+            {
+                let h = if bh.bp_pos < pf.st_addr_ready_pos {
+                    bh.bp_pos
+                } else {
+                    pf.st_addr_ready_pos
+                };
+                st_ar[ft_i] = if h >= tip {
+                    types::pure::age_key(tip, self.vsq_id_w)
+                } else {
+                    types::pure::age_key(h.wrapping_sub(1), self.vsq_id_w)
+                };
+                let h = if drain_arm < pf.drain_pos {
+                    drain_arm
+                } else {
+                    pf.drain_pos
+                };
+                dr_f[ft_i] = if h >= tip {
+                    types::pure::age_key(tip, self.vsq_id_w)
+                } else {
+                    types::pure::age_key(h.wrapping_sub(1), self.vsq_id_w)
+                };
+                let h = if vis_arm < pf.visibility_pos {
+                    vis_arm
+                } else {
+                    pf.visibility_pos
+                };
+                vis_f[ft_i] = if h >= tip {
+                    types::pure::age_key(tip, self.vsq_id_w)
+                } else {
+                    types::pure::age_key(h.wrapping_sub(1), self.vsq_id_w)
+                };
+            }
+            dr_dv[ft_i] = pf.data_ready;
+            sq_emp[ft_i] = pf.sq_empty && bh.placeholder_pos == u64::MAX;
+            retire_ready_pos[ft_i] = pf.retire_ready_pos;
+            data_ready_pos[ft_i] = pf.data_ready_pos;
+            // excl orphan clear (Parent W41): resp landed and
+            // drain frontier not before the LR sq_snap.
+            if self.excl_in_flight[ft_i]
+                && self.excl_lr_resp_landed[ft_i]
+                && types::pure::is_not_before(
+                    dr_f[ft_i],
+                    self.excl_lr_sq_snap[ft_i],
+                    self.vsq_id_w,
+                )
+            {
+                self.next_excl_clear.push(ft_i);
+                self.next_excl_lu_clear.push(ft_i);
+            }
             let vsq_free = self.c_vsq_free.call(ft_i);
             let free_sq = if vsq_free < free_credits {
                 vsq_free
@@ -2985,9 +3200,9 @@ impl<
                 free_credits
             };
             pub_next[ft_i] = PublishedFrontiers {
-                st_addr_ready: pf.st_addr_ready,
-                drain: pf.drain,
-                visibility: pf.visibility,
+                st_addr_ready: st_ar[ft_i],
+                drain: dr_f[ft_i],
+                visibility: vis_f[ft_i],
                 retire_ready: types::pure::age_key(
                     pf.retire_ready_pos.wrapping_sub(1),
                     self.vsq_id_w,
@@ -2995,10 +3210,12 @@ impl<
                 data_ready: pf.data_ready,
                 resp_frontier: types::pure::age_key(resp_frontier_pos[ft_i], self.vsq_id_w),
                 psq_cmt_ptr: pf.psq_cmt_ptr,
-                sq_empty: pf.sq_empty,
+                sq_empty: sq_emp[ft_i],
                 free_lq: self.state_free_lq[ft_i],
                 free_sq,
-                has_stores_to_wb: !pf.sq_empty || !sbuf_empty,
+                // bc count form (Parent §3.4): canWB stores
+                // with live PSQ entries, or sbuffer non-empty.
+                has_stores_to_wb: pf.stores_to_wb > 0 || !sbuf_empty,
             };
             bc.free_lq_entries[ft_i] = self.state_free_lq[ft_i];
             bc.free_sq_entries[ft_i] = free_sq;
@@ -3006,6 +3223,7 @@ impl<
             ft_i = ft_i.wrapping_add(1);
         }
         self.published_next.set(pub_next);
+        self.next_held_dests.set(held_next);
         let _ = self.ext_bc_contribution.try_call(bc);
         // Stale-target liveness masks (LRQ §3.2, RAR
         // §3.3 #4): probe each waiter's target identity,
@@ -3054,7 +3272,7 @@ impl<
             stale_mask: rar_stale,
         });
         let _ = self.c_raw_frontier.try_call(RawFrontierTick {
-            visibility_frontier: raw_vis_f,
+            visibility_frontier: vis_f,
         });
         if rar_rev_len > 0 {
             let _ = self.c_rar_revoke.try_call(RarRevokeReq {
@@ -3079,7 +3297,7 @@ impl<
             let _ = self.c_raw_reg.try_call(RawRegisterReq {
                 len: raw_len,
                 reqs: raw_items,
-                visibility_frontier: raw_vis_f,
+                visibility_frontier: vis_f,
             });
         }
         let _ = self.c_lrq_status.try_call(LrqStatusTick {
@@ -3949,6 +4167,12 @@ impl<
                     amo_is_capture: false,
                     cbo_zero: false,
                 });
+                if !nacked {
+                    // AMO STD accept mark (Parent §3.7): the
+                    // pending record whose amo_sq_phys_idx
+                    // matches takes amo_std_done in commit.
+                    self.next_amo_std_done.push((std.tid, std.vsq_id));
+                }
                 if nacked && form == WD_FORM_PARK && !replay_search_fired {
                     let rsr = self.c_psq_replay_search.call(PsqReplaySearchReq {
                         tid: std.tid,
@@ -3976,7 +4200,7 @@ impl<
             let _ = self.c_lu_non_spec.try_call((*ns_tid, *ns_rob));
             let vq = self.c_vsq_find_rob.call((*ns_tid, *ns_rob));
             if vq.found {
-                if vq.barrier && vq.ns_ls_elem == 0 && !vq.barrier_processed {
+                if vq.barrier && !vq.barrier_processed {
                     let _ = self.c_vsq_barrier_proc.try_call(VsqEntryRef {
                         tid: *ns_tid,
                         pos: vq.pos,
@@ -4103,6 +4327,11 @@ impl<
         // S2: NC SC asynchronous verdict delivery (W42).
         for nc in self.fb_psq_ncsc.iter() {
             if nc.valid {
+                // NC SC Comp clears excl_in_flight (W41).
+                if nc.tid < NT && self.excl_in_flight[nc.tid] {
+                    self.next_excl_clear.push(nc.tid);
+                    self.next_excl_lu_clear.push(nc.tid);
+                }
                 let sc = self.c_vsq_sc_pend.call(nc.tid);
                 if sc.found && sc.pos == nc.vsq_pos {
                     let _ = self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
@@ -4396,20 +4625,43 @@ impl<
         // because the VSQ retire pointer only advances
         // over matching heads.
         {
+            // Presented every cycle: the trap/head grant
+            // (VSQ §3.2 #1b/#3) must fire precisely when
+            // commit is blocked or faulting, with no latched
+            // commit heads. Blocked position is the oldest
+            // NSQ-parked sibling of the tid.
             let mut cw_tid = 0usize;
             while cw_tid < NT {
-                if self.state_cmt_valid[cw_tid] {
-                    let cs = self.state_cmt_heads[cw_tid];
-                    let _ = self.c_vsq_retire.try_call(VsqRetireWalkReq {
-                        tid: cs.tid,
-                        youngest_seqnum: cs.youngest_seqnum,
-                        retire_pos: cs.retire_pos,
-                        rob_head_len: cs.rob_head_len,
-                        rob_heads: cs.rob_heads,
-                        retire_ready_pos: retire_ready_pos[cs.tid],
-                        resp_frontier_pos: resp_frontier_pos[cs.tid],
-                    });
+                let cs = self.state_cmt_heads[cw_tid];
+                let mut blocked_pos = u64::MAX;
+                let mut ni = 0usize;
+                while ni < VSQ_SZ {
+                    let n = self.state_nsq[ni];
+                    if n.valid && n.parked && n.tid == cw_tid && n.vsq_pos < blocked_pos {
+                        blocked_pos = n.vsq_pos;
+                    }
+                    ni = ni.wrapping_add(1);
                 }
+                let _ = self.c_vsq_retire.try_call(VsqRetireWalkReq {
+                    tid: cw_tid,
+                    youngest_seqnum: cs.youngest_seqnum,
+                    retire_pos: if self.state_cmt_valid[cw_tid] {
+                        cs.retire_pos
+                    } else {
+                        0
+                    },
+                    rob_head_len: if self.state_cmt_valid[cw_tid] {
+                        cs.rob_head_len
+                    } else {
+                        0
+                    },
+                    rob_heads: cs.rob_heads,
+                    retire_ready_pos: retire_ready_pos[cw_tid],
+                    resp_frontier_pos: resp_frontier_pos[cw_tid],
+                    rob_head: self.state_rob_head[cw_tid],
+                    blocked_pos,
+                    data_ready_pos: data_ready_pos[cw_tid],
+                });
                 cw_tid += 1;
             }
         }
@@ -4532,6 +4784,11 @@ impl<
         }
 
         let mut avail = self.c_psq_free_credits.call(());
+        // eorn threshold (Parent §3.1 #2, PSQ §3.0):
+        // post-take free credits stay at or above
+        // IORN - eorn, IORN = ORBSize.
+        let eorn = self.c_psq_eorn.call(());
+        let eorn_floor = if eorn < ORB_SZ { ORB_SZ - eorn } else { 0 };
         let mut outstanding = [0usize; NT];
         let mut ot = 0;
         while ot < NT {
@@ -4590,6 +4847,7 @@ impl<
                     && !parked_tid[is.tid]
                     && !self.has_parked_nsq_head(is.tid)
                     && avail >= take
+                    && avail - take >= eorn_floor
                     && !self.has_global_credit_blocked_head(avail)
                     && self.floor_reserve_ok(is.tid, avail - take, outstanding)
                 {
@@ -4661,7 +4919,11 @@ impl<
                     if best_slot < VSQ_SZ {
                         let n = self.state_nsq[best_slot];
                         let need = n.ns_ls_elem as usize;
-                        if need > 0 && avail >= need && self.floor_reserve_ok(t_cand, avail - need, outstanding) {
+                        if need > 0
+                            && avail >= need
+                            && avail - need >= eorn_floor
+                            && self.floor_reserve_ok(t_cand, avail - need, outstanding)
+                        {
                             avail -= need;
                             let mut p_items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
                             p_items[0] = PsqReserveItem {
@@ -4946,6 +5208,52 @@ impl<
             self.boot = false;
         }
 
+        // excl_in_flight producer applies (Parent W41) and
+        // held-dest publication refresh.
+        for (tid, rob_idx, sq_snap) in self.next_excl_set.drain() {
+            if tid < NT {
+                self.excl_in_flight[tid] = true;
+                self.excl_lr_rob_idx[tid] = rob_idx;
+                self.excl_lr_sq_snap[tid] = sq_snap;
+                self.excl_lr_resp_landed[tid] = false;
+            }
+        }
+        for tid in self.next_excl_landed.drain() {
+            if tid < NT {
+                self.excl_lr_resp_landed[tid] = true;
+            }
+        }
+        for tid in self.next_excl_clear.drain() {
+            if tid < NT {
+                self.excl_in_flight[tid] = false;
+                self.excl_lr_resp_landed[tid] = false;
+            }
+        }
+        for tid in self.next_excl_lu_clear.drain() {
+            if tid < NT {
+                self.excl_lu_clear_owed[tid] = true;
+            }
+        }
+        for tid in self.next_excl_lu_sent.drain() {
+            if tid < NT {
+                self.excl_lu_clear_owed[tid] = false;
+            }
+        }
+        if let Some(held) = self.next_held_dests.try_consume() {
+            self.state_held_dests = held;
+        }
+        // AMO STD accept marks (Parent §3.7).
+        for (tid, vsq_id) in self.next_amo_std_done.drain() {
+            let mut pj = 0usize;
+            while pj < VLQ_SZ {
+                let rec = self.state_pending_lq[pj];
+                if rec.valid && rec.tid == tid && rec.amo_sq_phys_idx == vsq_id {
+                    self.state_pending_lq[pj].amo_std_done = true;
+                }
+                pj = pj.wrapping_add(1);
+            }
+        }
+
         // Direct data TLB queue and tracker movement.
         if let Some(d) = self.next_dtlb_delta.try_consume() {
             let mut sent = d.sent;
@@ -5088,6 +5396,19 @@ impl<
             self.state_recovery[sq.tid] = true;
             self.state_fs_idx_latch[sq.tid] = MB_FS_IDX_NONE;
             self.state_fs_base_rob_latch[sq.tid] = 0;
+            if sq.tid < NT && self.excl_in_flight[sq.tid] {
+                let lr_rob = self.excl_lr_rob_idx[sq.tid];
+                let squashed = if sq.include_inst {
+                    types::pure::is_not_before(lr_rob, sq.boundary_rob_idx, self.rob_id_w)
+                } else {
+                    types::pure::is_after(lr_rob, sq.boundary_rob_idx, self.rob_id_w)
+                };
+                if squashed {
+                    self.excl_in_flight[sq.tid] = false;
+                    self.excl_lr_resp_landed[sq.tid] = false;
+                    self.excl_lu_clear_owed[sq.tid] = true;
+                }
+            }
             self.state_redirect_active[sq.tid] = true;
             self.state_redirect_rob_idx[sq.tid] = sq.boundary_rob_idx;
             self.state_redirect_include[sq.tid] = sq.include_inst;
@@ -5459,6 +5780,8 @@ impl<
         for _ in self.fb_psq_reissue_tlb.drain() {}
         for _ in self.fb_psq_def_raw.drain() {}
         for _ in self.fb_psq_ncsc.drain() {}
+        for _ in self.fb_psq_resp_pending.drain() {}
+        for _ in self.pending_dest_rel_mark.drain() {}
         for _ in self.fb_mb_dst_init.drain() {}
         for _ in self.fb_mb_drop.drain() {}
         for _ in self.fb_ss_wakeup.drain() {}
@@ -5499,7 +5822,24 @@ impl<
                 lq_pos: pos,
                 rob_idx: il.rob_idx,
                 uop_idx: il.vec_uop.uop_idx,
-                sq_snap: types::pure::age_key(self.state_vsq_enq_ptr[il.tid], self.vsq_id_w),
+                sq_snap: {
+                    // Pre-own-reserve frontier (Parent §3.7):
+                    // enq tip plus same-cycle older stores;
+                    // own AMO/aq half (equal rob) and younger
+                    // stores excluded. Stored, never recomputed.
+                    let mut older = 0u64;
+                    for ps in self.pending_ins_store.iter() {
+                        if ps.tid == il.tid
+                            && types::pure::is_before(ps.rob_idx, il.rob_idx, self.rob_id_w)
+                        {
+                            older = older.wrapping_add(1);
+                        }
+                    }
+                    types::pure::age_key(
+                        self.state_vsq_enq_ptr[il.tid].wrapping_add(older),
+                        self.vsq_id_w,
+                    )
+                },
                 ss_dep_valid: if ins_i < ins_meta.len { ins_meta.ss_dep_valid[ins_i] } else { false },
                 ss_dep_sq_idx: if ins_i < ins_meta.len { ins_meta.ss_dep_sq_idx[ins_i] } else { 0 },
                 ss_dep_strict: if ins_i < ins_meta.len { ins_meta.ss_dep_strict[ins_i] } else { false },
@@ -6423,6 +6763,13 @@ impl<
             bind(&mut p.c_rar_stale, &rar, LoadQueueRarCL::<RAR_SZ, NT>::stale_target_ref());
             bind(&mut p.c_vsq_entry_live, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::entry_live_ref());
             bind(&mut p.c_vsq_resp_frontier, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::resp_frontier_pos_ref());
+            bind(&mut p.c_vsq_resp_set, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::set_resp_pending_ref());
+            bind(&mut p.c_vsq_resp_clr, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::clear_resp_pending_ref());
+            bind(&mut p.c_vsq_dest_rel, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::mark_dest_release_pending_ref());
+            bind(&mut p.c_vsq_barrier_hold, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::barrier_hold_ref());
+            bind(&mut p.c_vsq_held_dests, &vsq, VirtualStoreQueueCL::<VSQ_SZ, NT>::held_dests_ref());
+            bind(&mut p.c_psq_eorn, &psq, PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::eorn_read_ref());
+            bind(&mut p.c_lu_excl_clear, &load_unit, LoadUnitCL::<NT>::excl_clear_ref());
             bind(&mut p.c_vlq_entry_alloc, &vlq, VirtualLoadQueueCL::<VLQ_SZ, NT>::entry_allocated_ref());
             bind(&mut p.c_lu_non_spec, &load_unit, LoadUnitCL::<NT>::notify_non_spec_head_ref());
             bind(&mut p.c_lu_s2_rar, &load_unit, LoadUnitCL::<NT>::peek_s2_rar_query_ref());
@@ -6541,6 +6888,11 @@ impl<
                 &mut p.out_nc_sc_verdict,
                 &parent,
                 ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_ncsc_ref(),
+            );
+            bind(
+                &mut p.out_resp_pending,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_psq_resp_pending_ref(),
             );
         }
         {

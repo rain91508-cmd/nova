@@ -545,6 +545,9 @@ fn vsq_retire_vs_dealloc_placeholders_zero_part_and_cancel() {
                 rob_heads: heads,
                 retire_ready_pos: 1,
                 resp_frontier_pos: 1,
+                rob_head: 0,
+                blocked_pos: u64::MAX,
+                data_ready_pos: 0,
             })
         }),
         (id_can, &mut || {
@@ -674,6 +677,9 @@ fn vsq_cancel_on_can_wb_entry_panics_i4() {
             rob_heads: heads,
             retire_ready_pos: 1,
             resp_frontier_pos: 0,
+            rob_head: 0,
+            blocked_pos: u64::MAX,
+            data_ready_pos: 0,
         })
     })]);
     // Now pos 0 has canWB = true; attempting to cancel pos 0 must panic (I4).

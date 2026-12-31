@@ -591,6 +591,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                             dest_valid,
                             is_signed: rec.is_signed,
                             is_acquire: rec.is_acquire,
+                            strictly_ordered: rec.is_sc,
                             sq_idx: load_sq_idx,
                             force_virt: rec.force_virt,
                             vec_uop: {

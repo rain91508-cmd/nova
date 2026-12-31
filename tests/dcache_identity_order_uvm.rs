@@ -39,7 +39,7 @@ use nova::cl::lsq_v2::types::{
     VEC_LSQ_UOP_EMPTY,
 };
 use nova::cl::params::MAX_DEST_REGS;
-use nova::cl::lsq_v2::vsq::{VsqEntry, VsqEntryRef, VSQ_ENTRY_EMPTY};
+use nova::cl::lsq_v2::vsq::{VsqEntry, VsqEntryRef, VsqHeldDests, VSQ_ENTRY_EMPTY, VSQ_HELD_DESTS_EMPTY};
 use nova::cl::pl2_cache::{OrderDone, OrderReq};
 use nova::cl::types::{
     CacheCtrlAck, DirectDtlbReq, DirectDtlbResp, EvictNotify, L1DPL2LoadReq, L1DPL2LoadResp,
@@ -255,6 +255,8 @@ impl StubParentCL {
     #[callee] pub fn sink_cmt_loads(&mut self, _r: ParentCommitLoadsReq) {}
     #[callee] pub fn sink_cmt_stores(&mut self, _r: ParentCommitStoresReq) {}
     #[callee] pub fn sink_non_spec(&mut self, _r: (usize, u32)) {}
+    #[callee] pub fn held_dests(&mut self, _tid: usize) -> VsqHeldDests { VSQ_HELD_DESTS_EMPTY }
+    #[callee] pub fn dest_rel(&mut self, _r: VsqEntryRef) {}
     #[callee] pub fn sink_dc_load_resp(&mut self, _r: LoadPaResp) {}
     #[callee] pub fn sink_dc_store_resp(&mut self, _r: PsqDcacheRespIn) {}
     #[callee] pub fn sink_dtlb_resp(&mut self, _r: DtlbTranslateResult) {}
@@ -328,6 +330,8 @@ impl AdapterRig {
             bind(&mut d.v2_commit_loads, &stub, StubParentCL::sink_cmt_loads_ref());
             bind(&mut d.v2_commit_stores, &stub, StubParentCL::sink_cmt_stores_ref());
             bind(&mut d.v2_non_spec, &stub, StubParentCL::sink_non_spec_ref());
+            bind(&mut d.v2_held_dests, &stub, StubParentCL::held_dests_ref());
+            bind(&mut d.v2_dest_rel, &stub, StubParentCL::dest_rel_ref());
             bind(&mut d.v2_violation_ack, &stub, StubParentCL::sink_usize_ref());
             bind(&mut d.v2_dc_load_resp, &stub, StubParentCL::sink_dc_load_resp_ref());
             bind(&mut d.v2_dc_store_resp, &stub, StubParentCL::sink_dc_store_resp_ref());
