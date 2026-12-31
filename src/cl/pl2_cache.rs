@@ -6200,6 +6200,52 @@ impl<
                 }
             }
         }
+        // Rank-1 snoop completion capture (spec 2.2/5.3): a
+        // slot whose acknowledgments have latched still needs
+        // its tag/data capture grant in the snoop phase below
+        // before presence clears and the slot frees. Claim it
+        // here, ahead of every aged/rank-3 claim: the aged
+        // fill install and the hint capture waiting on that
+        // install both name the same tag subbank, and either
+        // claim renewed every cycle starves the withdrawal
+        // completion its own progress waits for (presence
+        // never clears, the install never lands, the hint
+        // never captures). Claims run in acceptance order; a
+        // loser retries next cycle with acks latched. The
+        // snoop phase peek coalesces with this same-line
+        // grant, so the capture completes this cycle.
+        {
+            let mut claimed_done = [false; PL2_SNOOP_SLOTS];
+            let mut round = 0usize;
+            while round < PL2_SNOOP_SLOTS {
+                let mut pick: Option<usize> = None;
+                let mut si2 = 0usize;
+                while si2 < PL2_SNOOP_SLOTS {
+                    if !claimed_done[si2]
+                        && snoops[si2].valid
+                        && snoops[si2].stage == SNOOP_STAGE_WAIT_ACK
+                        && snoops[si2].ack_i
+                        && snoops[si2].ack_d
+                    {
+                        let better = match pick {
+                            None => true,
+                            Some(b) => snoops[si2].seq < snoops[b].seq,
+                        };
+                        if better {
+                            pick = Some(si2);
+                        }
+                    }
+                    si2 += 1;
+                }
+                let sidx2 = match pick {
+                    Some(v) => v,
+                    None => break,
+                };
+                claimed_done[sidx2] = true;
+                round += 1;
+                let _ = self.sched_fresh_claim(&mut sched, snoops[sidx2].line_addr, 0xF);
+            }
+        }
         // Prerequisite work on a subbank (a held drain that
         // must merge, a live permission upgrade that must
         // retire) keeps its grant path: an aged claim must

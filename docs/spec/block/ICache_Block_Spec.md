@@ -258,6 +258,11 @@ a data response.
 
 A memory fetch always moves one whole line. The fetch names the
 physical line address. The response names its miss entry.
+The neighbour names the request port `ic_mem_req` and the
+response port `ic_mem_resp`. The neighbour names the prefetch
+push port `ic_prefetch_push`. The push carries the physical
+line, the line data and the flush epoch. ICache cancels
+publication of a pushed line across a flush.
 
 | Signal | Width | Meaning |
 |---|---|---|

@@ -71,7 +71,7 @@ re-derivation.
 |---|---|---|---|---|---|
 | B1 | B | open | none | Frontend default-path | H1, H2+F4+F5 release walk, F3/F11/MM16 resolve training, F6–F14, F30–F42 residue |
 | B2 | B | open | none | LSQ bridge | H4, H6–H8+H10 fault/completion/retry cluster, H11 StoreSet wiring, H12 backward bus, H13, H15/H17/H18/H20, MM3/MM5/MM18 residue, medium/low residue |
-| B3 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Caches | Strict census 8 covered / 72 partial / 2 not integrated of 82 subsections; paired VIPT composed enable pushed 609388b, composed geometry to spec pushed f007ed6, legacy probe trio deleted and snoop evict_notify, CHI issue paths, identity/order completion (cflow_hint namespace residue), structural fidelity, block random contention/fairness pushed f98744c, CHI platform binding committed locally 0897d96, maintenance-port serialization and stored READY/REPLAY phases landed uncommitted (landing_2026-12-31-dcache-maint-serial-txn-phases.md), no composed concurrent random; neighbour rows L1D-1/L1D-2/PL2-1 to PL2-6 narrowed; F14/F15 in B7 |
+| B3 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Caches | Strict census 8 covered / 72 partial / 2 not integrated of 82 subsections (recount owed); paired VIPT, geometry, legacy removal, CHI issue/platform, identity/order, structural fidelity, block random, maintenance serialization and stored phases landed; no composed concurrent random; neighbour rows L1D-1/L1D-2/PL2-1 to PL2-6 reconciled 2026-12-31, all open with exact residue; F14/F15 in B7 |
 | B4 | B | open | none | MMU | H24, H25 to spec intent, mmu F6/F7/F10–F13; audit M1/M2/M9/M19/M20 semi-auto-ruled 2026-12-29 (spec stands), see adjudication_2026-12-29-mmu-tlb-rulings.md |
 | B5 | B | open | none | Commit | MM2 residue, MM14, MM15 residue, icache F4/F5/F8/F9 |
 | B6 | B | open | none | Misc | MM21 dead constant, MM25 registry, stale core signature defaults, README status staleness |
@@ -138,8 +138,8 @@ A5 and A6 are ruled.
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
-| L1D-1 | B | open | landing_2026-12-31-paired-vipt-composed-enable.md | Paired load interface | Composed direct DTLB lane landed and pushed 609388b; MMU paired contract closed 2026-12-31 (MMU §3.8, audit gap 3); residue: LSQ/Parent/LoadUnit/injection spec conformance; paired echo/wakeup tables incl. composed wakeup-hold timing |
-| L1D-2 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Cache hierarchy | CacheCtrl spec; MMU/bridge conformance; 1RW completeness; PL2 aging; fill deferral bound; analytic FO4; legacy forms until cutover |
+| L1D-1 | B | open | landing_2026-12-31-paired-vipt-composed-enable.md | Paired load interface | Composed direct DTLB lane and MMU paired contract (MMU section 3.8) closed; residue: LSQ Block/Parent/LoadUnit paired payload, accounting and wakeup tables (blind pop, C3 status correction, PL2 hint pop, composed registration and wakeup-hold timing), paired echo set/clear table, cflow_hint namespace collision (first-pass/split/vector vs paired LRQ slot; LRQ allocation or spec amendment ruling), injection counter scope |
+| L1D-2 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Cache hierarchy | Legacy forms, PL2 aging mechanism closed; residue: CacheCtrl block spec (release FIFO, command fan-out/ack aggregation, destructive-op mapping, space payloads); bridge registration/wakeup-hold conformance text and dead paired sink removal; tag-replica fill-publication write vs same-cycle read 1RW arbitration (data-bank and PL2 1RW zero under directed and block-random contention); analytic aging/fill-deferral bound; analytic FO4 re-estimate for structural, maintenance-queue, CHI-issue and identity/order logic (synthesis in PL2-6) |
 
 ## PL2 integration
 
@@ -147,12 +147,12 @@ These items extend L1D-1 and L1D-2. A5 and A6 are ruled. Rows below carry exact 
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
-| PL2-1 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | PA and result timing | Composed paired C1/C3 evidence landed uncommitted; absolute C9/C10-C11; neighbour hint/keep-cancel tables; vector lead |
-| PL2-2 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Inclusive peers | ICache neighbour naming; LSQ release text; CacheCtrl/RAR/StoreUnit conformance; composed concurrent random |
-| PL2-3 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Walks and prefetch | MMU refused A/D + D-bit contract and seam acceptance; I/D prefetcher engine |
-| PL2-4 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Uncached ordering | Order positions tid>=4 and paired demand; PMA classification; neighbour order text; async-fault IRQ |
-| PL2-5 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | RN-F integration | Platform CHI binding and bound profile widths landed uncommitted (landing_2026-12-31-dcache-chi-platform-binding.md); 128-slot wire table and config caps landed earlier; demand-stash HOL and parity-fixture evidence remain |
-| PL2-6 | B | open | audit_2026-12-30-dcache-l1-strict-census.md | Timing and implementation | Synthesis FO4; spec-geometry scheduler arrays; hint-behind-hint re-arbitration; fanout/CAM/route/buffer measurement |
+| PL2-1 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | PA and result timing | Block C1 offer/C3 resolve evidence landed; core-composed offer/resolve tap, absolute C9/C10-C11 edges, neighbour hint/keep-cancel tables and vector lead (deviation series-2) remain |
+| PL2-2 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Inclusive peers | ICache memory/prefetch-push naming reconciled 2026-12-31; CacheCtrl spec absent, LSQ release producer text stale (deviation series-2), composed concurrent random for snoop progress remain; block random landed |
+| PL2-3 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Walks and prefetch | MMU refused A/D and D-bit contract text present; MMU-PL2 seam acceptance and I/D prefetcher engine (platform-sourced today) remain; pl2_service_uvm prefetch promotion timeout fixed (landing_2026-12-31-dcache-prefetch-promotion-fix.md) |
+| PL2-4 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Uncached ordering | Order positions tid>=4, paired demand and PMA classification closed; LSQ neighbour order-allocator text; async-fault IRQ handler clear and hart attribution (platform) |
+| PL2-5 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | RN-F integration | Platform CHI binding, bound profile widths and 128-slot wire table closed; demand-stash head-of-line bypass or accepted-bound ruling; L1D config caps above spec defaults widen or state in spec; parity-fixture acceptance criteria and evidence |
+| PL2-6 | B | open | audit_2026-12-31-dcache-neighbour-reconciliation.md | Timing and implementation | Spec-geometry scheduler arrays and hint-behind-hint re-arbitration closed; synthesis FO4 evidence; fanout, CAM, return-route and buffer-pressure measurement |
 
 ## Two-taken frontend
 
