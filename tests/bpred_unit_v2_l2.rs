@@ -142,7 +142,10 @@ fn build_rig(sim: &mut Sim) -> MultiCycleRig {
         bind(&mut p.cpred_l2_chkpt_alloc[0], &gsh_l2, GshL2T::chkpt_alloc_ref());
         bind(&mut p.cpred_l2_squash_to[0], &gsh_l2, GshL2T::squash_to_req_ref());
         bind(&mut p.cpred_l2_release_head[0], &gsh_l2, GshL2T::release_head_req_ref());
-        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+        bind(&mut p.ras_forward_return[0], &ras, RasT::forward_return_ref());
+        bind(&mut p.ras_enqueue_pending[0], &ras, RasT::enqueue_pending_effect_ref());
+        bind(&mut p.ras_finalize_pending[0], &ras, RasT::finalize_pending_effect_ref());
+        bind(&mut p.ras_cancel_pending[0], &ras, RasT::cancel_pending_from_ref());
         bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::peek_lookup_ref());
     }
 
@@ -422,7 +425,10 @@ fn multi_cycle_bimodal_l1_l2_mismatch_repairs_and_finalizes() {
         bind(&mut p.cpred_l2_chkpt_alloc[0], &bim_l2, BimL2T::chkpt_alloc_ref());
         bind(&mut p.cpred_l2_squash_to[0], &bim_l2, BimL2T::squash_to_req_ref());
         bind(&mut p.cpred_l2_release_head[0], &bim_l2, BimL2T::release_head_req_ref());
-        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+        bind(&mut p.ras_forward_return[0], &ras, RasT::forward_return_ref());
+        bind(&mut p.ras_enqueue_pending[0], &ras, RasT::enqueue_pending_effect_ref());
+        bind(&mut p.ras_finalize_pending[0], &ras, RasT::finalize_pending_effect_ref());
+        bind(&mut p.ras_cancel_pending[0], &ras, RasT::cancel_pending_from_ref());
         bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::peek_lookup_ref());
     }
 
@@ -583,7 +589,10 @@ fn multi_cycle_tage_l2_latency4_mismatch_repairs_and_finalizes() {
         bind(&mut p.tage_squash_path[0], &tage_l2, TageT::squash_path_req_ref());
         bind(&mut p.tage_checkpoint_image[0], &tage_l2, TageT::checkpoint_image_req_ref());
         bind(&mut p.tage_train_resolve[0], &tage_l2, TageT::train_resolve_req_ref());
-        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+        bind(&mut p.ras_forward_return[0], &ras, RasT::forward_return_ref());
+        bind(&mut p.ras_enqueue_pending[0], &ras, RasT::enqueue_pending_effect_ref());
+        bind(&mut p.ras_finalize_pending[0], &ras, RasT::finalize_pending_effect_ref());
+        bind(&mut p.ras_cancel_pending[0], &ras, RasT::cancel_pending_from_ref());
         bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::peek_lookup_ref());
     }
 
@@ -740,7 +749,10 @@ fn multi_cycle_ipred_defers_checkpoint_alloc_from_stage1_to_finalize() {
         bind(&mut p.cpred_l2_chkpt_alloc[0], &gsh_l2, GshL2T::chkpt_alloc_ref());
         bind(&mut p.cpred_l2_squash_to[0], &gsh_l2, GshL2T::squash_to_req_ref());
         bind(&mut p.cpred_l2_release_head[0], &gsh_l2, GshL2T::release_head_req_ref());
-        bind(&mut p.ras_peek_tos[0], &ras, RasT::peek_tos_ref());
+        bind(&mut p.ras_forward_return[0], &ras, RasT::forward_return_ref());
+        bind(&mut p.ras_enqueue_pending[0], &ras, RasT::enqueue_pending_effect_ref());
+        bind(&mut p.ras_finalize_pending[0], &ras, RasT::finalize_pending_effect_ref());
+        bind(&mut p.ras_cancel_pending[0], &ras, RasT::cancel_pending_from_ref());
         bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::peek_lookup_ref());
     }
 

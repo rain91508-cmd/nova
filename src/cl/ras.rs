@@ -165,7 +165,7 @@ pub struct RAS<
     // Same-cycle push -> pop visibility via `vis = bypass` on `push_batch`.
     #[pending(vis = bypass)]
     push_batch: PendingBatch<RasPushOp, MAX_STACK_WRITES>,
-    #[pending]
+    #[pending(vis = bypass)]
     pop_batch: PendingBatch<RasPopOp, MAX_STACK_WRITES>,
     #[pending]
     pending_squash: Pending<RASSquashToReq>,
@@ -178,7 +178,7 @@ pub struct RAS<
     #[pending(vis = bypass)]
     pending_fin_effect: PendingBatch<RasPendingFinalizeReq, 2>,
     #[pending(vis = bypass)]
-    pending_cancel_effect: Pending<RasPendingCancelReq>,
+    pending_cancel_effect: PendingBatch<RasPendingCancelReq, 4>,
 }
 
 impl<
@@ -251,11 +251,45 @@ impl<
     #[callee(vis = bypass)]
     pub fn forward_return(&mut self, tid: usize) -> RasForwardResp {
         let t = tid % NUM_THREADS;
-        // 1. Check youngest live pending effect in token order.
-        if self.pend_count[t] > 0 {
+        // Compute effective pending queue after same-cycle cancels and finalizations.
+        let mut eff_head = self.pend_head[t];
+        let mut eff_count = self.pend_count[t];
+        for c in self.pending_cancel_effect.as_slice() {
+            if c.tid % NUM_THREADS == t && eff_count > 0 {
+                if !c.token.valid {
+                    eff_count = 0;
+                } else {
+                    let mut found_rel: Option<usize> = None;
+                    let mut i = 0usize;
+                    while i < eff_count {
+                        let pos = (eff_head.wrapping_add(i)) % MAX_PENDING_RAS;
+                        if self.pend_ring[t][pos].valid && self.pend_ring[t][pos].token == c.token {
+                            found_rel = Some(i);
+                            break;
+                        }
+                        i = i.wrapping_add(1);
+                    }
+                    if let Some(rel) = found_rel {
+                        eff_count = if c.inclusive { rel } else { rel.wrapping_add(1) };
+                    }
+                }
+            }
+        }
+        for fin in self.pending_fin_effect.as_slice() {
+            if fin.tid % NUM_THREADS == t && eff_count > 0 {
+                if self.pend_ring[t][eff_head].valid
+                    && self.pend_ring[t][eff_head].token == fin.token
+                {
+                    eff_head = (eff_head.wrapping_add(1)) % MAX_PENDING_RAS;
+                    eff_count = eff_count.wrapping_sub(1);
+                }
+            }
+        }
+
+        // 1. Check youngest remaining live pending effect in token order.
+        if eff_count > 0 {
             let youngest_pos =
-                (self.pend_head[t].wrapping_add(self.pend_count[t].wrapping_sub(1)))
-                    % MAX_PENDING_RAS;
+                (eff_head.wrapping_add(eff_count.wrapping_sub(1))) % MAX_PENDING_RAS;
             let eff = self.pend_ring[t][youngest_pos];
             if eff.valid {
                 match eff.kind {
@@ -283,31 +317,37 @@ impl<
             }
         }
 
-        // 2. Check same-cycle finalizing push in `push_batch` (newest matching tid wins).
-        let mut same_cyc_addr: Option<u64> = None;
+        // 2. Compute effective stack top after same-cycle pushes & pops.
+        let mut cur_tos = self.tos[t];
+        let mut cur_used = self.used[t];
         for op in self.push_batch.as_slice() {
             if op.tid == t {
-                same_cyc_addr = Some(op.addr);
+                cur_tos = op.new_tos;
+                cur_used = op.new_used;
             }
         }
-        if let Some(addr) = same_cyc_addr {
-            return RasForwardResp {
+        for op in self.pop_batch.as_slice() {
+            if op.tid == t {
+                cur_tos = op.new_tos;
+                cur_used = cur_used.saturating_sub(1);
+            }
+        }
+
+        if cur_used > 0 {
+            let pop_idx = (cur_tos.wrapping_add(DEPTH).wrapping_sub(1)) % DEPTH;
+            let mut addr = self.stack[t][pop_idx];
+            let mut from_push = false;
+            for op in self.push_batch.as_slice() {
+                if op.tid == t && op.pre_tos == pop_idx {
+                    addr = op.addr;
+                    from_push = true;
+                }
+            }
+            RasForwardResp {
                 target: addr,
                 valid: true,
                 hold_unresolved: false,
-                forwarded: true,
-                empty: false,
-            };
-        }
-
-        // 3. Fall back to registered stack top (`peek_tos`).
-        if self.used[t] > 0 {
-            let pop_idx = (self.tos[t] + DEPTH - 1) % DEPTH;
-            RasForwardResp {
-                target: self.stack[t][pop_idx],
-                valid: true,
-                hold_unresolved: false,
-                forwarded: false,
+                forwarded: from_push,
                 empty: false,
             }
         } else {
@@ -338,7 +378,7 @@ impl<
     /// Cancel pending RAS effects from `req.token` (inclusive for retry, exclusive for override).
     #[callee(vis = bypass)]
     pub fn cancel_pending_from(&mut self, req: RasPendingCancelReq) {
-        self.pending_cancel_effect.set(req);
+        self.pending_cancel_effect.push(req);
     }
 
     #[callee]
@@ -700,28 +740,39 @@ impl<
         }
 
         // 5. Early-mode pending RAS effect lifecycle: cancel -> finalize -> enqueue.
-        if let Some(c) = self.pending_cancel_effect.try_consume() {
+        for c in self.pending_cancel_effect.drain() {
             let t = c.tid % NUM_THREADS;
             if !squashed_tid[t] && self.pend_count[t] > 0 {
-                let mut found_rel: Option<usize> = None;
-                let mut i = 0usize;
-                while i < self.pend_count[t] {
-                    let pos = (self.pend_head[t].wrapping_add(i)) % MAX_PENDING_RAS;
-                    if self.pend_ring[t][pos].valid && self.pend_ring[t][pos].token == c.token {
-                        found_rel = Some(i);
-                        break;
+                if !c.token.valid {
+                    // Invalid token clears all pending RAS effects for this thread (retry/void).
+                    let mut k = 0usize;
+                    while k < MAX_PENDING_RAS {
+                        self.pend_ring[t][k] = RAS_PENDING_EFFECT_EMPTY;
+                        k = k.wrapping_add(1);
                     }
-                    i = i.wrapping_add(1);
-                }
-                if let Some(rel) = found_rel {
-                    let keep = if c.inclusive { rel } else { rel.wrapping_add(1) };
-                    let mut d = keep;
-                    while d < self.pend_count[t] {
-                        let pos = (self.pend_head[t].wrapping_add(d)) % MAX_PENDING_RAS;
-                        self.pend_ring[t][pos] = RAS_PENDING_EFFECT_EMPTY;
-                        d = d.wrapping_add(1);
+                    self.pend_head[t] = 0;
+                    self.pend_count[t] = 0;
+                } else {
+                    let mut found_rel: Option<usize> = None;
+                    let mut i = 0usize;
+                    while i < self.pend_count[t] {
+                        let pos = (self.pend_head[t].wrapping_add(i)) % MAX_PENDING_RAS;
+                        if self.pend_ring[t][pos].valid && self.pend_ring[t][pos].token == c.token {
+                            found_rel = Some(i);
+                            break;
+                        }
+                        i = i.wrapping_add(1);
                     }
-                    self.pend_count[t] = keep;
+                    if let Some(rel) = found_rel {
+                        let keep = if c.inclusive { rel } else { rel.wrapping_add(1) };
+                        let mut d = keep;
+                        while d < self.pend_count[t] {
+                            let pos = (self.pend_head[t].wrapping_add(d)) % MAX_PENDING_RAS;
+                            self.pend_ring[t][pos] = RAS_PENDING_EFFECT_EMPTY;
+                            d = d.wrapping_add(1);
+                        }
+                        self.pend_count[t] = keep;
+                    }
                 }
             }
         }

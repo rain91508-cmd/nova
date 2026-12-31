@@ -17,6 +17,9 @@ use crate::cl::bpred_unit_v2::transport::{
     DueWindow, Provisional, ProvisionalPair, StageOneWindow, TerminalTriple,
 };
 use crate::cl::params::{FT_SIZE, FT_SIZE_SLOTS, MAX_THREADS};
+use crate::cl::ras::{
+    RasForwardResp, RasPendingCancelReq, RasPendingEffect, RasPendingFinalizeReq, RasPendingKind,
+};
 use crate::cl::tage_v2::{
     TageFinalizePathReq, TageSquashPathReq, TageTrainReq, TageTrainResult, TageWindowReq,
     TAGE_NUM_TABLES,
@@ -26,7 +29,7 @@ use crate::cl::types::{
     BTBFixedWindowReq, BTBFixedWindowResp, BTBUpdateReqV2, BTBWindowReq, BTBWindowResp,
     BranchResolve, BranchTrainWork, BranchType, CPredBatchLookupReq, CPredBatchLookupResp,
     CPredChkptAllocReq, CPredFillReqV2, CPredSetGhrReq, CPredSquashToReqV2, CPredTrainReqV2,
-    CPredUpdateHistReqV2, CPredWindowReq, CPredWindowResp, IPredCommitReq, IPredCorrectReq,
+    CPredUpdateHistReqV2, CPredWindowReq, CPredWindowResp, FtToken, FT_TOKEN_EMPTY, IPredCommitReq, IPredCorrectReq,
     IPredLookupReq, IPredLookupResp, IPredSpecUpdateReq, IPredSquashToReq, RASCommitReq,
     RASPopReq, RASPopResp, RASPushReq, RASPushResp, RASSquashToReq, TageCheckpoint,
     TageWindowResult, BPU_PREDICT_FT_RESP_EMPTY, PRED_SIDE_BASE, SQUASH_TYPE_CORRECTIVE,
@@ -717,7 +720,13 @@ pub struct BPredUnitV2CL<
     #[caller]
     pub tage_train_resolve: Vec<Caller<TageTrainReq, TageTrainResult>>,
     #[caller]
-    pub ras_peek_tos: Vec<Caller<usize, Option<u64>>>,
+    pub ras_forward_return: Vec<Caller<usize, RasForwardResp>>,
+    #[caller]
+    pub ras_enqueue_pending: Vec<Caller<RasPendingEffect, ()>>,
+    #[caller]
+    pub ras_finalize_pending: Vec<Caller<RasPendingFinalizeReq, ()>>,
+    #[caller]
+    pub ras_cancel_pending: Vec<Caller<RasPendingCancelReq, ()>>,
     #[caller]
     pub ipred_peek_lookup: Vec<Caller<IPredLookupReq, IPredLookupResp>>,
 
@@ -813,7 +822,10 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                 predictor.cpred_l2_squash_to = vec![Caller::unbound()];
                 predictor.cpred_l2_release_head = vec![Caller::unbound()];
             }
-            predictor.ras_peek_tos = vec![Caller::unbound()];
+            predictor.ras_forward_return = vec![Caller::unbound()];
+            predictor.ras_enqueue_pending = vec![Caller::unbound()];
+            predictor.ras_finalize_pending = vec![Caller::unbound()];
+            predictor.ras_cancel_pending = vec![Caller::unbound()];
             predictor.ipred_peek_lookup = vec![Caller::unbound()];
             if PAIR_ENABLE {
                 predictor.predict_provisional_pair = vec![Caller::unbound()];
@@ -981,6 +993,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
             while vtid < NT {
                 if voided[vtid] {
                     self.l2_transport_void[l2_port].call(vtid);
+                    if self.ras_cancel_pending[l2_port].rdy() {
+                        self.ras_cancel_pending[l2_port].call(RasPendingCancelReq {
+                            tid: vtid,
+                            token: FT_TOKEN_EMPTY,
+                            inclusive: true,
+                        });
+                    }
                     l2_inflight[vtid] = 0;
                     l2_stalled[vtid] = false;
                     any_void = true;
@@ -1376,7 +1395,10 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             } else {
                                 self.cpred_l2_chkpt_alloc[l2_port].rdy()
                             })));
+                    let ras_ready_p =
+                        !(w.terminal_is_call || wb.terminal_is_call) || self.ras_push.rdy();
                     if !pool_ready_p
+                        || !ras_ready_p
                         || !self.btb_fill[l2_port].rdy()
                         || !self.cpred_fill[l2_port].rdy()
                         || (tage_enabled && !self.tage_window_result[l2_port].rdy())
@@ -1443,6 +1465,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 self.tage_retry_path[l2_port].call(());
                             }
                         }
+                        if self.ras_cancel_pending[l2_port].rdy() {
+                            self.ras_cancel_pending[l2_port].call(RasPendingCancelReq {
+                                tid,
+                                token: FT_TOKEN_EMPTY,
+                                inclusive: true,
+                            });
+                        }
                         self.l2_transport_retry[l2_port].call((tid, due.in_flight_id, va.triple));
                         l2_inflight[tid] = 0;
                         l2_stalled[tid] = false;
@@ -1489,7 +1518,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         None => w.sat_bitmap,
                     };
                     let row_idx_a = if need_alloc_a { free_a.unwrap() } else { cur_bb[tid].unwrap() };
-                    let row_a = if need_alloc_a {
+                    let mut row_a = if need_alloc_a {
                         let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: w.history_image }));
                         ckpt_allocs_this_cycle = ckpt_allocs_this_cycle.wrapping_add(1);
                         let l2_ckpt_idx = if tage_enabled {
@@ -1525,6 +1554,29 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             });
                         }
                         cond_a &= cond_a.wrapping_sub(1);
+                    }
+                    if w.terminal_is_call && w.provisional.terminal_idx >= 0 {
+                        let key_a = w
+                            .window_base
+                            .wrapping_add((w.provisional.terminal_idx as u64).wrapping_mul(2));
+                        let pr = self.ras_push.call(RASPushReq {
+                            valid: true,
+                            tid,
+                            return_addr: key_a.wrapping_add(2),
+                        });
+                        row_a.ras_ck = Some(pr.bb_idx);
+                        if self.ras_finalize_pending[l2_port].rdy() {
+                            self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                tid,
+                                token: FtToken {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    slot: due.in_flight_id as u8,
+                                    offset: 0,
+                                    gen: 1,
+                                },
+                            });
+                        }
                     }
                     if need_alloc_a {
                         rows[row_idx_a] = row_a;
@@ -1577,6 +1629,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 self.tage_retry_path[l2_port].call(());
                             }
                         }
+                        if self.ras_cancel_pending[l2_port].rdy() {
+                            self.ras_cancel_pending[l2_port].call(RasPendingCancelReq {
+                                tid,
+                                token: FT_TOKEN_EMPTY,
+                                inclusive: true,
+                            });
+                        }
                         self.l2_transport_finalize_a_retry_b[l2_port]
                             .call((tid, due.in_flight_id, row_idx_a, l2_a_triple, vb.triple));
                         l2_inflight[tid] = 0;
@@ -1597,7 +1656,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         } else {
                             row_idx_a
                         };
-                        let row_b = if need_alloc_b {
+                        let mut row_b = if need_alloc_b {
                             let ckpt_idx = Some(self.cpred_chkpt_alloc.call(CPredChkptAllocReq { ghr: wb.history_image }));
                             ckpt_allocs_this_cycle = ckpt_allocs_this_cycle.wrapping_add(1);
                             let l2_ckpt_idx = if tage_enabled {
@@ -1633,6 +1692,29 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 });
                             }
                             cond_b &= cond_b.wrapping_sub(1);
+                        }
+                        if wb.terminal_is_call && wb.provisional.terminal_idx >= 0 {
+                            let key_b = wb
+                                .window_base
+                                .wrapping_add((wb.provisional.terminal_idx as u64).wrapping_mul(2));
+                            let pr = self.ras_push.call(RASPushReq {
+                                valid: true,
+                                tid,
+                                return_addr: key_b.wrapping_add(2),
+                            });
+                            row_b.ras_ck = Some(pr.bb_idx);
+                            if self.ras_finalize_pending[l2_port].rdy() {
+                                self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                    tid,
+                                    token: FtToken {
+                                        valid: true,
+                                        tid: tid as u8,
+                                        slot: due.in_flight_id as u8,
+                                        offset: 1,
+                                        gen: 1,
+                                    },
+                                });
+                            }
                         }
                         if need_alloc_b {
                             rows[row_idx_b] = row_b;
@@ -1773,6 +1855,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                     if w.terminal_is_return {
                         let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
                         row.ras_ck = Some(pr.bb_idx);
+                        if self.ras_finalize_pending[l2_port].rdy() {
+                            self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                tid,
+                                token: FtToken {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    slot: due.in_flight_id as u8,
+                                    offset: 0,
+                                    gen: 1,
+                                },
+                            });
+                        }
                     } else if w.terminal_is_call && w.provisional.terminal_idx >= 0 {
                         let key = w
                             .window_base
@@ -1783,6 +1877,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             return_addr: key.wrapping_add(2),
                         });
                         row.ras_ck = Some(pr.bb_idx);
+                        if self.ras_finalize_pending[l2_port].rdy() {
+                            self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                tid,
+                                token: FtToken {
+                                    valid: true,
+                                    tid: tid as u8,
+                                    slot: due.in_flight_id as u8,
+                                    offset: 0,
+                                    gen: 1,
+                                },
+                            });
+                        }
                     }
                     if need_ipred_fin {
                         let key = w
@@ -1947,6 +2053,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         if w.terminal_is_return {
                             let pr = self.ras_pop.call(RASPopReq { valid: true, tid });
                             row.ras_ck = Some(pr.bb_idx);
+                            if self.ras_finalize_pending[l2_port].rdy() {
+                                self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                    tid,
+                                    token: FtToken {
+                                        valid: true,
+                                        tid: tid as u8,
+                                        slot: due.in_flight_id as u8,
+                                        offset: 0,
+                                        gen: 1,
+                                    },
+                                });
+                            }
                         } else if w.terminal_is_call && w.provisional.terminal_idx >= 0 {
                             let key = w
                                 .window_base
@@ -1957,6 +2075,18 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 return_addr: key.wrapping_add(2),
                             });
                             row.ras_ck = Some(pr.bb_idx);
+                            if self.ras_finalize_pending[l2_port].rdy() {
+                                self.ras_finalize_pending[l2_port].call(RasPendingFinalizeReq {
+                                    tid,
+                                    token: FtToken {
+                                        valid: true,
+                                        tid: tid as u8,
+                                        slot: due.in_flight_id as u8,
+                                        offset: 0,
+                                        gen: 1,
+                                    },
+                                });
+                            }
                         }
                         if need_ipred_fin {
                             let key = w
@@ -2041,6 +2171,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 self.tage_retry_path[l2_port].call(());
                             }
                         }
+                        if self.ras_cancel_pending[l2_port].rdy() {
+                            self.ras_cancel_pending[l2_port].call(RasPendingCancelReq {
+                                tid,
+                                token: FT_TOKEN_EMPTY,
+                                inclusive: true,
+                            });
+                        }
                         self.l2_transport_retry[l2_port]
                             .call((tid, due.in_flight_id, vet.triple));
                         l2_inflight[tid] = 0;
@@ -2059,7 +2196,12 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                     } else {
                         0
                     };
-                    let saved_tos = self.ras_peek_tos[l2_port].call(tid);
+                    let ras_fwd = self.ras_forward_return[l2_port].call(tid);
+                    let saved_tos = if ras_fwd.valid {
+                        Some(ras_fwd.target)
+                    } else {
+                        None
+                    };
                     let lookup_resp = self
                         .cpred_batch_lookup
                         .call(pure::build_cpred_lookup(req.window_base));
@@ -2173,10 +2315,13 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                             selection.taken_mask,
                             self.ghr_mask,
                         );
+                        let a_is_direct_call = terminal_is_call
+                            && !selected_indirect
+                            && terminal_br_type == BranchType::CallDirect;
                         let can_pair_b = !req.suppress_start
                             && !terminal_is_return
                             && !selected_indirect
-                            && !terminal_is_call;
+                            && (!terminal_is_call || a_is_direct_call);
                         let mut stage1_b_opt: Option<StageOneWindow> = None;
                         if can_pair_b {
                             let start_pc_b = pure::next_window_pc(provisional);
@@ -2196,6 +2341,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 target: None,
                             };
                             let mut b_needs_scalar = false;
+                            let mut b_is_direct_call = false;
                             let mut b_br_type = BranchType::NoBranch;
                             if term_b >= 0 {
                                 let slot_b = term_b as usize;
@@ -2206,7 +2352,15 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                 let is_call_b = rec_b.is_call
                                     || rec_b.br_type == BranchType::CallDirect
                                     || rec_b.br_type == BranchType::CallIndirect;
-                                if is_ret_b || is_ind_b || is_call_b {
+                                let is_direct_call_b = is_call_b
+                                    && !is_ind_b
+                                    && rec_b.br_type == BranchType::CallDirect;
+                                // FE-3 / RAS §4.1a: allow one direct call in either A or B;
+                                // serialize two calls, returns, indirects, and indirect calls.
+                                if is_ret_b
+                                    || is_ind_b
+                                    || (is_call_b && (!is_direct_call_b || a_is_direct_call))
+                                {
                                     b_needs_scalar = true;
                                 } else if crate::cl::btb_bank_v2::pure::wants_slot(
                                     rec_b.br_type,
@@ -2219,6 +2373,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                         end_pc: key_b.wrapping_add(2),
                                         target: Some(rec_b.target),
                                     };
+                                    b_is_direct_call = is_direct_call_b;
                                     b_br_type = rec_b.br_type;
                                 }
                             }
@@ -2251,7 +2406,7 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                                     conditional_mask: selection_b.conditional_mask,
                                     taken_mask: selection_b.taken_mask,
                                     sat_bitmap: selection_b.sat_bitmap,
-                                    terminal_is_call: false,
+                                    terminal_is_call: b_is_direct_call,
                                     terminal_is_return: false,
                                     terminal_br_type: b_br_type,
                                     l2_window: l2_win_b,
@@ -2278,6 +2433,47 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         let prov_pair = self.l2_transport_accept_pair[l2_port].call((stage1, stage1_b_opt));
                         if !voided[tid] && !retried[tid] {
                             l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
+                            if (terminal_is_call || terminal_is_return)
+                                && self.ras_enqueue_pending[l2_port].rdy()
+                            {
+                                let kind_a = if terminal_is_return {
+                                    RasPendingKind::Return
+                                } else if selected_indirect || terminal_br_type != BranchType::CallDirect {
+                                    RasPendingKind::IndirectCall
+                                } else {
+                                    RasPendingKind::DirectCall
+                                };
+                                self.ras_enqueue_pending[l2_port].call(RasPendingEffect {
+                                    valid: true,
+                                    tid,
+                                    token: FtToken {
+                                        valid: true,
+                                        tid: tid as u8,
+                                        slot: prov_pair.a.in_flight_id as u8,
+                                        offset: 0,
+                                        gen: 1,
+                                    },
+                                    kind: kind_a,
+                                    return_addr: provisional.end_pc,
+                                });
+                            }
+                            if let Some(sb) = stage1_b_opt {
+                                if sb.terminal_is_call && self.ras_enqueue_pending[l2_port].rdy() {
+                                    self.ras_enqueue_pending[l2_port].call(RasPendingEffect {
+                                        valid: true,
+                                        tid,
+                                        token: FtToken {
+                                            valid: true,
+                                            tid: tid as u8,
+                                            slot: prov_pair.a.in_flight_id as u8,
+                                            offset: 1,
+                                            gen: 1,
+                                        },
+                                        kind: RasPendingKind::DirectCall,
+                                        return_addr: sb.provisional.end_pc,
+                                    });
+                                }
+                            }
                         }
                         self.predict_provisional_pair[l2_port].call((tid, prov_pair));
                     } else {
@@ -2293,6 +2489,30 @@ impl<const HIST_DEPTH: usize, const NT: usize, const GHR_WIDTH: u32, const PAIR_
                         let prov = self.l2_transport_accept[l2_port].call(stage1);
                         if !voided[tid] && !retried[tid] {
                             l2_inflight[tid] = l2_inflight[tid].wrapping_add(1);
+                            if (terminal_is_call || terminal_is_return)
+                                && self.ras_enqueue_pending[l2_port].rdy()
+                            {
+                                let kind_a = if terminal_is_return {
+                                    RasPendingKind::Return
+                                } else if selected_indirect || terminal_br_type != BranchType::CallDirect {
+                                    RasPendingKind::IndirectCall
+                                } else {
+                                    RasPendingKind::DirectCall
+                                };
+                                self.ras_enqueue_pending[l2_port].call(RasPendingEffect {
+                                    valid: true,
+                                    tid,
+                                    token: FtToken {
+                                        valid: true,
+                                        tid: tid as u8,
+                                        slot: prov.in_flight_id as u8,
+                                        offset: 0,
+                                        gen: 1,
+                                    },
+                                    kind: kind_a,
+                                    return_addr: provisional.end_pc,
+                                });
+                            }
                         }
                         self.predict_provisional[l2_port].call((tid, prov));
                     }

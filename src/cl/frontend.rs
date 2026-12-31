@@ -711,7 +711,10 @@ impl<
                 bind(&mut p.btb_l2_window_req[0], bl2, BtbL2T::<64>::window_req_ref());
                 bind(&mut p.btb_l2_update[0], bl2, BtbL2T::<64>::update_req_ref());
                 bind(&mut p.btb_l2_flush[0], bl2, BtbL2T::<64>::flush_req_ref());
-                bind(&mut p.ras_peek_tos[0], &ras, RasT::<HIST_DEPTH, NT>::peek_tos_ref());
+                bind(&mut p.ras_forward_return[0], &ras, RasT::<HIST_DEPTH, NT>::forward_return_ref());
+                bind(&mut p.ras_enqueue_pending[0], &ras, RasT::<HIST_DEPTH, NT>::enqueue_pending_effect_ref());
+                bind(&mut p.ras_finalize_pending[0], &ras, RasT::<HIST_DEPTH, NT>::finalize_pending_effect_ref());
+                bind(&mut p.ras_cancel_pending[0], &ras, RasT::<HIST_DEPTH, NT>::cancel_pending_from_ref());
                 bind(&mut p.ipred_peek_lookup[0], &ipred, IpredT::<NT, HIST_DEPTH>::peek_lookup_ref());
                 if PAIR_ENABLE {
                     bind(&mut p.predict_provisional_pair[0], &bac, BacT::<NT, PAIR_ENABLE>::predict_provisional_pair_in_ref());

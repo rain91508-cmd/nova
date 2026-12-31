@@ -157,16 +157,16 @@ These items extend L1D-1 and L1D-2. A5 and A6 remain open for the earlier implem
 ## Two-taken frontend
 
 The [approved architecture](records/landing_2026-12-29-fe-1-fe-5-frontend.md)
-is in the consolidated specs. On `main` (`9c47e84`), Cutovers 1–6 wired
-FE-1, FE-2, and FE-5 live into `O3Core` under `sail-0.16` cosim; FE-3
-and parts of FE-4 remain open in closure slices `C7` and `C8` of the
+is in the consolidated specs. On `main`, Cutovers 1–6 and closure slice `C7`
+wired FE-1, FE-2, FE-3, and FE-5 live into `O3Core` under `sail-0.16` cosim;
+parts of FE-4 remain open in closure slice `C8` of the
 [implementation plan](plans/2026-12-30-paired-frontend-trace-implementation.md).
 
 | id | class | state | closing record | batch | issues |
 |---|---|---|---|---|---|
 | FE-1 | B | landed (live in `O3Core`) | landing_2026-12-30-paired-frontend-trace-cutovers.md | Fetch, FTQ, ICache and MMU | Implemented and wired live in `O3Core`/`O3Cpu`: 2-lane `FetchCL`, 4-bank `ICacheV2CL` (8-entry TWB, 40-entry resp ring), 2-lane `ITLB`/`MMUCL`. Verified via `fe1_slice1..3`, `icache_uvm`, and Sail cosim (`bare_metal` & `cachehier`). |
 | FE-2 | B | landed (live in `O3Core`) | landing_2026-12-30-paired-frontend-trace-cutovers.md | BAC, BPU, FTQ and Fetch | Implemented and wired live in multi-cycle `BACV2`, `FTQ` (`early_insert_pair`, `confirm_ft`, `override_ft`, `retry_ft`, `get_removed_tokens`), `FetchCL` (provisional PDB tracking, `peek_confirmed_head`, `removed_tokens` discard), and `FrontendV2`. Verified via `bac_l2`, `ftq_early_paired`, `frontend_l2`, `fetch`, and Sail cosim. |
-| FE-3 | B | partial (standalone only; live `C7` open) | none | BAC, BPU and RAS | Allow [one direct call in either lane](records/adjudication_2026-12-29-fe-3-paired-direct-call.md). Standalone early-mode RAS helpers pass `tests/ras_early_mode.rs` and `phase3a_two_taken_producer`, but live `RAS`/`BPredUnitV2CL` still run finalize-only push/pop. Live wiring tracked in plan slice `C7`. |
+| FE-3 | B | landed (live in `O3Core`) | landing_2026-12-30-paired-frontend-trace-c7-ras.md | BAC, BPU and RAS | Implemented and wired live in `RAS`, `BPredUnitV2CL`, and `FrontendV2` (plan slice `C7`): token-ordered pending RAS effects, one direct call in either lane A or B, youngest-return forwarding, same-cycle finalize, and void/retry cancel. Verified via `ras_early_mode`, `bpred_unit_v2*`, `phase3a_two_taken_producer`, `frontend*`, `check.sh`, and 8/8 Sail cosim (`bare_metal` & `cachehier`). |
 | FE-4 | B | partial (live paired BPU simplified; `C8` open) | none | BAC, BPU and BTB | Use a [lookahead paired BTB](records/adjudication_2026-12-29-fe-4-lookahead-paired-btb.md). Live `PAIR_ENABLE=true` two-taken prediction/finalize is wired across `BACV2`, `BPredUnitV2CL`, `WindowTransport`, and `TageV2CL`, but S1 currently double-probes `BTBBankV2`; `LookaheadPairedBtbCL` (`btb_v2.rs`) and `PairPredictCL` (`pair_predict.rs`) are standalone-only. Live wiring tracked in plan slice `C8`. |
 | FE-5 | B | landed (live in `O3Core`) | landing_2026-12-30-paired-frontend-trace-cutovers.md | BAC, BPU, TAGE-SC and FTQ | Implemented and wired live in `TageV2CL<..., SC_ENABLE=true>` and `BPredUnitV2CL` (5-stage TAGE-SC with S4 weak-only threshold-12 flip, SC training, full A and sparse B validation). Verified via `cpred_v2`, `bpred_unit_v2_l2`, and Sail cosim. |
 
