@@ -34,6 +34,10 @@ Do not edit; frontmatter is the source.
 
 - 2026-12-31 landing [landing_2026-12-31-dcache-chi-issue-paths.md](landing_2026-12-31-dcache-chi-issue-paths.md); queue-id B3; blocks: PL2, L1DCache, CacheCtrl
 
+## dcache-chi-platform-binding
+
+- 2026-12-31 landing [landing_2026-12-31-dcache-chi-platform-binding.md](landing_2026-12-31-dcache-chi-platform-binding.md); queue-id B3; blocks: PL2
+
 ## dcache-cleanunique-grant
 
 - 2026-12-30 landing [landing_2026-12-30-dcache-cleanunique-grant.md](landing_2026-12-30-dcache-cleanunique-grant.md); queue-id B3; blocks: PL2CacheCL, SnoopPortCL
@@ -498,7 +502,7 @@ Do not edit; frontmatter is the source.
 
 - 2026-12-27 [deviations_2026-12-27-lsqv2-vector-lsu-cutover.md](deviations_2026-12-27-lsqv2-vector-lsu-cutover.md)
 
-### landing (178)
+### landing (179)
 
 - 2026-12-26 [landing_2026-12-26-hw-friendly-ckpt-alloc-guard.md](landing_2026-12-26-hw-friendly-ckpt-alloc-guard.md)
 - 2026-12-26 [landing_2026-12-26-lsqv2-phase1-slices.md](landing_2026-12-26-lsqv2-phase1-slices.md)
@@ -659,6 +663,7 @@ Do not edit; frontmatter is the source.
 - 2026-12-30 [landing_2026-12-30-source-set-retirement.md](landing_2026-12-30-source-set-retirement.md)
 - 2026-12-31 [landing_2026-12-31-dcache-block-random-contention-fairness.md](landing_2026-12-31-dcache-block-random-contention-fairness.md)
 - 2026-12-31 [landing_2026-12-31-dcache-chi-issue-paths.md](landing_2026-12-31-dcache-chi-issue-paths.md)
+- 2026-12-31 [landing_2026-12-31-dcache-chi-platform-binding.md](landing_2026-12-31-dcache-chi-platform-binding.md)
 - 2026-12-31 [landing_2026-12-31-dcache-composed-geometry.md](landing_2026-12-31-dcache-composed-geometry.md)
 - 2026-12-31 [landing_2026-12-31-dcache-identity-order.md](landing_2026-12-31-dcache-identity-order.md)
 - 2026-12-31 [landing_2026-12-31-dcache-legacy-removal-evict-notify.md](landing_2026-12-31-dcache-legacy-removal-evict-notify.md)

@@ -17,7 +17,7 @@
 
 use crate::cl::o3_cpu::SnoopPortCL;
 use crate::cl::pl2_chi::ChiReqOp;
-use crate::cl::pl2_flit::{DatFlit, ReqFlit};
+use crate::cl::pl2_flit::{ChiLinkWidths, ChiPlatformBinding, DatFlit, ReqFlit};
 use crate::cl::types::{CacheLineBytes, CACHE_LINE_ZERO};
 use ratchet::{bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch};
 
@@ -117,6 +117,15 @@ pub struct ChiHomeMemCL {
     pub dat_log: [[u64; 6]; LOG_DEPTH],
     #[state(default = 0)]
     pub dat_len: usize,
+    /// TXREQ refused unanswered: target is not this home.
+    #[state(default = 0)]
+    pub state_wrong_home_count: u64,
+    /// TX flits refused: source is not the bound local node.
+    #[state(default = 0)]
+    pub state_wrong_src_count: u64,
+    /// TX flits that do not decode under the bound widths.
+    #[state(default = 0)]
+    pub state_bad_tx_count: u64,
     #[state(default = 0)]
     pub credit_snp_pulses: u64,
     #[state(default = 0)]
@@ -147,6 +156,8 @@ pub struct ChiHomeMemCL {
     // deactivation) merged into the home drive so each wire
     // callee keeps exactly one calling action.
     #[pending(vis = pipe)]
+    q_manual_req: Pending<[u64; 2]>,
+    #[pending(vis = pipe)]
     q_manual_rsp: Pending<u64>,
     #[pending(vis = pipe)]
     q_manual_dat: Pending<[u64; 6]>,
@@ -154,6 +165,10 @@ pub struct ChiHomeMemCL {
     q_manual_link: Pending<bool>,
     #[caller]
     pub config_out: Caller<(u16, u16, u8), ()>,
+    /// Platform binding (identities, cap, bound widths);
+    /// sent once at stage 0 in place of the tuple config.
+    #[caller]
+    pub platform_out: Caller<ChiPlatformBinding, ()>,
     #[caller]
     pub link_out: Caller<bool, ()>,
     #[caller]
@@ -166,6 +181,8 @@ pub struct ChiHomeMemCL {
     pub local_node: u16,
     pub home_node: u16,
     pub cap: u8,
+    /// Bound link field widths; production by default.
+    pub widths: ChiLinkWidths,
     /// Answer CleanUnique/MakeUnique with a Unique Comp.
     /// Clear it to hold the grant for a manual peer drive.
     pub auto_clean_unique: bool,
@@ -183,7 +200,18 @@ pub struct ChiHomeMemCL {
 
 impl ChiHomeMemCL {
     pub fn construct() -> Self {
-        Self::cl_new(1, 0, 8, true, false, 0b010, false, 0, false)
+        Self::cl_new(
+            1,
+            0,
+            8,
+            ChiLinkWidths::PRODUCTION,
+            true,
+            false,
+            0b010,
+            false,
+            0,
+            false,
+        )
     }
     fn line_idx(paddr: u64) -> usize {
         ((paddr >> 6) as usize) % CHI_HOME_LINES
@@ -210,13 +238,13 @@ impl ChiHomeMemCL {
     pub fn req_flits(&self) -> Vec<ReqFlit> {
         self.req_log[..self.req_len]
             .iter()
-            .filter_map(|w| ReqFlit::decode(*w).ok())
+            .filter_map(|w| ReqFlit::decode_with(*w, self.widths).ok())
             .collect()
     }
     pub fn dat_flits(&self) -> Vec<DatFlit> {
         self.dat_log[..self.dat_len]
             .iter()
-            .filter_map(|w| DatFlit::decode(*w).ok())
+            .filter_map(|w| DatFlit::decode_with(*w, self.widths).ok())
             .collect()
     }
 }
@@ -250,6 +278,7 @@ pub fn bind_chi_home(sp: &CompHandle<SnoopPortCL>, home: &CompHandle<ChiHomeMemC
     {
         let mut h = home.borrow_mut();
         bind(&mut h.config_out, sp, SnoopPortCL::chi_config_in_ref());
+        bind(&mut h.platform_out, sp, SnoopPortCL::chi_platform_in_ref());
         bind(&mut h.link_out, sp, SnoopPortCL::chi_link_cmd_in_ref());
         bind(&mut h.rx_rsp_out, sp, SnoopPortCL::rx_rsp_in_ref());
         bind(&mut h.rx_dat_out, sp, SnoopPortCL::rx_dat_in_ref());
@@ -287,6 +316,13 @@ impl ChiHomeMemCL {
     pub fn credit_dat_in(&mut self, pulses: u8) {
         self.q_credit_dat.push(pulses);
     }
+    /// Manual TXREQ drive (wrong-home/wrong-source peer
+    /// scenarios); merged into the home intake in commit so
+    /// `tx_req_in` keeps its single calling action.
+    #[callee(rdy = !self.q_manual_req.valid())]
+    pub fn manual_req_in(&mut self, words: [u64; 2]) {
+        self.q_manual_req.set(words);
+    }
     #[callee(rdy = !self.q_manual_rsp.valid())]
     pub fn manual_rsp_in(&mut self, word: u64) {
         self.q_manual_rsp.set(word);
@@ -312,9 +348,16 @@ impl ChiHomeMemCL {
             req_credit_sent: 0,
         };
         if self.st_stage == 0 {
-            if self.config_out.rdy() {
-                self.config_out
-                    .call((self.local_node, self.home_node, self.cap));
+            // Exactly one config application: the platform
+            // binding (tuple `config_out` stays bound for
+            // compat but is not sent on this path).
+            if self.platform_out.rdy() {
+                self.platform_out.call(ChiPlatformBinding {
+                    local_node: self.local_node,
+                    home_node: self.home_node,
+                    cap: self.cap,
+                    widths: self.widths,
+                });
                 delta.stage_next = 1;
             }
         } else if self.st_stage == 1 {
@@ -354,6 +397,7 @@ impl ChiHomeMemCL {
         let cfg = HomeCfg {
             local_node: self.local_node,
             home_node: self.home_node,
+            widths: self.widths,
             auto_clean_unique: self.auto_clean_unique,
             read_resp: self.read_resp,
             error_en: self.error_en,
@@ -410,7 +454,15 @@ impl ChiHomeMemCL {
                 self.rsp_log[self.rsp_len] = word;
                 self.rsp_len += 1;
             }
-            let w = pure::rsp_lcrd(self.home_node, self.local_node);
+            // Decode under the bound widths (counted if it
+            // does not); the LCrdReturn is a link-peer
+            // function, so it returns regardless of the
+            // flit's target node (a snoop response may name
+            // another requester/home).
+            if pure::RspFlit::decode_with(word, self.widths).is_err() {
+                self.state_bad_tx_count = self.state_bad_tx_count.wrapping_add(1);
+            }
+            let w = pure::rsp_lcrd(self.home_node, self.local_node, self.widths);
             pure::push_rsp(&mut self.st, w);
         }
         for words in self.q_dat.drain() {
@@ -418,8 +470,11 @@ impl ChiHomeMemCL {
                 self.dat_log[self.dat_len] = words;
                 self.dat_len += 1;
             }
+            if pure::DatFlit::decode_with(words, self.widths).is_err() {
+                self.state_bad_tx_count = self.state_bad_tx_count.wrapping_add(1);
+            }
             if !self.hold_tx_dat_credit {
-                let w = pure::dat_lcrd(self.home_node, self.local_node);
+                let w = pure::dat_lcrd(self.home_node, self.local_node, self.widths);
                 pure::push_dat(&mut self.st, w);
             }
             pure::on_write_data(cfg, &mut self.st, words);
@@ -430,7 +485,37 @@ impl ChiHomeMemCL {
                 self.req_len += 1;
             }
             self.req_credit_owed = self.req_credit_owed.saturating_add(1);
-            pure::on_req(cfg, &mut self.st, words);
+            match pure::on_req(cfg, &mut self.st, words) {
+                1 => {
+                    self.state_wrong_home_count = self.state_wrong_home_count.wrapping_add(1);
+                }
+                2 => {
+                    self.state_wrong_src_count = self.state_wrong_src_count.wrapping_add(1);
+                }
+                3 => {
+                    self.state_bad_tx_count = self.state_bad_tx_count.wrapping_add(1);
+                }
+                _ => {}
+            }
+        }
+        if let Some(words) = self.q_manual_req.try_consume() {
+            if self.req_len < LOG_DEPTH {
+                self.req_log[self.req_len] = words;
+                self.req_len += 1;
+            }
+            self.req_credit_owed = self.req_credit_owed.saturating_add(1);
+            match pure::on_req(cfg, &mut self.st, words) {
+                1 => {
+                    self.state_wrong_home_count = self.state_wrong_home_count.wrapping_add(1);
+                }
+                2 => {
+                    self.state_wrong_src_count = self.state_wrong_src_count.wrapping_add(1);
+                }
+                3 => {
+                    self.state_bad_tx_count = self.state_bad_tx_count.wrapping_add(1);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -439,6 +524,7 @@ impl ChiHomeMemCL {
 pub struct HomeCfg {
     pub local_node: u16,
     pub home_node: u16,
+    pub widths: ChiLinkWidths,
     pub auto_clean_unique: bool,
     pub read_resp: u8,
     pub error_en: bool,
@@ -456,17 +542,17 @@ pub mod pure {
     pub mod pure {
         pub use crate::cl::pl2_flit::pure::{DatFlit, ReqFlit, RspFlit};
     }
-    use crate::cl::pl2_flit::{ChiDatOp, ChiRspOp, RespErr};
+    use crate::cl::pl2_flit::{ChiDatOp, ChiLinkWidths, ChiRspOp, RespErr};
     use crate::cl::types::CacheLineBytes;
 
-    pub fn rsp_lcrd(home: u16, local: u16) -> u64 {
-        match pure::RspFlit::encode(pure::RspFlit::lcrd_return(home, local)) {
+    pub fn rsp_lcrd(home: u16, local: u16, widths: ChiLinkWidths) -> u64 {
+        match pure::RspFlit::encode_with(pure::RspFlit::lcrd_return(home, local), widths) {
             Ok(w) => w,
             Err(_) => 0,
         }
     }
-    pub fn dat_lcrd(home: u16, local: u16) -> [u64; 6] {
-        match pure::DatFlit::encode(pure::DatFlit::lcrd_return(home, local)) {
+    pub fn dat_lcrd(home: u16, local: u16, widths: ChiLinkWidths) -> [u64; 6] {
+        match pure::DatFlit::encode_with(pure::DatFlit::lcrd_return(home, local), widths) {
             Ok(w) => w,
             Err(_) => [0; 6],
         }
@@ -498,7 +584,7 @@ pub mod pure {
             dbid,
             pcrd_type: 0,
         };
-        match pure::RspFlit::encode(flit) {
+        match pure::RspFlit::encode_with(flit, cfg.widths) {
             Ok(w) => w,
             Err(_) => 0,
         }
@@ -538,7 +624,7 @@ pub mod pure {
             be: u32::MAX,
             data,
         };
-        match pure::DatFlit::encode(flit) {
+        match pure::DatFlit::encode_with(flit, cfg.widths) {
             Ok(w) => w,
             Err(_) => [0; 6],
         }
@@ -546,14 +632,23 @@ pub mod pure {
     fn span_error(cfg: HomeCfg, addr: u64, size: usize) -> bool {
         cfg.error_en && cfg.error_addr >= addr && cfg.error_addr < addr.wrapping_add(size as u64)
     }
-    pub fn on_req(cfg: HomeCfg, st: &mut HomeState, words: [u64; 2]) {
-        let flit = match pure::ReqFlit::decode(words) {
+    /// Verdict: 0 answered, 1 wrong home (refused
+    /// unanswered), 2 wrong source, 3 undecodable under
+    /// the bound widths / unknown op.
+    pub fn on_req(cfg: HomeCfg, st: &mut HomeState, words: [u64; 2]) -> u8 {
+        let flit = match pure::ReqFlit::decode_with(words, cfg.widths) {
             Ok(f) => f,
-            Err(_) => return,
+            Err(_) => return 3,
         };
+        if flit.tgt_node != cfg.home_node {
+            return 1;
+        }
+        if flit.src_node != cfg.local_node {
+            return 2;
+        }
         let op = match pure::ReqFlit::op(flit) {
             Some(o) => o,
-            None => return,
+            None => return 3,
         };
         let size = 1usize << flit.size;
         match op {
@@ -571,14 +666,14 @@ pub mod pure {
                         dbid: 0,
                         pcrd_type: 1,
                     };
-                    if let Ok(w) = pure::RspFlit::encode(retry) {
+                    if let Ok(w) = pure::RspFlit::encode_with(retry, cfg.widths) {
                         push_rsp(st, w);
                     }
                     retry.op = ChiRspOp::PCrdGrant;
-                    if let Ok(w) = pure::RspFlit::encode(retry) {
+                    if let Ok(w) = pure::RspFlit::encode_with(retry, cfg.widths) {
                         push_rsp(st, w);
                     }
-                    return;
+                    return 0;
                 }
                 let line = st.mem[((flit.addr >> 6) as usize) % CHI_HOME_LINES];
                 let error = span_error(cfg, flit.addr & !63, 64);
@@ -624,8 +719,12 @@ pub mod pure {
             | ChiReqOp::WriteCleanFull
             | ChiReqOp::WriteNoSnpFull
             | ChiReqOp::WriteNoSnpPtl => {
-                let dbid = st.next_dbid;
-                st.next_dbid = st.next_dbid.wrapping_add(1);
+                let dbid_mask: u16 = (1u16 << cfg.widths.dbid_bits) - 1;
+                let dbid = st.next_dbid & dbid_mask;
+                st.next_dbid = st.next_dbid.wrapping_add(1) & dbid_mask;
+                if st.next_dbid == 0 {
+                    st.next_dbid = 1 & dbid_mask;
+                }
                 let error = span_error(cfg, flit.addr, size);
                 let mut exok = false;
                 if flit.excl {
@@ -697,9 +796,10 @@ pub mod pure {
             }
             ChiReqOp::PCrdReturn => {}
         }
+        0
     }
     pub fn on_write_data(cfg: HomeCfg, st: &mut HomeState, words: [u64; 6]) {
-        let flit = match pure::DatFlit::decode(words) {
+        let flit = match pure::DatFlit::decode_with(words, cfg.widths) {
             Ok(f) => f,
             Err(_) => return,
         };
