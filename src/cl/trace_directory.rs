@@ -166,6 +166,31 @@ pub struct TraceDirInstallReq {
     pub cont_resume_granule: u8,
 }
 
+pub const TRACE_DIR_INSTALL_REQ_EMPTY: TraceDirInstallReq = TraceDirInstallReq {
+    start_pc: 0,
+    tid: 0,
+    ctx: TraceContextId {
+        priv_mode: 0,
+        virt: false,
+        satp: 0,
+        vsatp: 0,
+        hgatp: 0,
+        perm_bits: 0,
+    },
+    bank0_count: 0,
+    bank1_count: 0,
+    full_scalar_bank0: false,
+    path: TraceFtPath {
+        ft_count: 0,
+        window_bases: [0; TRACE_MAX_FTS_TOTAL],
+        internal_successors: [0; TRACE_MAX_FTS_TOTAL],
+        line_refs: [ICACHE_LINE_REF_EMPTY; TRACE_MAX_FTS_TOTAL],
+    },
+    cont_valid: false,
+    cont_window_base: 0,
+    cont_resume_granule: 0,
+};
+
 /// Pending continuation state per thread (TraceCache §3.1).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TraceContinuationState {
@@ -506,6 +531,77 @@ impl<const ENTRIES: usize, const BANKS: usize, const WAYS: usize, const MAX_VARI
     #[callee(vis = bypass)]
     pub fn install(&mut self, req: TraceDirInstallReq) {
         self.pending_install.set(req);
+    }
+
+    /// Live `TraceBuilderCL -> TraceDirectoryCL` install returning the target `(entry_idx, version)` (C13b).
+    #[callee(vis = bypass)]
+    pub fn install_alloc(&mut self, req: TraceDirInstallReq) -> (usize, u8) {
+        let rows_per_bank = ENTRIES / (BANKS * WAYS);
+        let window = req.start_pc / (FT_SIZE as u64);
+        let bank = (window as usize) % BANKS;
+        let granule = ((req.start_pc % (FT_SIZE as u64)) / 2) as usize;
+        let row = (((window as usize) / BANKS) ^ granule) % rows_per_bank;
+        let set_base = ((bank.wrapping_mul(rows_per_bank)).wrapping_add(row)).wrapping_mul(WAYS);
+
+        let mut dup_way: Option<usize> = None;
+        let mut variant_count = 0usize;
+        let mut lru_variant_way = 0usize;
+        let mut lru_variant_age = 0u8;
+        let mut invalid_way: Option<usize> = None;
+        let mut lru_way = 0usize;
+        let mut lru_age = 0u8;
+
+        let mut w = 0usize;
+        while w < WAYS {
+            let e = self.entries[set_base.wrapping_add(w)];
+            if !e.valid {
+                if invalid_way.is_none() {
+                    invalid_way = Some(w);
+                }
+            } else {
+                if e.lru_age >= lru_age {
+                    lru_age = e.lru_age;
+                    lru_way = w;
+                }
+                if e.start_pc == req.start_pc && e.tid == req.tid && e.ctx == req.ctx {
+                    if pure::same_path(&e.path, &req.path) {
+                        dup_way = Some(w);
+                    }
+                    if variant_count == 0 || e.lru_age >= lru_variant_age {
+                        lru_variant_age = e.lru_age;
+                        lru_variant_way = w;
+                    }
+                    variant_count = variant_count.wrapping_add(1);
+                }
+            }
+            w = w.wrapping_add(1);
+        }
+        let target_way = if let Some(dw) = dup_way {
+            dw
+        } else if variant_count >= MAX_VARIANTS {
+            lru_variant_way
+        } else if let Some(iw) = invalid_way {
+            iw
+        } else {
+            lru_way
+        };
+        let target_idx = set_base.wrapping_add(target_way);
+        let next_ver = self.versions[target_idx].wrapping_add(1);
+        let ver = if next_ver == 0 { 1 } else { next_ver };
+        self.pending_install.set(req);
+        (target_idx, ver)
+    }
+
+    #[callee(vis = bypass)]
+    pub fn invalidate_all(&mut self) {
+        self.pending_inv.push(TraceDirInvKind::All);
+    }
+
+    #[callee(vis = bypass)]
+    pub fn invalidate_line_ref(&mut self, lref: ICacheLineRef) {
+        if lref.valid {
+            self.pending_inv.push(TraceDirInvKind::ByLineRef(lref));
+        }
     }
 
     #[callee(vis = bypass)]

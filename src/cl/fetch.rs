@@ -648,6 +648,14 @@ pub struct FetchCL<
     #[caller]
     pub decoded_trace_flush: Vec<Caller<(), ()>>,
     #[caller]
+    pub trace_dir_inv_all: Vec<Caller<(), ()>>,
+    #[caller]
+    pub trace_dir_inv_line: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
+    pub trace_cache_inv_line: Vec<Caller<ICacheLineRef, ()>>,
+    #[caller]
+    pub trace_cache_cancel: Vec<Caller<usize, ()>>,
+    #[caller]
     pub tct_feedback: Vec<Caller<TctFeedbackBundle, ()>>,
     #[caller]
     pub tct_retry_inc: Vec<Caller<TctRetryIncReq, ()>>,
@@ -691,6 +699,10 @@ impl<
             f.trace_revoke = vec![Caller::unbound()];
             f.trace_flush = vec![Caller::unbound()];
             f.decoded_trace_flush = vec![Caller::unbound()];
+            f.trace_dir_inv_all = vec![Caller::unbound()];
+            f.trace_dir_inv_line = vec![Caller::unbound()];
+            f.trace_cache_inv_line = vec![Caller::unbound()];
+            f.trace_cache_cancel = vec![Caller::unbound()];
             f.tct_feedback = vec![Caller::unbound()];
             f.tct_retry_inc = vec![Caller::unbound()];
             f.icache_set_trace_mask = vec![Caller::unbound()];
@@ -815,6 +827,12 @@ impl<
                     }
                     if self.decoded_trace_flush[tc_port].rdy() {
                         self.decoded_trace_flush[tc_port].call(());
+                    }
+                    if self.trace_dir_inv_all[tc_port].rdy() {
+                        self.trace_dir_inv_all[tc_port].call(());
+                    }
+                    if self.trace_cache_cancel[tc_port].rdy() {
+                        self.trace_cache_cancel[tc_port].call(t);
                     }
                 }
                 if ci.icache_flush && !held_fl_valid {
@@ -973,6 +991,12 @@ impl<
                         if self.trace_revoke[tc_port].rdy() {
                             self.trace_revoke[tc_port].call(staged_lref);
                         }
+                        if self.trace_dir_inv_line[tc_port].rdy() {
+                            self.trace_dir_inv_line[tc_port].call(staged_lref);
+                        }
+                        if self.trace_cache_inv_line[tc_port].rdy() {
+                            self.trace_cache_inv_line[tc_port].call(staged_lref);
+                        }
                         if hint.valid && self.tct_feedback[tc_port].rdy() {
                             self.tct_feedback[tc_port].call(TctFeedbackBundle {
                                 valid: true,
@@ -993,6 +1017,12 @@ impl<
                     if staged_lref.valid && self.trace_revoke[tc_port].rdy() {
                         self.trace_revoke[tc_port].call(staged_lref);
                         perf_line_ref_revokes = perf_line_ref_revokes.wrapping_add(1);
+                    }
+                    if staged_lref.valid && self.trace_dir_inv_line[tc_port].rdy() {
+                        self.trace_dir_inv_line[tc_port].call(staged_lref);
+                    }
+                    if staged_lref.valid && self.trace_cache_inv_line[tc_port].rdy() {
+                        self.trace_cache_inv_line[tc_port].call(staged_lref);
                     }
                     let hint = pdb[rtid][slot].tct_hint;
                     if hint.valid && self.tct_feedback[tc_port].rdy() {

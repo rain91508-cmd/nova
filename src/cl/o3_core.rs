@@ -28,6 +28,8 @@ use crate::cl::rename::RenameCL;
 use crate::cl::rename_map::RenameMapCL;
 use crate::cl::rob::ROBCL;
 use crate::cl::scoreboard::Scoreboard;
+use crate::cl::trace_buffer::TraceBufferCL;
+use crate::cl::trace_directory::TraceDirectoryCL;
 use ratchet::{bind, Sim};
 
 /// Composed 35-component out-of-order CPU core.
@@ -213,6 +215,25 @@ impl<
             &control.rename,
             RenameCL::<NT, 16, 8, ROB_SZ>::decode_from_ref(),
         );
+        // 1b. C13b: Control TraceBuilderCL -> Frontend TraceDirectoryCL + TraceBufferCL.
+        if let (Some(ref tb), Some(ref tdir), Some(ref tbuf)) = (
+            &control.trace_builder,
+            &frontend.trace_dir,
+            &frontend.trace_buf,
+        ) {
+            let mut tb_mut = tb.borrow_mut();
+            tb_mut.enable_live_publish_ports();
+            bind(
+                &mut tb_mut.dir_install[0],
+                tdir,
+                TraceDirectoryCL::<128, 4, 4, 2>::install_alloc_ref(),
+            );
+            bind(
+                &mut tb_mut.buf_install[0],
+                tbuf,
+                TraceBufferCL::<128, 4, NT>::install_payload_ref(),
+            );
+        }
         {
             let mut f = frontend.fetch.borrow_mut();
             bind(&mut f.csr_read, &iew.csr_file, CsrT::<NT>::read_ref(5));

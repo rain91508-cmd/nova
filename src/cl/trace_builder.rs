@@ -14,13 +14,15 @@
 //!   opportunities; fault, squash, capture gap, mask failure, or line invalidation
 //!   during installation cancels affected candidates cleanly.
 
-use crate::cl::params::{MAX_THREADS, TRACE_CAPTURE_SIZE};
+use crate::cl::params::{MAX_THREADS, RENAME_WIDTH, TRACE_CAPTURE_SIZE};
+use crate::cl::trace_buffer::{PayloadInstallReq, PAYLOAD_INSTALL_REQ_EMPTY};
+use crate::cl::trace_directory::{TraceDirInstallReq, TRACE_DIR_INSTALL_REQ_EMPTY};
 use crate::cl::types::{
     ICacheLineRef, TraceCaptureAccept, TraceCaptureRetire, TraceTemplate, ICACHE_LINE_REF_EMPTY,
     TRACE_CAPTURE_ACCEPT_EMPTY, TRACE_CAPTURE_RETIRE_EMPTY,
     ROB_TAG_NONE, TRACE_TEMPLATE_EMPTY,
 };
-use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState};
+use ratchet::{cl_component, cl_impl, probe, Caller, ClTrace, Pending, PendingBatch, ProbeState};
 
 pub const TRACE_BUILDER_CANDS: usize = 2; // 1 primary + 1 overlapping demand-miss candidate
 
@@ -149,6 +151,12 @@ pub struct TraceBuilderCL<
     /// primary candidates at control/length boundaries and publishes on retirement.
     #[state(default = false)]
     pub live_auto_publish: bool,
+    #[state(default = false)]
+    state_pub_valid: bool,
+    #[state(default = TRACE_DIR_INSTALL_REQ_EMPTY)]
+    state_pub_dir: TraceDirInstallReq,
+    #[state(default = PAYLOAD_INSTALL_REQ_EMPTY)]
+    state_pub_buf: PayloadInstallReq<RENAME_WIDTH>,
 
     #[pending(vis = bypass)]
     pending_accept: PendingBatch<TraceCaptureAccept, 8>,
@@ -164,6 +172,14 @@ pub struct TraceBuilderCL<
     pending_inv_line: PendingBatch<ICacheLineRef, 2>,
     #[pending(vis = bypass)]
     pending_squash: Pending<usize>,
+    #[pending]
+    pending_pub_sent: Pending<bool>,
+
+    /// Optional live publish ports (`O3Core` C13b: `TraceBuilderCL -> TraceDirectoryCL + TraceBufferCL`).
+    #[caller]
+    pub dir_install: Vec<Caller<TraceDirInstallReq, (usize, u8)>>,
+    #[caller]
+    pub buf_install: Vec<Caller<PayloadInstallReq<RENAME_WIDTH>, ()>>,
 }
 
 impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
@@ -177,6 +193,17 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
         let mut s = Self::construct();
         s.live_auto_publish = true;
         s
+    }
+
+    /// Enable live `TraceDirectoryCL` + `TraceBufferCL` publish ports for `O3Core` (C13b).
+    pub fn enable_live_publish_ports(&mut self) {
+        self.live_auto_publish = true;
+        if self.dir_install.is_empty() {
+            self.dir_install = vec![Caller::unbound()];
+        }
+        if self.buf_install.is_empty() {
+            self.buf_install = vec![Caller::unbound()];
+        }
     }
 }
 
@@ -256,8 +283,27 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
     }
 
 
+    /// Publish a retired trace candidate into `TraceDirectoryCL` and `TraceBufferCL` (C13b).
+    #[once]
+    pub fn up_publish(&mut self) {
+        if self.state_pub_valid && !self.dir_install.is_empty() && !self.buf_install.is_empty() {
+            let p = 0usize;
+            if self.dir_install[p].rdy() && self.buf_install[p].rdy() {
+                let (eidx, ver) = self.dir_install[p].call(self.state_pub_dir);
+                let mut buf_req = self.state_pub_buf;
+                buf_req.entry_idx = eidx;
+                buf_req.version = ver;
+                self.buf_install[p].call(buf_req);
+                self.pending_pub_sent.set(true);
+            }
+        }
+    }
+
     #[commit]
     pub fn apply(&mut self) {
+        if self.pending_pub_sent.try_consume().unwrap_or(false) {
+            self.state_pub_valid = false;
+        }
         let mut t = 0usize;
         while t < NT {
             self.last_published[t] = PUBLISHED_TRACE_EMPTY;
@@ -614,6 +660,40 @@ impl<const CAP_SIZE: usize, const NT: usize> TraceBuilderCL<CAP_SIZE, NT> {
                                 inst_count: c.len,
                                 line_ref0: s0.line_ref,
                             };
+                            let total = c.len as usize;
+                            let b0_n = if total < RENAME_WIDTH { total } else { RENAME_WIDTH };
+                            let b1_n = if total > RENAME_WIDTH {
+                                let rem = total.wrapping_sub(RENAME_WIDTH);
+                                if rem < RENAME_WIDTH { rem } else { RENAME_WIDTH }
+                            } else {
+                                0
+                            };
+                            let mut dir_req = TRACE_DIR_INSTALL_REQ_EMPTY;
+                            dir_req.start_pc = c.start_pc;
+                            dir_req.tid = tid as u8;
+                            dir_req.bank0_count = b0_n as u8;
+                            dir_req.bank1_count = b1_n as u8;
+                            dir_req.full_scalar_bank0 = b0_n == RENAME_WIDTH;
+                            dir_req.path.ft_count = 1;
+                            dir_req.path.line_refs[0] = s0.line_ref;
+                            let mut buf_req = PAYLOAD_INSTALL_REQ_EMPTY;
+                            buf_req.bank0_count = b0_n as u8;
+                            buf_req.bank1_count = b1_n as u8;
+                            let mut pk = 0usize;
+                            while pk < b0_n {
+                                let pidx = ((c.start_idx as usize).wrapping_add(pk)) % CAP_SIZE;
+                                buf_req.bank0[pk] = self.capture[tid][pidx].template;
+                                pk = pk.wrapping_add(1);
+                            }
+                            let mut pk1 = 0usize;
+                            while pk1 < b1_n {
+                                let pidx = ((c.start_idx as usize).wrapping_add(RENAME_WIDTH).wrapping_add(pk1)) % CAP_SIZE;
+                                buf_req.bank1[pk1] = self.capture[tid][pidx].template;
+                                pk1 = pk1.wrapping_add(1);
+                            }
+                            self.state_pub_valid = true;
+                            self.state_pub_dir = dir_req;
+                            self.state_pub_buf = buf_req;
                             probe!(self.perf_published += 1);
                             let mut rk = 0usize;
                             while rk < (c.len as usize) {

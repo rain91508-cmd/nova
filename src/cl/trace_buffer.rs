@@ -55,6 +55,15 @@ pub struct PayloadInstallReq<const W: usize = RENAME_WIDTH> {
     pub bank1: [TraceTemplate; W],
 }
 
+pub const PAYLOAD_INSTALL_REQ_EMPTY: PayloadInstallReq<RENAME_WIDTH> = PayloadInstallReq {
+    entry_idx: 0,
+    version: 0,
+    bank0_count: 0,
+    bank0: [TRACE_TEMPLATE_EMPTY; RENAME_WIDTH],
+    bank1_count: 0,
+    bank1: [TRACE_TEMPLATE_EMPTY; RENAME_WIDTH],
+};
+
 /// Reserve `banks` (1 or 2) trace buffer rows before launching a payload read.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct TraceBufReserveReq {

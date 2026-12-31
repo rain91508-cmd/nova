@@ -75,6 +75,7 @@ use crate::cl::pl2_cache::{
     PF_DEST_ICACHE,
 };
 use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
+use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::pl2_chi::{ChiReqOp, CohState};
 use crate::cl::pl2_flit::{
     pure, ChiSnoopWire, EndpointRange, LinkState, RespErr, WireDvmResp, WireError, WireSnoopResp,
@@ -464,6 +465,8 @@ pub struct O3CpuBridgeCL<const LANES: usize = MAX_FETCH_REQ_PER_CYCLE, const TRA
     #[caller]
     pub decoded_trace_flush_inv_out: Vec<Caller<(), ()>>,
     #[caller]
+    pub trace_dir_flush_inv_out: Vec<Caller<(), ()>>,
+    #[caller]
     pub pl2_snoop_ack_out: Caller<SnoopInvAck, ()>,
     #[caller]
     pub pl2_ic_ack_out: Caller<IcInvAck, ()>,
@@ -478,6 +481,7 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
         if TRACE_ENABLE {
             b.trace_flush_inv_out = vec![Caller::unbound()];
             b.decoded_trace_flush_inv_out = vec![Caller::unbound()];
+            b.trace_dir_flush_inv_out = vec![Caller::unbound()];
         }
         b
     }
@@ -877,6 +881,9 @@ impl<const LANES: usize, const TRACE_ENABLE: bool> O3CpuBridgeCL<LANES, TRACE_EN
                     }
                     if self.decoded_trace_flush_inv_out[tc_port].rdy() {
                         self.decoded_trace_flush_inv_out[tc_port].call(());
+                    }
+                    if self.trace_dir_flush_inv_out[tc_port].rdy() {
+                        self.trace_dir_flush_inv_out[tc_port].call(());
                     }
                 }
                 pops.ic_inv = pops.ic_inv.wrapping_add(1);
@@ -4054,6 +4061,9 @@ impl<
             }
             if let Some(ref dt) = core.frontend.decoded_trace {
                 bind(&mut br.decoded_trace_flush_inv_out[0], dt, DecodedTraceCacheCL::<64, 4>::flush_inv_ref());
+            }
+            if let Some(ref tdir) = core.frontend.trace_dir {
+                bind(&mut br.trace_dir_flush_inv_out[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
             }
             bind(&mut br.pl2_snoop_ack_out, &pl2, Pl2T::snoop_inv_ack_ref());
             bind(&mut br.pl2_ic_ack_out, &pl2, Pl2T::ic_inv_ack_ref());

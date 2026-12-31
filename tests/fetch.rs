@@ -1063,8 +1063,9 @@ impl LineRefSink {
 
 #[test]
 fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
-    use nova::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
+    use nova::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL, TraceCacheCL};
     use nova::cl::trace_confidence::TraceConfidenceCL;
+    use nova::cl::trace_directory::TraceDirectoryCL;
     use nova::cl::types::{ICacheCheckStatus, ICacheLineRef};
 
     type TraceFetchDUT = FetchCL<1, 4, 16, 4, 1, true>;
@@ -1073,6 +1074,8 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
     let dut = sim.add_named("fetch", TraceFetchDUT::construct());
     let lt = sim.add_named("lt", LiveTraceCacheCL::<32, 4>::construct());
     let dt = sim.add_named("dt", DecodedTraceCacheCL::<64, 4>::construct());
+    let tdir = sim.add_named("tdir", TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let tcache = sim.add_named("tcache", TraceCacheCL::<1>::construct());
     let tct = sim.add_named("tct", TraceConfidenceCL::<512, 1, 2, 16, 4>::construct(true));
     let dec_sink = sim.add_named("dec", DecodeSink::<1>::construct());
     let ic_sink = sim.add_named("ic", ICacheReqSink::construct());
@@ -1103,6 +1106,10 @@ fn fe7_fetch_check_only_hit_and_check_miss_revoke_reissue() {
         bind(&mut f.trace_revoke[0], &lt, LiveTraceCacheCL::<32, 4>::revoke_line_ref_ref());
         bind(&mut f.trace_flush[0], &lt, LiveTraceCacheCL::<32, 4>::flush_all_ref());
         bind(&mut f.decoded_trace_flush[0], &dt, DecodedTraceCacheCL::<64, 4>::flush_all_ref());
+        bind(&mut f.trace_dir_inv_all[0], &tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
+        bind(&mut f.trace_dir_inv_line[0], &tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref());
+        bind(&mut f.trace_cache_inv_line[0], &tcache, TraceCacheCL::<1>::invalidate_line_ref());
+        bind(&mut f.trace_cache_cancel[0], &tcache, TraceCacheCL::<1>::cancel_thread_ref());
         bind(&mut f.tct_feedback[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::push_feedback_ref());
         bind(&mut f.tct_retry_inc[0], &tct, TraceConfidenceCL::<512, 1, 2, 16, 4>::record_retry_opportunity_ref());
         bind(&mut f.icache_set_trace_mask[0], &mask_sink, LineRefSink::recv_ref());

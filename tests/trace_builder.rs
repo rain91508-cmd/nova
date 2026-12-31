@@ -233,3 +233,109 @@ fn c13a_live_batched_capture_auto_seal_and_retire_publish() {
     assert_eq!(bld.borrow().perf_published.get(), 1);
     let _ = TraceTemplate::default();
 }
+
+#[test]
+fn c13b_live_builder_publishes_into_directory_and_buffer() {
+    use nova::cl::trace_buffer::TraceBufferCL;
+    use nova::cl::trace_builder::{
+        TRACE_CAPTURE_ACCEPT_BATCH_EMPTY, TRACE_CAPTURE_RETIRE_BATCH_EMPTY,
+    };
+    use nova::cl::trace_directory::{
+        TraceContextId, TraceDirectoryCL, TraceDualLookupReq, TraceLookupLaneReq,
+    };
+    use ratchet::bind;
+
+    let mut sim = Sim::new();
+    let mut bld_c = TraceBuilderCL::<32, 1>::construct_live();
+    bld_c.enable_live_publish_ports();
+    let bld = sim.add(bld_c);
+    let dir = sim.add(TraceDirectoryCL::<128, 4, 4, 2>::construct());
+    let buf = sim.add(TraceBufferCL::<128, 4, 1>::construct());
+    {
+        let mut bm = bld.borrow_mut();
+        bind(&mut bm.dir_install[0], &dir, TraceDirectoryCL::<128, 4, 4, 2>::install_alloc_ref());
+        bind(&mut bm.buf_install[0], &buf, TraceBufferCL::<128, 4, 1>::install_payload_ref());
+    }
+    sim.elaborate().unwrap();
+
+    let mut tpl0 = TraceTemplate::default();
+    tpl0.inst = 0x0010_0093;
+    let mut tpl1 = TraceTemplate::default();
+    tpl1.inst = 0x0000_8067;
+    tpl1.controls = 0x1;
+
+    let mut acc = TRACE_CAPTURE_ACCEPT_BATCH_EMPTY;
+    acc.items[0] = TraceCaptureAccept {
+        valid: true,
+        tid: 0,
+        rob_tag: 20,
+        orig_pc: 0x8000_2000,
+        ft_token: FT_TOKEN_EMPTY,
+        line_ref: line_ref(3, 1, 4),
+        from_trace: false,
+        is_first_uop: true,
+        is_last_uop: true,
+        template: tpl0,
+    };
+    acc.items[1] = TraceCaptureAccept {
+        valid: true,
+        tid: 0,
+        rob_tag: 21,
+        orig_pc: 0x8000_2004,
+        ft_token: FT_TOKEN_EMPTY,
+        line_ref: line_ref(3, 1, 4),
+        from_trace: false,
+        is_first_uop: true,
+        is_last_uop: true,
+        template: tpl1,
+    };
+    acc.count = 2;
+    bld.borrow_mut().capture_accept_batch(acc);
+    sim.tick();
+
+    let mut ret = TRACE_CAPTURE_RETIRE_BATCH_EMPTY;
+    ret.items[0] = TraceCaptureRetire {
+        valid: true,
+        tid: 0,
+        rob_tag: 20,
+        is_last_uop: true,
+        success: true,
+        fault: false,
+        branch_taken: false,
+        actual_target: 0x8000_2004,
+    };
+    ret.items[1] = TraceCaptureRetire {
+        valid: true,
+        tid: 0,
+        rob_tag: 21,
+        is_last_uop: true,
+        success: true,
+        fault: false,
+        branch_taken: true,
+        actual_target: 0x8000_2100,
+    };
+    ret.count = 2;
+    bld.borrow_mut().observe_retire_batch(ret);
+    sim.tick(); // commits publication into state_pub_dir/state_pub_buf
+    sim.tick(); // up_publish fires -> TraceDirectoryCL::install_alloc + TraceBufferCL::install_payload
+
+    assert_eq!(dir.borrow().perf_installs.get(), 1);
+    let lk = dir.borrow_mut().lookup_dual(TraceDualLookupReq {
+        lanes: [
+            TraceLookupLaneReq {
+                valid: true,
+                tid: 0,
+                start_pc: 0x8000_2000,
+                ctx: TraceContextId::default(),
+                ft_token: FT_TOKEN_EMPTY,
+                known_ft_count: 1,
+                known_successors: [0; 4],
+            },
+            TraceLookupLaneReq::default(),
+        ],
+    });
+    assert!(lk.lanes[0].hit, "published trace must hit in TraceDirectoryCL");
+    let eidx = lk.lanes[0].entry_idx as usize;
+    assert_eq!(buf.borrow().payload[eidx].banks[0].count, 2);
+    assert_eq!(buf.borrow().payload[eidx].version, lk.lanes[0].version);
+}

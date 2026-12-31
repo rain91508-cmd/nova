@@ -25,7 +25,8 @@ use crate::cl::bpred_unit_v2::{
 };
 use crate::cl::btb_bank_v2::BTBBankV2;
 use crate::cl::btb_v2::BTBTargetedClearPair;
-use crate::cl::decode::DecodeCL;
+use crate::cl::decode::{DecodeArbCL, DecodeCL, DecodeTemplateSplitCL};
+use crate::cl::delivery_queue::DeliveryQueueCL;
 use crate::cl::fetch::FetchCL;
 use crate::cl::ftq::FTQ;
 use crate::cl::gshare_v2::GshareV2CL;
@@ -39,7 +40,9 @@ use crate::cl::params::{
 };
 use crate::cl::ras::RAS;
 use crate::cl::tage_v2::{TageV2CL, TAGE_BANKS, TAGE_TRAIN_BUF_DEPTH};
-use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL};
+use crate::cl::trace_buffer::TraceBufferCL;
+use crate::cl::trace_cache::{DecodedTraceCacheCL, LiveTraceCacheCL, TraceCacheCL};
+use crate::cl::trace_directory::TraceDirectoryCL;
 use crate::cl::trace_confidence::TraceConfidenceCL;
 use crate::cl::types::{
     BACBackwardCtrlBus, BranchType, DecodeBPUCorrectionReq, DecodeBackwardCtrl, FetchBackwardCtrl,
@@ -364,6 +367,12 @@ pub struct FrontendV2<
     pub fetch: CompHandle<FetchCL<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>>,
     pub live_trace: Option<CompHandle<LiveTraceCacheCL<32, 4>>>,
     pub decoded_trace: Option<CompHandle<DecodedTraceCacheCL<64, 4>>>,
+    pub trace_dir: Option<CompHandle<TraceDirectoryCL<128, 4, 4, 2>>>,
+    pub trace_buf: Option<CompHandle<TraceBufferCL<128, 4, NT>>>,
+    pub trace_cache: Option<CompHandle<TraceCacheCL<NT>>>,
+    pub decode_split: Option<CompHandle<DecodeTemplateSplitCL>>,
+    pub decode_arb: Option<CompHandle<DecodeArbCL<8>>>,
+    pub delivery_q: Option<CompHandle<DeliveryQueueCL<24, W, 2, NT, 8>>>,
     pub tct: Option<CompHandle<TraceConfidenceCL<512, NT, 2, 16, 4>>>,
     pub decode: CompHandle<DecodeCL<NT, W, PB_CAP, DR_CAP, ORD_DECODE_W, TRACE_ENABLE>>,
     pub trace_cfg: FrontendTraceConfig,
@@ -593,13 +602,19 @@ impl<
             &format!("{prefix}_fetch"),
             FetchT::<NT, W, FQ_CAP, PDB_CAP, LANES, TRACE_ENABLE>::construct(),
         );
-        let (live_trace, decoded_trace, tct) = if TRACE_ENABLE {
+        let (live_trace, decoded_trace, trace_dir, trace_buf, trace_cache, decode_split, decode_arb, delivery_q, tct) = if TRACE_ENABLE {
             let lt = sim.add_named(&format!("{prefix}_live_trace"), LiveTraceCacheCL::<32, 4>::construct());
             let dt = sim.add_named(&format!("{prefix}_decoded_trace"), DecodedTraceCacheCL::<64, 4>::construct());
+            let tdir = sim.add_named(&format!("{prefix}_trace_dir"), TraceDirectoryCL::<128, 4, 4, 2>::construct());
+            let tbuf = sim.add_named(&format!("{prefix}_trace_buf"), TraceBufferCL::<128, 4, NT>::construct());
+            let tcache = sim.add_named(&format!("{prefix}_trace_cache"), TraceCacheCL::<NT>::construct());
+            let dsplit = sim.add_named(&format!("{prefix}_decode_split"), DecodeTemplateSplitCL::construct());
+            let darb = sim.add_named(&format!("{prefix}_decode_arb"), DecodeArbCL::<8>::construct());
+            let dq = sim.add_named(&format!("{prefix}_delivery_q"), DeliveryQueueCL::<24, W, 2, NT, 8>::construct());
             let tc = sim.add_named(&format!("{prefix}_tct"), TraceConfidenceCL::<512, NT, 2, 16, 4>::construct(true));
-            (Some(lt), Some(dt), Some(tc))
+            (Some(lt), Some(dt), Some(tdir), Some(tbuf), Some(tcache), Some(dsplit), Some(darb), Some(dq), Some(tc))
         } else {
-            (None, None, None)
+            (None, None, None, None, None, None, None, None, None)
         };
         let decode = sim.add_named(
             &format!("{prefix}_decode"),
@@ -832,6 +847,14 @@ impl<
             if let Some(ref dt) = decoded_trace {
                 bind(&mut f.decoded_trace_flush[0], dt, DecodedTraceCacheCL::<64, 4>::flush_all_ref());
             }
+            if let Some(ref tdir) = trace_dir {
+                bind(&mut f.trace_dir_inv_all[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_all_ref());
+                bind(&mut f.trace_dir_inv_line[0], tdir, TraceDirectoryCL::<128, 4, 4, 2>::invalidate_line_ref_ref());
+            }
+            if let Some(ref tcache) = trace_cache {
+                bind(&mut f.trace_cache_inv_line[0], tcache, TraceCacheCL::<NT>::invalidate_line_ref());
+                bind(&mut f.trace_cache_cancel[0], tcache, TraceCacheCL::<NT>::cancel_thread_ref());
+            }
             if let Some(ref tc) = tct {
                 bind(&mut f.tct_feedback[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::push_feedback_ref());
                 bind(&mut f.tct_retry_inc[0], tc, TraceConfidenceCL::<512, NT, 2, 16, 4>::record_retry_opportunity_ref());
@@ -869,6 +892,12 @@ impl<
             fetch,
             live_trace,
             decoded_trace,
+            trace_dir,
+            trace_buf,
+            trace_cache,
+            decode_split,
+            decode_arb,
+            delivery_q,
             tct,
             decode,
             trace_cfg,
