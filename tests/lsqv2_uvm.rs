@@ -208,7 +208,8 @@ use nova::cl::lsq_v2::merge_buffer::{
 use nova::cl::lsq_v2::parent::{
     LsqV2Minimal, LsqV2ParentCL, LsqV2Subsystem, ParentCommitLoadsReq, ParentCommitStoresReq,
     ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq, ParentInsertStoreResp,
-    ParentScalarRespOut, ParentSquashReq, ParentViolationSignal, PARENT_SCALAR_RESP_EMPTY,
+    ParentBcContribution, ParentScalarRespOut, ParentSquashReq, ParentViolationSignal,
+    PARENT_BC_EMPTY, PARENT_SCALAR_RESP_EMPTY,
     PARENT_VIOLATION_EMPTY,
 };
 use nova::cl::lsq_v2::psq::{
@@ -326,6 +327,7 @@ struct Coverage {
     s6_clause: Coverpoint<String>,
     breaker_clause: Coverpoint<String>,
     replay_clause: Coverpoint<String>,
+    census1_clause: Coverpoint<String>,
     arm_shape: NCross,
     kind: Coverpoint<String>,
     timing: Coverpoint<String>,
@@ -532,6 +534,26 @@ impl Coverage {
         .illegal("replay_inflight_duplicate_sta", |v: &String| {
             v == "replay_inflight_duplicate_sta"
         });
+        // Census slice 1 clause bins (Parent status tick +
+        // publication); illegal bin names a breaker victim
+        // chosen at the published ROB head.
+        let census1_clause = cov(
+            "lsqv2_census1_clause",
+            &[
+                "parent_3_4_rob_head_c_so_wake",
+                "parent_1_2a_rar_raw_full_tick_sources",
+                "lrq_3_3_dcache_load_pa_rdy_tick_source",
+                "lrq_3_2_stale_block_ref_liveness_wake",
+                "rar_3_3_stale_target_liveness_free",
+                "parent_3_4_publication_frontier_values",
+                "parent_3_4_bc_contribution_sbuf_term",
+                "psq_3_8_retire_ready_hold_single_commit",
+                "lrq_3_9_breaker_head_sparing_published_rob_head",
+            ],
+        )
+        .illegal("breaker_victim_at_rob_head", |v: &String| {
+            v == "breaker_victim_at_rob_head"
+        });
         // Arm x shape cross. Waived (ignore) cells: a partial
         // squash is the promotion arm's shape, bulk/burst/table
         // shapes belong to their named arms, and the alloc NACK
@@ -584,6 +606,7 @@ impl Coverage {
             s6_clause,
             breaker_clause,
             replay_clause,
+            census1_clause,
             arm_shape,
             kind: cov("lsqv2_dev_s1_kind", &["scalar", "vector"]),
             timing: cov("lsqv2_dev_s1_std_timing", &["before", "partial", "after"]),
@@ -612,6 +635,9 @@ impl Coverage {
     }
     fn sample_s6_clause(&mut self, label: &str) -> Result<(), String> {
         self.s6_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_census1_clause(&mut self, label: &str) -> Result<(), String> {
+        self.census1_clause.sample(&label.to_string()).map(|_| ())
     }
     fn sample_breaker_clause(&mut self, label: &str) -> Result<(), String> {
         self.breaker_clause.sample(&label.to_string()).map(|_| ())
@@ -664,6 +690,13 @@ impl Coverage {
             .unhit_labels()
             .into_iter()
             .map(|l| format!("breaker_clause:{l}"))
+            .collect()
+    }
+    fn unhit_census1(&self) -> Vec<String> {
+        self.census1_clause
+            .unhit_labels()
+            .into_iter()
+            .map(|l| format!("census1_clause:{l}"))
             .collect()
     }
     fn unhit_lane(&self) -> Vec<String> {
@@ -725,6 +758,7 @@ impl Coverage {
             self.s6_clause.report_line(),
             self.breaker_clause.report_line(),
             self.replay_clause.report_line(),
+            self.census1_clause.report_line(),
             self.arm_shape.report_line(),
             self.kind.report_line(),
             self.timing.report_line(),
@@ -755,6 +789,9 @@ impl Coverage {
         self.replay_clause
             .merge(&other.replay_clause)
             .expect("replay clause merge");
+        self.census1_clause
+            .merge(&other.census1_clause)
+            .expect("census1 clause merge");
         self.arm_shape.merge(&other.arm_shape).expect("arm shape merge");
         self.kind.merge(&other.kind).expect("kind merge");
         self.timing.merge(&other.timing).expect("timing merge");
@@ -934,6 +971,16 @@ pub struct LsqV2UvmSinkCL {
     p_store_replay: PendingBatch<(usize, u64, bool), 8>,
     #[pending]
     p_mmu: PendingBatch<DtlbTranslateReq, 8>,
+    #[state(default = true)]
+    pub load_pa_ready: bool,
+    #[state(default = true)]
+    pub sbuf_empty_val: bool,
+    #[state(default = PARENT_BC_EMPTY)]
+    pub last_bc: ParentBcContribution<1>,
+    #[state(default = 0)]
+    pub bc_cnt: usize,
+    #[pending]
+    p_bc: PendingBatch<ParentBcContribution<1>, 4>,
 }
 impl LsqV2UvmSinkCL {
     pub fn construct() -> Self {
@@ -958,7 +1005,7 @@ impl LsqV2UvmSinkCL {
     pub fn recv_viol(&mut self, r: ParentViolationSignal) {
         self.p_vio.push(r);
     }
-    #[callee]
+    #[callee(rdy = self.load_pa_ready)]
     pub fn recv_load_pa(&mut self, r: LoadPaReq) {
         self.p_lpa.push(r);
     }
@@ -981,6 +1028,14 @@ impl LsqV2UvmSinkCL {
     #[callee]
     pub fn recv_mmu(&mut self, r: DtlbTranslateReq) {
         self.p_mmu.push(r);
+    }
+    #[callee]
+    pub fn recv_bc(&mut self, r: ParentBcContribution<1>) {
+        self.p_bc.push(r);
+    }
+    #[callee]
+    pub fn sbuf_empty_query(&self) -> bool {
+        self.sbuf_empty_val
     }
     #[commit]
     pub fn commit_logs(&mut self) {
@@ -1043,6 +1098,10 @@ impl LsqV2UvmSinkCL {
                 self.mmu_reqs[self.mmu_cnt] = r;
                 self.mmu_cnt += 1;
             }
+        }
+        for r in self.p_bc.drain() {
+            self.last_bc = r;
+            self.bc_cnt += 1;
         }
     }
 }
@@ -3855,6 +3914,12 @@ impl BridgeSinkCL {
     pub fn recv_viol(&mut self, _r: IEWCommitLsqSquash) {}
     #[callee]
     pub fn recv_afault(&mut self, _r: PsqAsyncFaultOut) {}
+    #[callee]
+    pub fn recv_lsq_bc(&mut self, _r: nova::cl::types::LsqBackwardContrib<1>) {}
+    #[callee]
+    pub fn sbuf_empty(&self) -> bool {
+        true
+    }
     #[commit]
     pub fn commit_logs(&mut self) {
         for r in self.p_xlate.drain() {
@@ -4807,6 +4872,8 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         bind(&mut b.lsq_violation_squash, &sink, BridgeSinkCL::recv_viol_ref());
         bind(&mut b.async_fault_record, &sink, BridgeSinkCL::recv_afault_ref());
         bind(&mut b.lsq_tlbi_sync_comp, &sink, BridgeSinkCL::recv_usize_ref());
+        bind(&mut b.lsq_bc_out, &sink, BridgeSinkCL::recv_lsq_bc_ref());
+        bind(&mut b.sbuf_empty_in, &sink, BridgeSinkCL::sbuf_empty_ref());
         bind(&mut b.v2_insert_load, &stub, ParentStubCL::insert_load_ref());
         bind(&mut b.v2_insert_store, &stub, ParentStubCL::insert_store_ref());
         bind(&mut b.v2_exec_load, &stub, ParentStubCL::exec_load_ref());
@@ -5525,7 +5592,7 @@ fn lsqv2_uvm_dev_s6_coverage_closure() {
 /// `boundary_prev = true` (inclusive, Parent §3.5 rule 6).
 /// Stimulus synchronization peeks LRQ occupancy only; the
 /// check is on the sink-observed Parent presentation.
-fn run_breaker_composed_scenario() -> Coverage {
+fn run_breaker_composed_scenario(head_rob: Option<u32>) -> Coverage {
     type Sub = LsqV2Subsystem<24, 32, 16, 8, 4, 24, 12, 8, 56, 1>;
     let mut sim = Sim::new();
     let sub = Sub::build(&mut sim, "residual_breaker", 16);
@@ -5548,16 +5615,19 @@ fn run_breaker_composed_scenario() -> Coverage {
     let mut ex_ld: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
     let mut dtlb_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
     let mut viol_ack: Caller<usize, ()> = Caller::unbound();
+    let mut non_spec: Caller<(usize, u32), ()> = Caller::unbound();
     bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
     bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
     bind(&mut ex_ld, &sub.parent, Par::execute_load_ref());
     bind(&mut dtlb_r, &sub.parent, Par::dtlb_result_ref());
     bind(&mut viol_ack, &sub.parent, Par::violation_ack_ref());
+    bind(&mut non_spec, &sub.parent, Par::non_spec_inst_ready_ref());
     let id_is = sim.declare_external(&ins_st);
     let id_il = sim.declare_external(&ins_ld);
     let id_el = sim.declare_external(&ex_ld);
     let id_mr = sim.declare_external(&dtlb_r);
     let id_va = sim.declare_external(&viol_ack);
+    let id_ns = sim.declare_external(&non_spec);
     sim.elaborate().expect("elaborate residual breaker env");
 
     let lrq_allocated = |sub: &Sub| {
@@ -5670,6 +5740,15 @@ fn run_breaker_composed_scenario() -> Coverage {
         "composed breaker fired on LRQ-full without a held generation (LRQ 3.9)"
     );
 
+    // Head-sparing leg (census slice 1): publish rob 2 as
+    // the ROB head before the held generation; the breaker
+    // must then spare rob 2 and anchor at rob 3.
+    if let Some(hrob) = head_rob {
+        sim.tick_parts(&mut [(id_ns, &mut || non_spec.call((0usize, hrob)))]);
+        for _ in 0..4 {
+            service_tick!();
+        }
+    }
     // Fifth load: its replay generation is held against the
     // full LRQ and re-presented by the Parent queue.
     let mut r_ld5 = ParentInsertLoadResp::default();
@@ -5725,12 +5804,13 @@ fn run_breaker_composed_scenario() -> Coverage {
         "kind must be breaker, got {}",
         v.kind
     );
+    let expect_rob = if head_rob.is_some() { 3 } else { 2 };
     assert_eq!(
-        v.load_rob_idx, 2,
-        "breaker must anchor at the oldest blocking waiter rob 2, got rob {}",
+        v.load_rob_idx, expect_rob,
+        "breaker must anchor at the oldest non-head blocking waiter rob {expect_rob}, got rob {}",
         v.load_rob_idx
     );
-    assert_eq!(v.load_sre_id, 0, "breaker victim sre_id");
+    assert_eq!(v.load_sre_id, expect_rob - 2, "breaker victim sre_id");
     assert!(
         v.boundary_prev,
         "breaker presented boundary_prev=false; the victim would survive \
@@ -5746,7 +5826,7 @@ fn run_breaker_composed_scenario() -> Coverage {
     for k in 0..sb.viol_cnt {
         let p = sb.violations[k];
         assert!(
-            p.kind == VIOL_BREAKER && p.load_rob_idx == 2 && p.boundary_prev,
+            p.kind == VIOL_BREAKER && p.load_rob_idx == expect_rob && p.boundary_prev,
             "unexpected extra violation presentation {p:?}"
         );
     }
@@ -5756,19 +5836,23 @@ fn run_breaker_composed_scenario() -> Coverage {
         .expect("breaker no-fire bin");
     cov.sample_breaker_clause("lrq_3_9_class2_parent_3_5_breaker_composed_inclusive")
         .expect("breaker composed bin");
+    if head_rob.is_some() {
+        cov.sample_census1_clause("lrq_3_9_breaker_head_sparing_published_rob_head")
+            .expect("breaker head-sparing bin");
+    }
     cov
 }
 
 #[test]
 fn lsqv2_uvm_breaker_composed_parent_presentation() {
-    let _cov = run_breaker_composed_scenario();
+    let _cov = run_breaker_composed_scenario(None);
 }
 
 #[test]
 fn lsqv2_uvm_residual_breaker_coverage_closure() {
     let mut cov = Coverage::new();
     cov.merge(&run_breaker_scenario());
-    cov.merge(&run_breaker_composed_scenario());
+    cov.merge(&run_breaker_composed_scenario(None));
     for line in cov.report_lines() {
         println!("{line}");
     }
@@ -5776,6 +5860,637 @@ fn lsqv2_uvm_residual_breaker_coverage_closure() {
     assert!(
         unhit.is_empty(),
         "residual breaker coverage not closed, unhit: {}",
+        unhit.join(", ")
+    );
+}
+
+// ---------------------------------------------------------------- census slice 1
+/// Census slice 1 (2026-12-30): Parent status tick hard
+/// constants + status publication never written. Plain-Sim
+/// Parent seam (DEV-S6 precedent): stimulus through Parent
+/// external ports, responders for DTLB / D-Cache load PA,
+/// checks on sink-observed responses and the published
+/// status surface; child-state peeks only synchronize
+/// stimulus or name the tick datum under test where no
+/// external port carries it (LRQ `last_status`).
+struct CensusEnv {
+    sim: Sim,
+    sub: LsqV2Minimal,
+    sink: CompHandle<LsqV2UvmSinkCL>,
+    ins_st: (ExternalId, Caller<ParentInsertStoreReq, ParentInsertStoreResp>),
+    ins_ld: (ExternalId, Caller<ParentInsertLoadReq, ParentInsertLoadResp>),
+    ex_ld: (ExternalId, Caller<ScalarExecLoadReq, ()>),
+    sta: (ExternalId, Caller<ScalarExecStoreAddrReq, ()>),
+    std_: (ExternalId, Caller<ExecStoreDataReq, ()>),
+    commit_st: (ExternalId, Caller<ParentCommitStoresReq, ()>),
+    non_spec: (ExternalId, Caller<(usize, u32), ()>),
+    squash: (ExternalId, Caller<ParentSquashReq, ()>),
+    dtlb_r: (ExternalId, Caller<DtlbTranslateResult, ()>),
+    dc_r: (ExternalId, Caller<LoadPaResp, ()>),
+    dc_st_r: (ExternalId, Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()>),
+    mmu_answered: usize,
+    load_pa_answered: usize,
+    store_pa_answered: usize,
+}
+impl CensusEnv {
+    fn new() -> Self {
+        let mut sim = Sim::new();
+        let sub = LsqV2Minimal::build(&mut sim, "census1", 16);
+        let sink = sim.add_named("census1_sink", LsqV2UvmSinkCL::construct());
+        {
+            let mut p = sub.parent.borrow_mut();
+            bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+            bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+            bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+            bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+            bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+            bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+            bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+            bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+            bind(&mut p.ext_bc_contribution, &sink, LsqV2UvmSinkCL::recv_bc_ref());
+            bind(&mut p.ext_sbuf_empty, &sink, LsqV2UvmSinkCL::sbuf_empty_query_ref());
+        }
+        macro_rules! ext {
+            ($req:ty, $ret:ty, $callee:ident) => {{
+                let mut caller = Caller::<$req, $ret>::unbound();
+                bind(&mut caller, &sub.parent, Par::$callee());
+                let id = sim.declare_external(&caller);
+                (id, caller)
+            }};
+        }
+        let ins_st = ext!(ParentInsertStoreReq, ParentInsertStoreResp, insert_store_ref);
+        let ins_ld = ext!(ParentInsertLoadReq, ParentInsertLoadResp, insert_load_ref);
+        let ex_ld = ext!(ScalarExecLoadReq, (), execute_load_ref);
+        let sta = ext!(ScalarExecStoreAddrReq, (), execute_store_addr_ref);
+        let std_ = ext!(ExecStoreDataReq, (), execute_store_data_ref);
+        let commit_st = ext!(ParentCommitStoresReq, (), commit_stores_ref);
+        let non_spec = ext!((usize, u32), (), non_spec_inst_ready_ref);
+        let squash = ext!(ParentSquashReq, (), ic_squash_ref);
+        let dtlb_r = ext!(DtlbTranslateResult, (), dtlb_result_ref);
+        let dc_r = ext!(LoadPaResp, (), dcache_load_resp_ref);
+        let dc_st_r = ext!(nova::cl::lsq_v2::psq::PsqDcacheRespIn, (), dcache_store_resp_ref);
+        sim.elaborate().expect("elaborate census1 env");
+        CensusEnv {
+            sim,
+            sub,
+            sink,
+            ins_st,
+            ins_ld,
+            ex_ld,
+            sta,
+            std_,
+            commit_st,
+            non_spec,
+            squash,
+            dtlb_r,
+            dc_r,
+            dc_st_r,
+            mmu_answered: 0,
+            load_pa_answered: 0,
+            store_pa_answered: 0,
+        }
+    }
+    fn tick(&mut self, mut acts: Vec<(ExternalId, Box<dyn FnMut()>)>) {
+        let mut parts: Vec<(ExternalId, &mut dyn FnMut())> = acts
+            .iter_mut()
+            .map(|(id, f)| (*id, f.as_mut() as &mut dyn FnMut()))
+            .collect();
+        self.sim.tick_parts(&mut parts);
+    }
+    /// One tick, answering at most one pending DTLB request,
+    /// one load-PA beat, and one store-PA beat (cacheable,
+    /// identity-offset PA, fixed data byte).
+    fn service_tick(&mut self) {
+        let mut acts: Vec<(ExternalId, Box<dyn FnMut()>)> = Vec::new();
+        if self.mmu_answered < self.sink.borrow().mmu_cnt {
+            let req = self.sink.borrow().mmu_reqs[self.mmu_answered];
+            self.mmu_answered += 1;
+            let caller = self.dtlb_r.1.clone();
+            acts.push((
+                self.dtlb_r.0,
+                Box::new(move || {
+                    caller.call(DtlbTranslateResult {
+                        tag: req.tag,
+                        is_sq: req.is_sq,
+                        tlb_hint: req.tlb_hint,
+                        paddr: 0x8000_0000 | (req.vaddr & 0xFFFF),
+                        fault: FAULT_NONE,
+                        l1_hit: false,
+                        l1_data: 0,
+                        memory_type: MEM_TYPE_CACHEABLE,
+                    })
+                }),
+            ));
+        }
+        if self.load_pa_answered < self.sink.borrow().load_pa_cnt {
+            let req = self.sink.borrow().load_pa_reqs[self.load_pa_answered];
+            self.load_pa_answered += 1;
+            let caller = self.dc_r.1.clone();
+            acts.push((
+                self.dc_r.0,
+                Box::new(move || {
+                    let mut beat = CFLOW_BEAT_EMPTY;
+                    beat.data[0] = 0x5A;
+                    caller.call(LoadPaResp {
+                        valid: true,
+                        idx: req.idx,
+                        is_frag1: req.is_frag1,
+                        beat,
+                        fault: 0,
+                        cflow_hint: req.cflow_hint,
+                        exok: false,
+                    })
+                }),
+            ));
+        }
+        if self.store_pa_answered < self.sink.borrow().store_pa_cnt {
+            let req = self.sink.borrow().store_pa_reqs[self.store_pa_answered];
+            self.store_pa_answered += 1;
+            let caller = self.dc_st_r.1.clone();
+            acts.push((
+                self.dc_st_r.0,
+                Box::new(move || {
+                    caller.call(nova::cl::lsq_v2::psq::PsqDcacheRespIn {
+                        tag_idx: req.idx,
+                        fault: 0,
+                        exok: false,
+                    })
+                }),
+            ));
+        }
+        self.tick(acts);
+    }
+    fn service(&mut self, n: usize) {
+        for _ in 0..n {
+            self.service_tick();
+        }
+    }
+    fn insert_load(&mut self, rob: u32, strictly_ordered: bool) -> ParentInsertLoadResp {
+        let out = Rc::new(Cell::new(ParentInsertLoadResp::default()));
+        let o2 = out.clone();
+        let caller = self.ins_ld.1.clone();
+        self.tick(vec![(
+            self.ins_ld.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(1000 + rob as u64),
+                    pc: 0x8000_3000 + 4 * rob as u64,
+                    rob_idx: rob,
+                    sre_id: rob,
+                    mem_size: 8,
+                    strictly_ordered,
+                    dest_phys_reg: 20 + (rob as usize % 16),
+                    ..ParentInsertLoadReq::default()
+                }));
+            }),
+        )]);
+        let r = out.get();
+        assert!(r.accepted, "insert_load rob {rob} not accepted");
+        r
+    }
+    fn exec_load(&mut self, rob: u32, ins: ParentInsertLoadResp, strictly_ordered: bool, ss_dep: Option<u32>) {
+        let caller = self.ex_ld.1.clone();
+        self.tick(vec![(
+            self.ex_ld.0,
+            Box::new(move || {
+                caller.call(ScalarExecLoadReq {
+                    valid: true,
+                    tid: 0,
+                    rob_idx: rob,
+                    sre_id: rob,
+                    pc: 0x8000_3000 + 4 * rob as u64,
+                    lq_idx: ins.lq_idx,
+                    lq_pos: ins.lq_pos,
+                    sq_snap: ss_dep.map(|s| s + 1).unwrap_or(0),
+                    vaddr: 0x6000 + 0x100 * rob as u64,
+                    size: 8,
+                    dest_phys_reg: 20 + (rob as usize % 16),
+                    strictly_ordered,
+                    ss_dep_valid: ss_dep.is_some(),
+                    ss_dep_sq_idx: ss_dep.unwrap_or(0),
+                    ..SCALAR_EXEC_LOAD_EMPTY
+                });
+            }),
+        )]);
+    }
+    fn insert_store(&mut self, rob: u32) -> ParentInsertStoreResp {
+        let out = Rc::new(Cell::new(ParentInsertStoreResp::default()));
+        let o2 = out.clone();
+        let caller = self.ins_st.1.clone();
+        self.tick(vec![(
+            self.ins_st.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(2000 + rob as u64),
+                    pc: 0x8000_2000 + 4 * rob as u64,
+                    rob_idx: rob,
+                    mem_size: 8,
+                    ..ParentInsertStoreReq::default()
+                }));
+            }),
+        )]);
+        let r = out.get();
+        assert!(r.accepted, "insert_store rob {rob} not accepted");
+        r
+    }
+    fn sta_std(&mut self, rob: u32, st: ParentInsertStoreResp) {
+        let caller = self.sta.1.clone();
+        self.tick(vec![(
+            self.sta.0,
+            Box::new(move || {
+                caller.call(ScalarExecStoreAddrReq {
+                    valid: true,
+                    tid: 0,
+                    vsq_id: st.vsq_id,
+                    vsq_pos: st.vsq_pos,
+                    vaddr: 0x5000,
+                    size: 8,
+                    rob_idx: rob,
+                    pc: 0x8000_2000 + 4 * rob as u64,
+                    ..SCALAR_EXEC_STORE_ADDR_EMPTY
+                });
+            }),
+        )]);
+        let caller = self.std_.1.clone();
+        self.tick(vec![(
+            self.std_.0,
+            Box::new(move || {
+                caller.call(ExecStoreDataReq {
+                    valid: true,
+                    tid: 0,
+                    vsq_id: st.vsq_id,
+                    vsq_pos: st.vsq_pos,
+                    scalar_data: 0x1122_3344_5566_7788,
+                    ..EXEC_STORE_DATA_EMPTY
+                });
+            }),
+        )]);
+    }
+    fn commit_store(&mut self, rob: u32) {
+        let caller = self.commit_st.1.clone();
+        self.tick(vec![(
+            self.commit_st.0,
+            Box::new(move || {
+                let mut rh = [0u32; 8];
+                rh[0] = rob;
+                caller.call(ParentCommitStoresReq {
+                    tid: 0,
+                    youngest_seqnum: ProbeVal::new(2000 + rob as u64),
+                    retire_pos: 10,
+                    rob_head_len: 1,
+                    rob_heads: rh,
+                });
+            }),
+        )]);
+    }
+    fn non_spec(&mut self, rob: u32) {
+        let caller = self.non_spec.1.clone();
+        self.tick(vec![(
+            self.non_spec.0,
+            Box::new(move || caller.call((0usize, rob))),
+        )]);
+    }
+    fn scalar_resp_seen(&self, rob: u32) -> bool {
+        let sb = self.sink.borrow();
+        (0..sb.scalar_cnt).any(|i| sb.scalar_resps[i].valid && sb.scalar_resps[i].rob_idx == rob)
+    }
+    fn published(&self) -> nova::cl::lsq_v2::parent::PublishedFrontiers {
+        self.sub.parent.borrow().published[0]
+    }
+}
+
+fn census1_sample(cov: &mut Coverage, label: &str) {
+    cov.sample_census1_clause(label)
+        .unwrap_or_else(|l| panic!("illegal census1 coverage bin {l}"));
+}
+
+/// C_SO wake (LRQ §3.2, Parent §3.4 `rob_head`): a
+/// strictly-ordered load waits in the LRQ until the
+/// non-speculative head notification names its rob_idx;
+/// the Parent must publish that head into the LRQ status
+/// tick. With the hard-constant `rob_head = 0` the entry
+/// never wakes.
+fn census1_scenario_rob_head_c_so_wake() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    let ins = env.insert_load(5, true);
+    env.exec_load(5, ins, true, None);
+    env.service(30);
+    assert!(
+        !env.scalar_resp_seen(5),
+        "strictly-ordered load completed before reaching ROB head (LRQ C_SO)"
+    );
+    env.non_spec(5);
+    env.service(4);
+    assert_eq!(
+        env.sub.lrq.borrow().last_status.rob_head[0],
+        5,
+        "LRQ status tick rob_head must publish the non-spec head rob 5 (Parent 3.4)"
+    );
+    let mut done = false;
+    for _ in 0..80 {
+        env.service_tick();
+        if env.scalar_resp_seen(5) {
+            done = true;
+            break;
+        }
+    }
+    assert!(
+        done,
+        "C_SO load never woke after non_spec head notification rob 5 \
+         (Parent 3.4 rob_head publication into LRQ status tick)"
+    );
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "parent_3_4_rob_head_c_so_wake");
+    cov
+}
+
+/// `rar_full` / `raw_full` tick sources (Parent §1.2a rows
+/// 20/21, RAR §3.5, RAW §1.4): capacity state is injected
+/// into the child free lists (the composed fill path is
+/// the load pipeline's own registration, exercised
+/// elsewhere); the tick datum the LRQ consumes must track
+/// the child flags in both directions. Hard-constant
+/// `false` fails the first leg.
+fn census1_scenario_rar_raw_full_tick() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    env.sub.rar.borrow_mut().free_list.count = 5; // < 2*LoadPorts
+    env.sub.raw.borrow_mut().free_list.count = 3; // prealloc window shut
+    env.service(4);
+    let st = env.sub.lrq.borrow().last_status;
+    assert!(
+        st.rar_full,
+        "LRQ status tick rar_full=false with RAR free_count=5 < 2*LoadPorts (RAR 3.5)"
+    );
+    assert!(
+        st.raw_full,
+        "LRQ status tick raw_full=false with RAW free_count=3 (RAW 1.4)"
+    );
+    env.sub.rar.borrow_mut().free_list.count = 24;
+    env.sub.raw.borrow_mut().free_list.count = 12;
+    env.service(4);
+    let st = env.sub.lrq.borrow().last_status;
+    assert!(!st.rar_full, "rar_full stuck true after RAR space reopened");
+    assert!(!st.raw_full, "raw_full stuck true after RAW space reopened");
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "parent_1_2a_rar_raw_full_tick_sources");
+    cov
+}
+
+/// `dcache_load_pa_rdy` tick source (LRQ §1.2/§3.3 C_DM
+/// ready gate): the level is the Parent external
+/// load-PA port's ready. A not-ready sink must read low
+/// on every bank in the tick; hard-constant `true` fails.
+fn census1_scenario_dcache_rdy_tick() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    env.sink.borrow_mut().load_pa_ready = false;
+    env.service(4);
+    let st = env.sub.lrq.borrow().last_status;
+    assert!(
+        st.dcache_load_pa_rdy.iter().all(|r| !*r),
+        "LRQ status tick dcache_load_pa_rdy={:?} with load-PA sink not ready (LRQ 3.3)",
+        st.dcache_load_pa_rdy
+    );
+    env.sink.borrow_mut().load_pa_ready = true;
+    env.service(4);
+    let st = env.sub.lrq.borrow().last_status;
+    assert!(
+        st.dcache_load_pa_rdy.iter().all(|r| *r),
+        "dcache_load_pa_rdy stuck low after sink ready"
+    );
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "lrq_3_3_dcache_load_pa_rdy_tick_source");
+    cov
+}
+
+/// Stale `block_ref` liveness (LRQ §3.2): a C_MA load
+/// waits on a predicted store; squashing the store (the
+/// load survives) marks its VSQ entry, and the wait must
+/// clear by the liveness gate without any frontier
+/// advance. Empty stale mask + held frontier = no wake.
+fn census1_scenario_stale_block_ref_wake() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    // StoreSet prediction can name a younger store: the
+    // load (rob 1) waits on the store (rob 2), so a
+    // squash at the store leaves the load live.
+    let st = env.insert_store(2);
+    let ins = env.insert_load(1, false);
+    env.exec_load(1, ins, false, Some(st.vsq_id));
+    env.service(30);
+    assert!(
+        !env.scalar_resp_seen(1),
+        "C_MA load completed while predicted store unresolved"
+    );
+    // Squash the store only: boundary rob 2 inclusive,
+    // load frontier past the load so it survives.
+    let caller = env.squash.1.clone();
+    let lq_snap = ins.lq_pos + 1;
+    let vsq_snap = st.vsq_pos;
+    env.tick(vec![(
+        env.squash.0,
+        Box::new(move || {
+            caller.call(ParentSquashReq {
+                tid: 0,
+                boundary_rob_idx: 2,
+                vsq_snap_pos: vsq_snap,
+                lq_snap_pos: lq_snap,
+                include_inst: true,
+            })
+        }),
+    )]);
+    let mut done = false;
+    for _ in 0..80 {
+        env.service_tick();
+        if env.scalar_resp_seen(1) {
+            done = true;
+            break;
+        }
+    }
+    assert!(
+        done,
+        "C_MA load never woke after predicted store squashed \
+         (LRQ 3.2 stale block_ref liveness gate)"
+    );
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "lrq_3_2_stale_block_ref_liveness_wake");
+    cov
+}
+
+/// RAR stale-target gate (RAR §3.3 #4): a registration
+/// whose VLQ target is not allocated frees by the
+/// liveness arm even ahead of `ld_wb_ptr`. Registration
+/// state is injected (composed registration is the load
+/// pipeline's); empty stale mask leaves it allocated.
+fn census1_scenario_rar_stale_target_free() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    {
+        let mut rar = env.sub.rar.borrow_mut();
+        rar.entries[3] = nova::cl::lsq_v2::rar::RarEntry {
+            allocated: true,
+            tid: 0,
+            rob_idx: 40,
+            uop_idx: 0,
+            lq_idx: 5,
+            released: false,
+            is_nc_or_device: false,
+        };
+        rar.free_list.allocated =
+            nova::cl::lsq_v2::lq_support::pure::mask_set(rar.free_list.allocated, 3);
+        rar.free_list.count = 23;
+    }
+    env.service(6);
+    assert!(
+        !env.sub.rar.borrow().entries[3].allocated,
+        "RAR registration with stale VLQ target (lq_idx 5, no VLQ entry) \
+         never freed (RAR 3.3 liveness gate)"
+    );
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "rar_3_3_stale_target_liveness_free");
+    cov
+}
+
+/// Status publication + frontier values + retire-ready
+/// hold (Parent §3.4, PSQ §3.8): one store, commit event
+/// presented once before STA. The published table must
+/// show the held frontiers, `sq_empty=false`,
+/// `has_stores_to_wb=true`, and the bc free counts; the
+/// retire walk must hold until resident + RAW-complete
+/// and then drain with no second commit event; after
+/// drain the publication must clear.
+fn census1_scenario_publication_frontiers() -> Coverage {
+    let mut env = CensusEnv::new();
+    env.service(2);
+    let st = env.insert_store(1);
+    env.service(4);
+    let p = env.published();
+    assert!(!p.sq_empty, "published sq_empty=true with a live store (Parent 3.4)");
+    assert!(
+        p.has_stores_to_wb,
+        "published has_stores_to_wb=false with a live store (Parent 3.4)"
+    );
+    assert_eq!(p.free_lq, 24, "published free_lq (bc_free_lq_entries)");
+    assert_eq!(
+        p.free_sq, 22,
+        "published free_sq = min(VSQ_free=31, free_credits=22) (Parent 3.4)"
+    );
+    // Frontier convention (existing tick form): last passed
+    // VSQ id; the pos-0 store holds every frontier at -1.
+    assert_eq!(p.st_addr_ready, 127, "published st_addr_ready held at pos-0 store");
+    assert_eq!(p.drain, 127, "published drain held at pos-0 store");
+    assert_eq!(p.retire_ready, 127, "published retire_ready held at pos-0 store");
+    assert_eq!(p.psq_cmt_ptr, 0, "published psq_cmt_ptr held at pos-0 store");
+    let bc = env.sink.borrow().last_bc;
+    assert_eq!(bc.free_lq_entries[0], 24, "bc_contribution free_lq_entries");
+    assert_eq!(bc.free_sq_entries[0], 22, "bc_contribution free_sq_entries");
+    assert!(
+        !bc.iew_has_stores_to_wb[0],
+        "bc iew_has_stores_to_wb before canWB (count form, Parent 3.4)"
+    );
+    // Single early commit event, then STA/STD: drain must
+    // follow residency + RAW completion without re-commit.
+    env.commit_store(1);
+    env.service(4);
+    assert_eq!(
+        env.sink.borrow().store_pa_cnt,
+        0,
+        "store drained before STA/residency (retire_ready hold, PSQ 3.8)"
+    );
+    env.sta_std(1, st);
+    let mut drained = false;
+    for _ in 0..120 {
+        env.service_tick();
+        if env.sink.borrow().store_pa_cnt >= 1 {
+            drained = true;
+            break;
+        }
+    }
+    assert!(
+        drained,
+        "store never drained after single early commit + STA/STD \
+         (retire walk re-run / retire_ready frontier)"
+    );
+    env.service(8);
+    let p = env.published();
+    assert!(p.sq_empty, "published sq_empty=false after drain completed");
+    assert!(
+        !p.has_stores_to_wb,
+        "published has_stores_to_wb=true after drain with sbuf empty"
+    );
+    // sbuf term: a live Sbuffer entry alone holds the
+    // predicate (Parent §3.4, L1DCache §1.17).
+    env.sink.borrow_mut().sbuf_empty_val = false;
+    env.service(4);
+    let p = env.published();
+    assert!(
+        p.has_stores_to_wb,
+        "published has_stores_to_wb=false with live Sbuffer entry (sbuf_empty term)"
+    );
+    assert!(
+        env.sink.borrow().last_bc.iew_has_stores_to_wb[0],
+        "bc iew_has_stores_to_wb=false with live Sbuffer entry"
+    );
+    env.sink.borrow_mut().sbuf_empty_val = true;
+    env.service(4);
+    assert!(
+        !env.published().has_stores_to_wb,
+        "has_stores_to_wb stuck true after Sbuffer emptied"
+    );
+    let mut cov = Coverage::new();
+    census1_sample(&mut cov, "parent_3_4_publication_frontier_values");
+    census1_sample(&mut cov, "parent_3_4_bc_contribution_sbuf_term");
+    census1_sample(&mut cov, "psq_3_8_retire_ready_hold_single_commit");
+    cov
+}
+
+#[test]
+fn lsqv2_uvm_census1_rob_head_c_so_wake() {
+    let _cov = census1_scenario_rob_head_c_so_wake();
+}
+#[test]
+fn lsqv2_uvm_census1_rar_raw_full_tick() {
+    let _cov = census1_scenario_rar_raw_full_tick();
+}
+#[test]
+fn lsqv2_uvm_census1_dcache_rdy_tick() {
+    let _cov = census1_scenario_dcache_rdy_tick();
+}
+#[test]
+fn lsqv2_uvm_census1_stale_block_ref_wake() {
+    let _cov = census1_scenario_stale_block_ref_wake();
+}
+#[test]
+fn lsqv2_uvm_census1_rar_stale_target_free() {
+    let _cov = census1_scenario_rar_stale_target_free();
+}
+#[test]
+fn lsqv2_uvm_census1_publication_frontiers() {
+    let _cov = census1_scenario_publication_frontiers();
+}
+#[test]
+fn lsqv2_uvm_census1_coverage_closure() {
+    let mut cov = Coverage::new();
+    cov.merge(&run_breaker_composed_scenario(Some(2)));
+    cov.merge(&census1_scenario_rob_head_c_so_wake());
+    cov.merge(&census1_scenario_rar_raw_full_tick());
+    cov.merge(&census1_scenario_dcache_rdy_tick());
+    cov.merge(&census1_scenario_stale_block_ref_wake());
+    cov.merge(&census1_scenario_rar_stale_target_free());
+    cov.merge(&census1_scenario_publication_frontiers());
+    for line in cov.report_lines() {
+        println!("{line}");
+    }
+    let unhit = cov.unhit_census1();
+    assert!(
+        unhit.is_empty(),
+        "census slice1 coverage not closed, unhit: {}",
         unhit.join(", ")
     );
 }

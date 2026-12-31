@@ -496,6 +496,16 @@ pub struct PsqFrontiers {
     pub visibility: u32,
     pub raw_visibility: u32,
     pub sq_empty: bool,
+    /// Oldest VSQ position holding `retire_ready`
+    /// (PSQ §3.8), or the tip when no entry holds it.
+    /// Positions below it are retire-ready.
+    pub retire_ready_pos: u64,
+    /// Oldest VSQ position holding `psq_cmt_ptr`
+    /// (PSQ §3.8 full-residency fold), or the tip.
+    pub psq_cmt_ptr: u64,
+    /// canWB-marked, not-yet-drained uops of this tid
+    /// (Parent §2 `state_stores_to_wb` count form).
+    pub stores_to_wb: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1059,6 +1069,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 visibility: 0,
                 raw_visibility: 0,
                 sq_empty: true,
+                retire_ready_pos: 0,
+                psq_cmt_ptr: 0,
+                stores_to_wb: 0,
             };
         }
         let pt = self.vsq_pt();
@@ -1068,19 +1081,46 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         let mut min_data_pos = u64::MAX;
         let mut min_drain_pos = u64::MAX;
         let mut min_vis_pos = u64::MAX;
+        let mut min_retire_pos = u64::MAX;
+        let mut min_cmt_pos = u64::MAX;
+        let mut stores_to_wb = 0usize;
         let mut k = 0usize;
         while k < pt {
             let m = self.uop_meta[tid * pt + k];
             if m.live {
-                any_live = true;
+                // Drained form (sta_done, empty link list) is
+                // settled: it neither holds a frontier nor
+                // makes the SQ non-empty. A zero-byte barrier
+                // placeholder is outside every frontier
+                // candidate set (PSQ §3.8); its drain-gate
+                // hold fact (barrier_processed) is VSQ state
+                // this scan does not carry.
+                let drained_form = m.sta_done && m.link_head == PSQ_IDX_NONE;
+                let placeholder = m.barrier && m.ns_ls_elem_resv == 0;
+                if !drained_form && !placeholder {
+                    any_live = true;
+                }
+                if m.can_wb && m.link_head != PSQ_IDX_NONE {
+                    stores_to_wb += 1;
+                }
                 let mut has_unaddr = !m.sta_done;
                 let mut has_undata = !m.sta_done;
-                let has_undrain = m.link_head != PSQ_IDX_NONE;
+                let has_undrain = m.link_head != PSQ_IDX_NONE || !m.sta_done;
                 let mut has_unvis = !m.sta_done;
+                let mut resident = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                let mut raw_complete = resident;
                 let mut cur = m.link_head;
                 let mut hops = 0usize;
                 while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
                     let e = self.entries[cur as usize];
+                    if !e.allocated || e.cancel_marked || e.no_valid_translation {
+                        resident = false;
+                    }
+                    if !e.allocated || e.cancel_marked {
+                        raw_complete = false;
+                    } else if !e.has_exception && !e.raw_check_settled {
+                        raw_complete = false;
+                    }
                     if e.allocated && !e.cancel_marked && !e.has_exception {
                         if !e.addr_valid {
                             has_unaddr = true;
@@ -1094,6 +1134,26 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     }
                     cur = e.link_next;
                     hops += 1;
+                }
+                if hops != m.ps_ls_elem_latched as usize {
+                    resident = false;
+                    raw_complete = false;
+                }
+                if !placeholder && !drained_form {
+                    // retire_ready (PSQ §3.8): oldest live
+                    // store-byte entry not yet resident +
+                    // RAW-complete; granted (canWB) entries
+                    // are settled out of the candidate set.
+                    if !m.can_wb && !(resident && raw_complete) && m.vsq_pos < min_retire_pos {
+                        min_retire_pos = m.vsq_pos;
+                    }
+                    // psq_cmt_ptr fold: advances over
+                    // resident + check-complete or drained;
+                    // pre-STA / Nacked / replay / partial /
+                    // check-pending entries hold it.
+                    if !(resident && raw_complete) && m.vsq_pos < min_cmt_pos {
+                        min_cmt_pos = m.vsq_pos;
+                    }
                 }
                 if has_unaddr && m.vsq_pos < min_addr_pos {
                     min_addr_pos = m.vsq_pos;
@@ -1141,6 +1201,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             visibility: types::pure::age_key(vs_pos, w),
             raw_visibility: types::pure::age_key(raw_vs_pos, w),
             sq_empty: !any_live,
+            retire_ready_pos: if min_retire_pos == u64::MAX {
+                tip
+            } else {
+                min_retire_pos
+            },
+            psq_cmt_ptr: if min_cmt_pos == u64::MAX {
+                tip
+            } else {
+                min_cmt_pos
+            },
+            stores_to_wb,
         }
     }
 

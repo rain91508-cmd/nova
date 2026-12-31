@@ -3450,6 +3450,13 @@ impl<
             &pl2,
             Pl2T::order_req_ref(),
         );
+        // L1D Sbuffer-empty status (L1DCache §1.17) feeds
+        // the LSQ has_stores_to_wb publication/bc term.
+        bind(
+            &mut core.iew.lsq.borrow_mut().sbuf_empty_in,
+            &l1d,
+            L1dT::sbuf_empty_ref(),
+        );
         bind(
             &mut pl2.borrow_mut().order_done,
             &core.iew.lsq,

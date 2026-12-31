@@ -25,7 +25,8 @@ use crate::cl::rename_map::RenameMapCL;
 use crate::cl::rob::{ROBCL, ROB_POLICY_DYNAMIC};
 use crate::cl::types::{
     BACCommitInfo, BranchType, CommitOutputBus, DispatchBackwardContrib, FrontendBackwardCtrl,
-    IEWBackwardContrib, IEWSquashReq, IQBackwardContrib, RenameBackwardCtrl,
+    IEWBackwardContrib, IEWSquashReq, IQBackwardContrib, LsqBackwardContrib,
+    RenameBackwardCtrl,
     RenameROBSquashWalkReq, RenameROBSquashWalkResp,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, Pending, Sim, ProbeVal};
@@ -67,6 +68,10 @@ pub mod pure {
             r.iew_block = iew.dispatch.iew_block;
             r.iew_unblock = iew.dispatch.iew_unblock;
             r.free_iq_entries = iew.iq.free_iq_entries;
+            // LSQ bc_contribution (Parent §3.4) replaces
+            // the former hard-coded free counts.
+            r.free_lq_entries = iew.lsq.free_lq_entries;
+            r.free_sq_entries = iew.lsq.free_sq_entries;
         }
         r
     }
@@ -219,6 +224,7 @@ pub struct O3ControlBridgeCL<const NT: usize = MAX_THREADS> {
     #[state(default = IEWBackwardContrib {
         dispatch: DispatchBackwardContrib { iew_block: [false; NT], iew_unblock: [false; NT] },
         iq: IQBackwardContrib { used_iq: [false; NT], free_iq_entries: [64; NT] },
+        lsq: LsqBackwardContrib { free_lq_entries: [32; NT], free_sq_entries: [32; NT], iew_has_stores_to_wb: [false; NT] },
     })]
     state_iew: IEWBackwardContrib<NT>,
 

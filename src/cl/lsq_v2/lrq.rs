@@ -317,6 +317,19 @@ pub struct LrqStatusTick<const NT: usize = 1> {
     pub stale_block_ref_mask: EntryMask,
 }
 
+/// Stale-target probe for the Parent status tick: the
+/// entry's wait target identity, from which the Parent
+/// computes `stale_block_ref_mask` (LRQ §3.2 liveness
+/// gate) against VSQ allocated/marked state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LrqStaleTarget {
+    pub allocated: bool,
+    pub tid: usize,
+    pub cause: u8,
+    pub block_ref: u32,
+    pub block_ref_is_strict: bool,
+}
+
 /// Banked re-issue output to LoadUnit instance `bank` s0 (LRQ §1.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LrqReissueItem {
@@ -744,6 +757,27 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
     #[callee]
     pub fn free_count(&self) -> usize {
         lq_support::pure::fl_free_count(&self.free_list)
+    }
+
+    #[callee]
+    pub fn stale_target(&self, idx: usize) -> LrqStaleTarget {
+        if idx >= LRQ_SZ {
+            return LrqStaleTarget {
+                allocated: false,
+                tid: 0,
+                cause: 0,
+                block_ref: 0,
+                block_ref_is_strict: false,
+            };
+        }
+        let e = self.entries[idx];
+        LrqStaleTarget {
+            allocated: e.allocated,
+            tid: e.uop.tid,
+            cause: e.cause,
+            block_ref: e.block_ref,
+            block_ref_is_strict: e.uop.block_ref_is_strict,
+        }
     }
 
     // ---- ONCE: emit staged outputs ----

@@ -4727,10 +4727,33 @@ pub struct IEWSquashReq {
     pub rob_squashing: bool,
 }
 
+/// LSQ backward-control contribution (Parent §3.4):
+/// rename free LQ/SQ entry counts and the IEW
+/// stores-to-writeback predicate. The default free
+/// counts preserve rename behaviour before the first
+/// LSQ contribution lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LsqBackwardContrib<const NT: usize = 1> {
+    pub free_lq_entries: [usize; NT],
+    pub free_sq_entries: [usize; NT],
+    pub iew_has_stores_to_wb: [bool; NT],
+}
+
+impl<const NT: usize> Default for LsqBackwardContrib<NT> {
+    fn default() -> Self {
+        Self {
+            free_lq_entries: [32; NT],
+            free_sq_entries: [32; NT],
+            iew_has_stores_to_wb: [false; NT],
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct IEWBackwardContrib<const NT: usize = 1> {
     pub dispatch: DispatchBackwardContrib<NT>,
     pub iq: IQBackwardContrib<NT>,
+    pub lsq: LsqBackwardContrib<NT>,
 }
 
 impl<const NT: usize> Default for IEWBackwardContrib<NT> {
@@ -4738,6 +4761,7 @@ impl<const NT: usize> Default for IEWBackwardContrib<NT> {
         Self {
             dispatch: DispatchBackwardContrib::default(),
             iq: IQBackwardContrib::default(),
+            lsq: LsqBackwardContrib::default(),
         }
     }
 }

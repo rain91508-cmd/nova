@@ -26,8 +26,10 @@ use crate::cl::lsq_v2::merge_buffer::{
     MbCreateVecLoadOut, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE,
 };
 use crate::cl::lsq_v2::parent::{
-    LsqV2ParentCL, LsqV2Subsystem, ParentCommitLoadsReq, ParentCommitStoresReq,
-    ParentInsertLoadReq, ParentInsertStoreReq, ParentScalarRespOut, ParentSquashReq,
+    LsqV2ParentCL, LsqV2Subsystem, PairedNeighbourSinkCL, ParentCommitLoadsReq,
+    ParentCommitStoresReq,
+    ParentBcContribution, ParentInsertLoadReq, ParentInsertStoreReq, ParentScalarRespOut,
+    ParentSquashReq,
     ParentViolationSignal, ParentWakeupOut, PARENT_SCALAR_RESP_EMPTY, PARENT_WAKEUP_EMPTY,
     WAKE_EARLY, WAKE_NACK,
 };
@@ -51,11 +53,13 @@ use crate::cl::types::{
     EvictNotify, FUEarlyCompleteMsg, FaultInfo, IEWCommitLsqSquash, LQCommitLoadsReq,
     LSQExecLoadReq, LSQExecStoreReq, LSQExecVecLoadReq, LSQExecVecStoreReq, LSQExecuteRespBundle,
     LSQInsertLoadReq, LSQInsertStoreReq, LSQSquashReq, LoadDCacheResp, LoadToDCacheReq,
+    LsqBackwardContrib,
     SQCommitStoresReq, SQSetStoreDataReq, SQStoreCompleteReq, StoreToDCacheReq, TranslateReq,
     TranslateResult, VMContext, CBO_NONE, FAULT_NONE, IEW_CMT_LSQ_SQ_EMPTY,
 };
 use ratchet::{
-    bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Pending, PendingBatch, ProbeVal, Sim,
+    bind, cl_component, cl_impl, Caller, ClTrace, CompHandle, Next, Pending, PendingBatch,
+    ProbeVal, Sim,
 };
 
 pub const CORE_LQ_SZ: usize = PARITY_VLQ_SIZE; // 120
@@ -723,6 +727,15 @@ pub struct LsqV2CoreBridgeCL<
     pending_v2_kill_rc: PendingBatch<(usize, usize), 16>,
     #[pending]
     pending_v2_store_replay: PendingBatch<(usize, u64, bool), 8>,
+    #[pending]
+    pending_v2_bc: Pending<ParentBcContribution<NT>>,
+    /// Registered L1D Sbuffer-empty status: polled in the
+    /// once pass (callee bodies make no interface calls),
+    /// read combinationally by the Parent query.
+    #[state(default = true)]
+    state_sbuf_empty: bool,
+    #[next]
+    state_sbuf_empty_next: Next<bool>,
 
     // Outbound callers to core & memory hierarchy.
     #[caller]
@@ -757,6 +770,15 @@ pub struct LsqV2CoreBridgeCL<
     /// TLBI queue sync-complete report to the controller.
     #[caller]
     pub lsq_tlbi_sync_comp: Caller<usize, ()>,
+    /// LSQ backward-control contribution to the IEW
+    /// bridge (Parent §3.4).
+    #[caller]
+    pub lsq_bc_out: Caller<LsqBackwardContrib<NT>, ()>,
+    /// L1D Sbuffer-empty status query (L1DCache §1.17),
+    /// bound by the core composer; unbound reads empty
+    /// (testbench tie).
+    #[caller]
+    pub sbuf_empty_in: Caller<(), bool>,
 
     // Outbound callers into LsqV2ParentCL (unified scalar + vector path).
     #[caller]
@@ -986,6 +1008,14 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         self.pending_v2_ld_pa.push(r);
     }
     #[callee]
+    pub fn v2_recv_bc(&mut self, bc: ParentBcContribution<NT>) {
+        self.pending_v2_bc.set(bc);
+    }
+    #[callee]
+    pub fn v2_sbuf_empty(&self) -> bool {
+        self.state_sbuf_empty
+    }
+    #[callee]
     pub fn v2_recv_store_pa(&mut self, r: PsqDrainPaReq) {
         self.pending_v2_st_pa.push(r);
     }
@@ -1028,6 +1058,17 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
     #[once]
     pub fn up_process(&mut self) {
+        // Registered sbuf status poll + bc forward (once
+        // phase owns interface calls).
+        self.state_sbuf_empty_next
+            .set(self.sbuf_empty_in.try_call(()).unwrap_or(true));
+        if let Some(bc) = self.pending_v2_bc.try_consume() {
+            let _ = self.lsq_bc_out.try_call(LsqBackwardContrib {
+                free_lq_entries: bc.free_lq_entries,
+                free_sq_entries: bc.free_sq_entries,
+                iew_has_stores_to_wb: bc.iew_has_stores_to_wb,
+            });
+        }
         let mut delta = CORE_ISSUE_DELTA_EMPTY;
         // Order-cut consumer state (PL2 spec 6.3): a registered
         // completion releases held successors; commit clears
@@ -2942,6 +2983,7 @@ impl OrderCutSinkCL {
 pub struct LsqV2Core<const NT: usize = 1> {
     pub bridge: CompHandle<LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, NT>>,
     pub order_cut_sink: CompHandle<OrderCutSinkCL>,
+    pub bc_sink: CompHandle<PairedNeighbourSinkCL<NT>>,
     pub sub: LsqV2Subsystem<
         PARITY_VLQ_SIZE,
         PARITY_VSQ_SIZE,
@@ -2987,6 +3029,23 @@ impl<const NT: usize> LsqV2Core<NT> {
             &mut order_cut_sink.borrow_mut().order_done_out,
             &bridge,
             LsqV2CoreBridgeCL::<CORE_LQ_SZ, CORE_SQ_SZ, NT>::order_done_in_ref(),
+        );
+        // Default bc/sbuf neighbours: contribution dropped
+        // and sbuf tied empty until the composed IEW bridge
+        // and L1D are bound in their place (last bind wins).
+        let bc_sink = sim.add_named(
+            &format!("{prefix}.bc_sink"),
+            PairedNeighbourSinkCL::<NT>::construct(),
+        );
+        bind(
+            &mut bridge.borrow_mut().lsq_bc_out,
+            &bc_sink,
+            PairedNeighbourSinkCL::<NT>::recv_lsq_bc_ref(),
+        );
+        bind(
+            &mut bridge.borrow_mut().sbuf_empty_in,
+            &bc_sink,
+            PairedNeighbourSinkCL::<NT>::sbuf_empty_ref(),
         );
 
         {
@@ -3051,6 +3110,8 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut p.ext_async_fault, &bridge, BrT::<NT>::v2_recv_async_fault_ref());
             bind(&mut p.ext_kill_rc, &bridge, BrT::<NT>::v2_recv_kill_rc_ref());
             bind(&mut p.ext_store_replay, &bridge, BrT::<NT>::v2_recv_store_replay_ref());
+            bind(&mut p.ext_bc_contribution, &bridge, BrT::<NT>::v2_recv_bc_ref());
+            bind(&mut p.ext_sbuf_empty, &bridge, BrT::<NT>::v2_sbuf_empty_ref());
         }
         {
             type BrT<const N: usize> = LsqV2CoreBridgeCL<CORE_LQ_SZ, CORE_SQ_SZ, N>;
@@ -3061,6 +3122,7 @@ impl<const NT: usize> LsqV2Core<NT> {
         Self {
             bridge,
             order_cut_sink,
+            bc_sink,
             sub,
         }
     }

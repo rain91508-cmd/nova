@@ -663,6 +663,28 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         self.entries[idx].allocated && !self.entries[idx].marked
     }
 
+    /// `resp_frontier` position (PSQ §3.8): oldest live
+    /// entry with `resp_pending` set, as the last passed
+    /// position (`min - 1`, wrapping at 0); the enqueue tip
+    /// minus one when no entry holds it. Parent publishes
+    /// it and the retire walk latches it for the FENCE
+    /// free gate.
+    #[callee]
+    pub fn resp_frontier_pos(&self, tid: usize) -> u64 {
+        assert!(tid < NT, "VSQ::resp_frontier_pos tid out of range");
+        let pt = self.pt();
+        let mut p = self.dealloc_ptr[tid];
+        while p < self.enq_ptr[tid] {
+            let idx = tid * pt + ((p as usize) % pt);
+            let e = self.entries[idx];
+            if e.allocated && e.resp_pending {
+                return p.wrapping_sub(1);
+            }
+            p += 1;
+        }
+        self.enq_ptr[tid].wrapping_sub(1)
+    }
+
     #[callee]
     pub fn entry_read(&self, req: VsqEntryRef) -> VsqEntry {
         assert!(req.tid < NT, "VSQ::entry_read tid out of range");

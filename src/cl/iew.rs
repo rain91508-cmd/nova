@@ -49,6 +49,7 @@ use crate::cl::types::{
     DispatchBackwardContrib, DispatchSquashReq, FUEarlyCompleteMsg, FUPoolSquashReq,
     IEWBackwardContrib, IEWCommitBranchSquash, IEWCommitLsqSquash, IEWSquashReq, IEWToCommitReq,
     IQBackwardContrib, IQDepReq, LSQExecVecLoadReq, LSQExecVecStoreReq, LSQExecuteRespBundle,
+    LsqBackwardContrib,
     LSQSquashReq, ROSquashReq,
     SQSetStoreDataReq, WBMispredictEvent, WBReportQuery, WBResolveEvent, IEW_CMT_BRANCH_SQ_EMPTY,
     IEW_CMT_LSQ_SQ_EMPTY, LSQ_EXEC_RESP_EMPTY,
@@ -61,6 +62,7 @@ pub mod pure {
     use crate::cl::params::ISSUE_WIDTH_BRANCH;
     use crate::cl::types::{
         DispatchBackwardContrib, IEWBackwardContrib, IEWToCommitReq, IQBackwardContrib,
+        LsqBackwardContrib,
         IEW_CMT_BRANCH_SQ_EMPTY, IEW_CMT_LSQ_SQ_EMPTY,
     };
 
@@ -81,6 +83,11 @@ pub mod pure {
             iq: IQBackwardContrib {
                 used_iq: [false; NT],
                 free_iq_entries: [0; NT],
+            },
+            lsq: LsqBackwardContrib {
+                free_lq_entries: [32; NT],
+                free_sq_entries: [32; NT],
+                iew_has_stores_to_wb: [false; NT],
             },
         }
     }
@@ -103,6 +110,10 @@ pub struct IEWBridgeCL<const NT: usize = MAX_THREADS> {
     state_iq_bc_valid: bool,
     #[state(default = IQBackwardContrib { used_iq: [false; NT], free_iq_entries: [0; NT] })]
     state_iq_bc: IQBackwardContrib<NT>,
+    #[state(default = false)]
+    state_lsq_bc_valid: bool,
+    #[state(default = LsqBackwardContrib { free_lq_entries: [32; NT], free_sq_entries: [32; NT], iew_has_stores_to_wb: [false; NT] })]
+    state_lsq_bc: LsqBackwardContrib<NT>,
 
     // Layer-1 pending inputs.
     #[pending(vis = bypass)]
@@ -119,6 +130,8 @@ pub struct IEWBridgeCL<const NT: usize = MAX_THREADS> {
     pending_disp_bc: Pending<DispatchBackwardContrib<NT>>,
     #[pending]
     pending_iq_bc: Pending<IQBackwardContrib<NT>>,
+    #[pending]
+    pending_lsq_bc: Pending<LsqBackwardContrib<NT>>,
 
     // Squash fanout callers.
     #[caller]
@@ -189,6 +202,11 @@ impl<const NT: usize> IEWBridgeCL<NT> {
     #[callee]
     pub fn iq_bc_in(&mut self, bc: IQBackwardContrib<NT>) {
         self.pending_iq_bc.set(bc);
+    }
+
+    #[callee]
+    pub fn lsq_bc_in(&mut self, bc: LsqBackwardContrib<NT>) {
+        self.pending_lsq_bc.set(bc);
     }
 
     #[once]
@@ -275,13 +293,18 @@ impl<const NT: usize> IEWBridgeCL<NT> {
         }
 
         // 3. Forward aggregated backward control contribution.
-        if (self.state_disp_bc_valid || self.state_iq_bc_valid) && self.bc_out.rdy() {
+        if (self.state_disp_bc_valid || self.state_iq_bc_valid || self.state_lsq_bc_valid)
+            && self.bc_out.rdy()
+        {
             let mut bc = pure::empty_bc::<NT>();
             if self.state_disp_bc_valid {
                 bc.dispatch = self.state_disp_bc;
             }
             if self.state_iq_bc_valid {
                 bc.iq = self.state_iq_bc;
+            }
+            if self.state_lsq_bc_valid {
+                bc.lsq = self.state_lsq_bc;
             }
             self.bc_out.call(bc);
         }
@@ -355,6 +378,11 @@ impl<const NT: usize> IEWBridgeCL<NT> {
         if let Some(q) = self.pending_iq_bc.try_consume() {
             self.state_iq_bc_valid = true;
             self.state_iq_bc = q;
+        }
+        self.state_lsq_bc_valid = false;
+        if let Some(q) = self.pending_lsq_bc.try_consume() {
+            self.state_lsq_bc_valid = true;
+            self.state_lsq_bc = q;
         }
     }
 }
@@ -738,6 +766,7 @@ impl<const NT: usize, const LQ_SZ: usize, const SQ_SZ: usize> IEW<NT, LQ_SZ, SQ_
             );
         }
         bind(&mut iq.borrow_mut().bc_contribution, &bridge, BridgeT::<NT>::iq_bc_in_ref());
+        bind(&mut lsq.borrow_mut().lsq_bc_out, &bridge, BridgeT::<NT>::lsq_bc_in_ref());
 
         // 3. ReadOperand[0..4] -> PRF, WriteBack, CSR, FUPool, Adapter.
         {

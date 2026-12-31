@@ -111,6 +111,17 @@ pub struct RarSquashReq {
     pub include_inst: bool,
 }
 
+/// Stale-target probe for the Parent status tick: the
+/// registration's VLQ target identity, from which the
+/// Parent computes the frontier tick `stale_mask`
+/// (RAR §3.3 #4 liveness gate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct RarStaleTarget {
+    pub allocated: bool,
+    pub tid: usize,
+    pub lq_idx: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct RarFrontierTick<const NT: usize = 1> {
     pub ld_wb_ptr: [u32; NT],
@@ -221,6 +232,23 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
     #[callee]
     pub fn free_count(&self) -> usize {
         lq_support::pure::fl_free_count(&self.free_list)
+    }
+
+    #[callee]
+    pub fn stale_target(&self, idx: usize) -> RarStaleTarget {
+        if idx >= RAR_SZ {
+            return RarStaleTarget {
+                allocated: false,
+                tid: 0,
+                lq_idx: 0,
+            };
+        }
+        let e = self.entries[idx];
+        RarStaleTarget {
+            allocated: e.allocated,
+            tid: e.tid,
+            lq_idx: e.lq_idx,
+        }
     }
 
     // ---- Intra-pass commit order (RAR §4: 1 squash -> 2 release -> 3 alloc_and_query -> 4 frees -> 5 commit) ----

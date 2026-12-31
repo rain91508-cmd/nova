@@ -397,6 +397,17 @@ pub mod pure {
         (counter & mask) as u32
     }
 
+    /// Reconstruct the absolute queue position of an age
+    /// key against the enqueue tip: the youngest position
+    /// at or below the tip carrying `key`. A key naming a
+    /// future (not yet allocated) entry reconstructs to
+    /// an old, freed position.
+    pub fn pos_for_age_key(tip: u64, key: u32, width: u32) -> u64 {
+        let mask = 1u64.wrapping_shl(width).wrapping_sub(1);
+        let delta = (age_key(tip, width) as u64).wrapping_sub(key as u64) & mask;
+        tip.wrapping_sub(delta)
+    }
+
     /// True iff `a` is strictly older than `b` in the `width`-bit ring space.
     pub fn is_before(a: u32, b: u32, width: u32) -> bool {
         assert!(width >= 2 && width <= 30, "is_before width out of range");
