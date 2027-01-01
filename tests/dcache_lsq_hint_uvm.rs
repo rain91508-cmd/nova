@@ -195,6 +195,7 @@ impl MmuResponder {
         for req in self.pending_req.drain() {
             if self.staged_len < 8 {
                 self.staged[self.staged_len] = DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     paddr: req.vaddr,
                     fault: FAULT_NONE,

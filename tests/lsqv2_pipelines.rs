@@ -198,6 +198,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
         (id_ns, &mut || ns_head.call((0, 3))),
         (id_tlb, &mut || {
         tlb.call(DtlbTranslateResult {
+                    nack: false,
             tag: 1,
             paddr: 0x8000_1000,
             fault: FAULT_NONE,
@@ -208,6 +209,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             is_sq: false,
         });
         tlb.call(DtlbTranslateResult {
+                    nack: false,
             tag: 2,
             paddr: 0x8000_1004,
             fault: FAULT_NONE,
@@ -218,6 +220,7 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
             is_sq: false,
         });
         tlb.call(DtlbTranslateResult {
+                    nack: false,
             tag: 3,
             paddr: 0x4000_0000,
             fault: FAULT_NONE,
@@ -430,6 +433,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         (id_ts, &mut || tlb_sent.call((0, 1))),
         (id_tr, &mut || {
             tlb_res.call(DtlbTranslateResult {
+                    nack: false,
                 tag: 1,
                 is_sq: true,
                 tlb_hint: 1,
@@ -464,6 +468,7 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
         (id_ts, &mut || tlb_sent.call((0, 2))),
         (id_tr, &mut || {
             tlb_res.call(DtlbTranslateResult {
+                    nack: false,
                 tag: 1,
                 is_sq: true,
                 tlb_hint: 2,

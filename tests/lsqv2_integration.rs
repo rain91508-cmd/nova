@@ -371,6 +371,7 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
             let req = sink.borrow().mmu_reqs[0];
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -775,6 +776,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
             let req = sink.borrow().mmu_reqs[0];
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -896,6 +898,7 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
             st_mmu_served += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1054,6 +1057,7 @@ fn lsqv2_s1_scalar_sta_translate_std_park_and_stlf_hit() {
             scalar_data: 0xDEAD_BEEF,
             vec_value: [0; 16],
             is_cross_line: false,
+            cbo_zero: false,
         });
     })]);
 
@@ -1081,6 +1085,7 @@ fn lsqv2_s1_scalar_sta_translate_std_park_and_stlf_hit() {
             assert!(req.is_sq && req.vaddr == 0x1000_0004);
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1133,6 +1138,7 @@ fn lsqv2_s1_scalar_sta_translate_std_park_and_stlf_hit() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1234,6 +1240,7 @@ fn lsqv2_s1_scalar_cross_line_split_load_and_store_fault() {
             let pa = 0x8000_0000 | (req.vaddr & 0xFFFF);
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1313,6 +1320,7 @@ fn lsqv2_s1_scalar_cross_line_split_load_and_store_fault() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1431,6 +1439,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1508,6 +1517,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
                 scalar_data: 0x99,
                 vec_value: [0; 16],
                 is_cross_line: false,
+                cbo_zero: false,
             });
         }),
     ]);
@@ -1518,6 +1528,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1631,6 +1642,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
                 scalar_data: 10,
                 vec_value: [0; 16],
                 is_cross_line: false,
+                cbo_zero: false,
             });
         }),
     ]);
@@ -1642,6 +1654,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1684,6 +1697,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -1803,6 +1817,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2041,6 +2056,7 @@ fn lsqv2_s3_misaligned_atomic_access_fault_and_cbo_inval_flush() {
             }
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2225,6 +2241,7 @@ fn lsqv2_s4_redir_kill_raw_violation_and_kill_rc() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2281,6 +2298,7 @@ fn lsqv2_s4_redir_kill_raw_violation_and_kill_rc() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2399,6 +2417,7 @@ fn lsqv2_s6_cross_domain_vec_store_to_scalar_load_stlf() {
                 scalar_data: 0,
                 vec_value: vec_bytes,
                 is_cross_line: false,
+                cbo_zero: false,
             });
         }),
         (id_ev, &mut || {
@@ -2431,6 +2450,7 @@ fn lsqv2_s6_cross_domain_vec_store_to_scalar_load_stlf() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2480,6 +2500,7 @@ fn lsqv2_s6_cross_domain_vec_store_to_scalar_load_stlf() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2576,6 +2597,7 @@ fn lsqv2_gap1_nsq_credit_parking_and_repromotion() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2703,6 +2725,7 @@ fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2757,6 +2780,7 @@ fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2857,6 +2881,7 @@ fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,
@@ -2892,6 +2917,7 @@ fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
                 scalar_data: 0x1234_5678,
                 vec_value: [0; 16],
                 is_cross_line: false,
+                cbo_zero: false,
             });
         }),
         (id_es, &mut || {
@@ -2918,6 +2944,7 @@ fn lsqv2_gap2_storeset_prediction_cma_hold_and_mdp_wake() {
             mmu_idx += 1;
             sim.tick_parts(&mut [(id_mr, &mut || {
                 mmu_r.call(DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     is_sq: req.is_sq,
                     tlb_hint: req.tlb_hint,

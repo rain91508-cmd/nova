@@ -51,6 +51,9 @@ pub struct CoalescedCflow {
     pub elem_count: u8,
     pub misaligned: bool,
     pub fault_elem: u16,
+    /// First (smallest) global element in this cflow
+    /// (StoreUnit section 3.2 #4 fault elem form).
+    pub first_elem: u16,
 }
 
 pub const COALESCED_CFLOW_EMPTY: CoalescedCflow = CoalescedCflow {
@@ -64,6 +67,7 @@ pub const COALESCED_CFLOW_EMPTY: CoalescedCflow = CoalescedCflow {
     elem_count: 0,
     misaligned: false,
     fault_elem: 0,
+    first_elem: 0,
 };
 
 /// Result of coalescing one uop's active flows into up to `MAX_FLOW_NUM` cflows.
@@ -710,6 +714,7 @@ pub mod pure {
                     cf.line_vaddr = line_va;
                     cf.misaligned = true;
                     cf.fault_elem = global_e as u16;
+                    cf.first_elem = global_e as u16;
                     cf.elem_set[0] = e as u8;
                     cf.elem_count = 1;
                     plan.cflows[plan.count] = cf;
@@ -748,6 +753,7 @@ pub mod pure {
                         target = plan.count;
                         plan.cflows[target].valid = true;
                         plan.cflows[target].line_vaddr = line_va;
+                        plan.cflows[target].first_elem = global_e as u16;
                         plan.count += 1;
                     }
                     let mut b = 0usize;

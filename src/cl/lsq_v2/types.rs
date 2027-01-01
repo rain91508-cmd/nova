@@ -351,6 +351,12 @@ pub struct DtlbTranslateResult {
     pub memory_type: u8,
     pub tlb_hint: u32,
     pub is_sq: bool,
+    /// Translate Nack (StoreUnit section 3.8): a TLB miss
+    /// answer; the STA pass lands as a Nacked PSQ entry and
+    /// PSQ entry-driven retry owns re-translation. The
+    /// composed MMU answers walks in-result and never sets
+    /// this; the LSQ seam is the spec form.
+    pub nack: bool,
 }
 
 pub const DTLB_TRANSLATE_RESULT_EMPTY: DtlbTranslateResult = DtlbTranslateResult {
@@ -362,6 +368,7 @@ pub const DTLB_TRANSLATE_RESULT_EMPTY: DtlbTranslateResult = DtlbTranslateResult
     memory_type: MEM_TYPE_CACHEABLE,
     tlb_hint: 0,
     is_sq: false,
+    nack: false,
 };
 
 /// Pure helper functions callable from Ratchet `#[once]` / `#[commit]` / `#[callee]` bodies.

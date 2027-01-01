@@ -45,6 +45,11 @@ pub struct ScalarExecStoreAddrReq {
     pub is_sc: bool,
     pub is_atomic: bool,
     pub is_release: bool,
+    /// Grill 3 carriage: aq bit and dispatch-latched
+    /// load-allocation frontier lq_snap (VSQ section
+    /// 3.6 rule 7) ride execute_store_addr.
+    pub is_acquire: bool,
+    pub lq_snap: u32,
     pub is_cbo: bool,
     pub cbo_class: u8,
     pub barrier: bool,
@@ -66,6 +71,8 @@ pub const SCALAR_EXEC_STORE_ADDR_EMPTY: ScalarExecStoreAddrReq = ScalarExecStore
     is_sc: false,
     is_atomic: false,
     is_release: false,
+    is_acquire: false,
+    lq_snap: 0,
     is_cbo: false,
     cbo_class: CBO_NONE,
     barrier: false,
@@ -145,6 +152,10 @@ pub struct ExecStoreDataReq {
     pub scalar_data: u64,
     pub vec_value: [u8; VLENB],
     pub is_cross_line: bool,
+    /// cbo.zero STD marker (section 3.3 #1): the
+    /// write_data call carries cbo_zero and the
+    /// entry data is zeros, never the operand.
+    pub cbo_zero: bool,
 }
 
 pub const EXEC_STORE_DATA_EMPTY: ExecStoreDataReq = ExecStoreDataReq {
@@ -157,6 +168,7 @@ pub const EXEC_STORE_DATA_EMPTY: ExecStoreDataReq = ExecStoreDataReq {
     scalar_data: 0,
     vec_value: [0; VLENB],
     is_cross_line: false,
+    cbo_zero: false,
 };
 
 /// Guarded `set_reservation` request from LoadUnit s3 (StoreUnit §1.1, §3.4 #1).
@@ -241,6 +253,26 @@ pub const RESERVATION_EMPTY: ReservationState = ReservationState {
     rob_idx: 0,
 };
 
+/// Smallest-element fault latch (section 3.2 #4), keyed by
+/// (tid, vsq_pos) incarnation; cleared on the first STA
+/// s0 arrival of a run, folded at each faulting cflow s1.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FaultLatchRec {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub elem: u16,
+    pub fault: FaultInfo,
+}
+
+pub const FAULT_LATCH_EMPTY: FaultLatchRec = FaultLatchRec {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    elem: 0,
+    fault: FAULT_NONE,
+};
+
 /// Pooled VStd delivery record (StoreUnit §2, §3.5).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct VstdRecord {
@@ -257,6 +289,17 @@ pub struct VstdRecord {
     /// latched at last-cflow STA departure.
     pub expected_mask: u16,
     pub sta_done: bool,
+    /// Park-reused cflow element set latched at the reuse
+    /// call (section 3.1a): the reused entry buffer holds
+    /// parked bytes and takes no element-set write, so the
+    /// set lives here for the routing loop.
+    pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    pub reuse_valid: bool,
+    /// Delivery complete: record retired, masks retained
+    /// as the once-per-cflow tombstone so a re-STD of the
+    /// same occupancy cannot overwrite delivered cflows
+    /// (section 3.5 #3); slot reusable by a new occupancy.
+    pub retired: bool,
 }
 
 /// Parent delivery notification for the vstd record: sets
@@ -271,6 +314,10 @@ pub struct VstdDeliveredReq {
     /// Whole-uop delivery on a complete chain: STA already
     /// landed, so the free gate may close on this mark.
     pub sta_done: bool,
+    /// Park-reuse element set carried on the reuse mark
+    /// (section 3.1a); latched into the record when set.
+    pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    pub reuse_valid: bool,
 }
 
 pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
@@ -285,6 +332,9 @@ pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
     delivered_mask: 0,
     expected_mask: 0,
     sta_done: false,
+    reuse_elem_set: [0; MAX_FLOW_NUM],
+    reuse_valid: false,
+    retired: false,
 };
 
 /// STA pipeline latch for one lane (s0 -> s1).
@@ -321,6 +371,9 @@ pub struct StaPassLatch {
     pub priv_mode: u8,
     pub fault: FaultInfo,
     pub fault_elem: u16,
+    /// Cflow first element (section 3.2 #4 TLB/NC fault
+    /// elem form).
+    pub first_elem: u16,
     pub cluster_id: usize,
     pub iq_local_id: usize,
 }
@@ -356,6 +409,7 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     priv_mode: 3,
     fault: FAULT_NONE,
     fault_elem: 0,
+    first_elem: 0,
     cluster_id: 0,
     iq_local_id: 0,
 };
@@ -539,6 +593,10 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     // Folded VStd pooled table (VStdEntries = 8).
     #[state(default = [VSTD_RECORD_EMPTY; VSTD_CAP])]
     pub vstd: [VstdRecord; VSTD_CAP],
+
+    // Smallest-element fault latches (section 3.2 #4).
+    #[state(default = [FAULT_LATCH_EMPTY; 8])]
+    pub fault_latch: [FaultLatchRec; 8],
 
     // Per-thread LL/SC reservation registers (StoreUnit §2, §3.4).
     #[state(default = [RESERVATION_EMPTY; NT])]
@@ -753,11 +811,15 @@ impl<const NT: usize> StoreUnitCL<NT> {
         }
     }
 
+    /// Record, value, delivered/expected masks, sta_done
+    /// and reuse element set: the mask
+    /// pair gates once-per-cflow delivery and the record
+    /// free (section 3.5 #3).
     #[callee]
     pub fn read_vstd_for_uop(
         &self,
         key: (usize, u32, u8, u64),
-    ) -> (bool, [u8; VLENB], u16) {
+    ) -> (bool, [u8; VLENB], u16, u16, bool, [u8; MAX_FLOW_NUM]) {
         let (tid, vsq_id, uop_idx, vsq_pos) = key;
         let mut i = 0usize;
         while i < VSTD_CAP {
@@ -768,11 +830,33 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 && r.uop_id.uop_idx == uop_idx
                 && r.vsq_pos == vsq_pos
             {
-                return (true, r.vs_value, r.delivered_mask);
+                return (
+                    !r.retired,
+                    r.vs_value,
+                    r.delivered_mask,
+                    r.expected_mask,
+                    r.sta_done,
+                    r.reuse_elem_set,
+                );
             }
             i = i.wrapping_add(1);
         }
-        (false, [0u8; VLENB], 0)
+        (false, [0u8; VLENB], 0, 0, false, [0; MAX_FLOW_NUM])
+    }
+
+    /// Smallest-element fault latch read (section 3.2 #4).
+    #[callee]
+    pub fn read_fault_latch(&self, key: (usize, u64)) -> (bool, u16, FaultInfo) {
+        let (tid, vsq_pos) = key;
+        let mut i = 0usize;
+        while i < 8 {
+            let r = self.fault_latch[i];
+            if r.valid && r.tid == tid && r.vsq_pos == vsq_pos && r.fault.fault_valid {
+                return (true, r.elem, r.fault);
+            }
+            i = i.wrapping_add(1);
+        }
+        (false, 0, FAULT_NONE)
     }
 
     #[callee]
@@ -888,6 +972,14 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 }
                 vi = vi.wrapping_add(1);
             }
+            let mut fi = 0usize;
+            while fi < 8 {
+                let r = self.fault_latch[fi];
+                if r.valid && r.tid == sq.tid && r.vsq_pos >= sq.vsq_snap_pos {
+                    self.fault_latch[fi] = FAULT_LATCH_EMPTY;
+                }
+                fi = fi.wrapping_add(1);
+            }
         }
         // Snoop-clear wins over same-cycle set_reservation against newly set addr (§3.4 #5).
         if let Some(snoop_addr) = self.pending_snoop.try_consume() {
@@ -932,6 +1024,10 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     && r.vsq_pos == dm.vsq_pos
                 {
                     self.vstd[vi].delivered_mask |= dm.mask;
+                    if dm.reuse_valid {
+                        self.vstd[vi].reuse_elem_set = dm.reuse_elem_set;
+                        self.vstd[vi].reuse_valid = true;
+                    }
                     if dm.sta_done {
                         self.vstd[vi].sta_done = true;
                         if self.vstd[vi].expected_mask == 0 {
@@ -967,6 +1063,43 @@ impl<const NT: usize> StoreUnitCL<NT> {
         let mut l = 0;
         while l < STA_LANES {
             let prev = self.sta_s1[l];
+            if prev.valid && prev.is_vec && prev.fault.fault_valid {
+                // Smallest-element fold (section 3.2 #4): a
+                // smaller element replaces the held value.
+                let elem = if prev.fault_elem != 0 {
+                    prev.fault_elem
+                } else {
+                    prev.first_elem
+                };
+                let mut fi = 0usize;
+                let mut slot = 8usize;
+                while fi < 8 {
+                    let r = self.fault_latch[fi];
+                    if r.valid && r.tid == prev.tid && r.vsq_pos == prev.vsq_pos {
+                        slot = fi;
+                        break;
+                    }
+                    if !r.valid && slot == 8 {
+                        slot = fi;
+                    }
+                    fi = fi.wrapping_add(1);
+                }
+                assert!(slot < 8, "StoreUnit fault_latch table overflow");
+                let cur = self.fault_latch[slot];
+                if !cur.valid
+                    || cur.tid != prev.tid
+                    || cur.vsq_pos != prev.vsq_pos
+                    || elem < cur.elem
+                {
+                    self.fault_latch[slot] = FaultLatchRec {
+                        valid: true,
+                        tid: prev.tid,
+                        vsq_pos: prev.vsq_pos,
+                        elem,
+                        fault: prev.fault,
+                    };
+                }
+            }
             if prev.valid && prev.is_vec && prev.is_last_cflow {
                 let n = prev.cflow_idx as u32 + 1;
                 let expected: u16 = if n >= 16 {
@@ -1004,7 +1137,30 @@ impl<const NT: usize> StoreUnitCL<NT> {
                             cur.line_paddr = tr.paddr;
                             cur.memory_type = tr.memory_type;
                             cur.fault = tr.fault;
-                            cur.nack = false; // direct DTLB result is final (B63), no probe miss
+                            // Translate Nack (section 3.8): the
+                            // pass lands as a Nacked PSQ entry;
+                            // the STA lane frees and PSQ retry
+                            // owns re-translation. No walk-hold.
+                            cur.nack = tr.nack;
+                            if tr.nack {
+                                cur.fault = FAULT_NONE;
+                            } else if cur.is_vec
+                                && !cur.ordered
+                                && !cur.fault.fault_valid
+                                && !types::pure::is_cacheable(tr.memory_type)
+                            {
+                                // Unordered vector NC/device
+                                // cflow faults (section 3.2 #4);
+                                // ordered and scalar exempt.
+                                cur.fault = FaultInfo {
+                                    fault_valid: true,
+                                    fault_code: 7,
+                                    fault_addr: cur.vaddr,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                };
+                                cur.fault_elem = cur.first_elem;
+                            }
                             matched = true;
                             break;
                         }
@@ -1137,9 +1293,22 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 priv_mode: v.priv_mode,
                 fault: flt,
                 fault_elem: cf.fault_elem,
+                first_elem: cf.first_elem,
                 cluster_id: v.cluster_id,
                 iq_local_id: v.iq_local_id,
             };
+            if is_first {
+                // First-arrival clear (section 3.1): a fresh
+                // run starts with a clean fault_latch.
+                let mut fi = 0usize;
+                while fi < 8 {
+                    let r = self.fault_latch[fi];
+                    if r.valid && r.tid == v.tid && r.vsq_pos == v.vsq_pos {
+                        self.fault_latch[fi] = FAULT_LATCH_EMPTY;
+                    }
+                    fi = fi.wrapping_add(1);
+                }
+            }
             self.vec_cursor += 1;
             if self.vec_cursor >= self.vec_plan.count {
                 self.vec_active.valid = false;
@@ -1218,13 +1387,19 @@ impl<const NT: usize> StoreUnitCL<NT> {
                             fault_inst: 0,
                         },
                         fault_elem: 0,
+                        first_elem: 0,
                         cluster_id: sr.cluster_id,
                         iq_local_id: sr.iq_local_id,
                     };
                 } else if crosses {
                     let (bm_lo, lo_bytes) =
                         load_unit::pure::build_scalar_line_bank_map(sr.vaddr, sr.size);
-                    let hi_vaddr = (sr.vaddr & !0x3F).wrapping_add(64); // top-line cross wraps; TLB faults the hi fragment
+                    let hi_vaddr = (sr.vaddr & !0x3F).wrapping_add(64);
+                    // Grill 2 carry-out latch (section 3.6):
+                    // hi VA derives modulo 2^64; a carry out
+                    // of the top line forces a hi fault born
+                    // latched, mapped wrapped page or not.
+                    let carry_out = (sr.vaddr & !0x3F).checked_add(64).is_none();
                     let hi_bytes = (sr.size as usize) - lo_bytes;
                     let (bm_hi, _) =
                         load_unit::pure::build_scalar_line_bank_map(hi_vaddr, hi_bytes as u8);
@@ -1262,6 +1437,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FAULT_NONE,
                         fault_elem: 0,
+                        first_elem: 0,
                         cluster_id: sr.cluster_id,
                         iq_local_id: sr.iq_local_id,
                     };
@@ -1294,8 +1470,19 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         is_atomic: false,
                         force_virt: sr.force_virt,
                         priv_mode: sr.priv_mode,
-                        fault: FAULT_NONE,
+                        fault: if carry_out {
+                            FaultInfo {
+                                fault_valid: true,
+                                fault_code: 7,
+                                fault_addr: hi_vaddr,
+                                fault_addr2: 0,
+                                fault_inst: 0,
+                            }
+                        } else {
+                            FAULT_NONE
+                        },
                         fault_elem: 0,
+                        first_elem: 0,
                         cluster_id: sr.cluster_id,
                         iq_local_id: sr.iq_local_id,
                     };
@@ -1332,6 +1519,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         priv_mode: sr.priv_mode,
                         fault: FAULT_NONE,
                         fault_elem: 0,
+                        first_elem: 0,
                         cluster_id: sr.cluster_id,
                         iq_local_id: sr.iq_local_id,
                     };
@@ -1379,6 +1567,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 }
                 // Allocate or overwrite VStd record (§3.5 #1).
                 let mut free_i = VSTD_CAP;
+                let mut retired_i = VSTD_CAP;
                 let mut i = 0;
                 while i < VSTD_CAP {
                     let r = self.vstd[i];
@@ -1386,6 +1575,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         && r.tid == sd.tid
                         && r.uop_id.entry_id == sd.vsq_id
                         && r.uop_id.uop_idx == sd.uop_idx
+                        && r.vsq_pos == sd.vsq_pos
                     {
                         free_i = i;
                         break;
@@ -1393,7 +1583,13 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     if !r.valid && free_i == VSTD_CAP {
                         free_i = i;
                     }
+                    if r.valid && r.retired && retired_i == VSTD_CAP {
+                        retired_i = i;
+                    }
                     i += 1;
+                }
+                if free_i == VSTD_CAP {
+                    free_i = retired_i;
                 }
                 assert!(free_i < VSTD_CAP, "StoreUnit: VStd table overflow");
                 let old = self.vstd[free_i];
@@ -1420,6 +1616,13 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         0
                     },
                     sta_done: same_occupancy && old.sta_done,
+                    reuse_elem_set: if same_occupancy {
+                        old.reuse_elem_set
+                    } else {
+                        [0; MAX_FLOW_NUM]
+                    },
+                    reuse_valid: same_occupancy && old.reuse_valid,
+                    retired: same_occupancy && old.retired,
                 };
             } else if sd.is_cross_line {
                 if cross_line_accepted {
@@ -1502,11 +1705,12 @@ impl<const NT: usize> StoreUnitCL<NT> {
         while vi < VSTD_CAP {
             let r = self.vstd[vi];
             if r.valid
+                && !r.retired
                 && r.sta_done
                 && r.expected_mask != 0
                 && (r.delivered_mask & r.expected_mask) == r.expected_mask
             {
-                self.vstd[vi] = VSTD_RECORD_EMPTY;
+                self.vstd[vi].retired = true;
             }
             vi = vi.wrapping_add(1);
         }

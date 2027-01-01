@@ -60,6 +60,11 @@ pub struct VsqEntry {
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    /// Rl gate latch (section 3.6 rule 7): release bit and
+    /// dispatch load-allocation frontier, latched at
+    /// enq_alloc; PSQ section 3.5 owns the drain gate.
+    pub is_release: bool,
+    pub lq_snap: u32,
 
     // 10 lifecycle fields (cleared at enq_alloc):
     pub barrier_processed: bool,
@@ -96,6 +101,8 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     dest_phys_reg: 0,
     cluster_id: 0,
     iq_local_id: 0,
+    is_release: false,
+    lq_snap: 0,
     barrier_processed: false,
     can_wb: false,
     executed: false,
@@ -131,6 +138,8 @@ pub struct VsqEnqItem {
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    pub is_release: bool,
+    pub lq_snap: u32,
 }
 
 pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
@@ -151,6 +160,8 @@ pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
     dest_phys_reg: 0,
     cluster_id: 0,
     iq_local_id: 0,
+    is_release: false,
+    lq_snap: 0,
 };
 
 /// Result of VSQ ROB-keyed / SC-pending lookup for Parent nonSpecInstReady & SC verdict poll (S2).
@@ -171,6 +182,7 @@ pub struct VsqRobLookupResp {
     pub barrier_processed: bool,
     pub sc_verdict_pending: bool,
     pub executed: bool,
+    pub dest_release_pending: bool,
 }
 
 pub const VSQ_ROB_LOOKUP_EMPTY: VsqRobLookupResp = VsqRobLookupResp {
@@ -189,6 +201,7 @@ pub const VSQ_ROB_LOOKUP_EMPTY: VsqRobLookupResp = VsqRobLookupResp {
     barrier_processed: false,
     sc_verdict_pending: false,
     executed: false,
+    dest_release_pending: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -902,6 +915,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier_processed: e.barrier_processed,
                     sc_verdict_pending: e.sc_verdict_pending,
                     executed: e.executed,
+                    dest_release_pending: e.dest_release_pending,
                 };
             }
             p = p.wrapping_add(1);
@@ -937,6 +951,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier_processed: e.barrier_processed,
                     sc_verdict_pending: e.sc_verdict_pending,
                     executed: e.executed,
+                    dest_release_pending: e.dest_release_pending,
                 };
             }
             p = p.wrapping_add(1);
@@ -1598,6 +1613,8 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     dest_phys_reg: item.dest_phys_reg,
                     cluster_id: item.cluster_id,
                     iq_local_id: item.iq_local_id,
+                    is_release: item.is_release,
+                    lq_snap: item.lq_snap,
                     barrier_processed: false,
                     can_wb: false,
                     executed: false,

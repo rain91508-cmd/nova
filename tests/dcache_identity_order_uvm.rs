@@ -424,7 +424,7 @@ fn adapter_order_tid_ge4_fence_cut_and_successor_hold() {
         c.call(LSQInsertStoreReq {
             seqnum: ProbeVal::new(910), tid: 5, pc: 0x8000_4000, rob_idx: 10,
             rob_gen: 0, alloc_no: 10, dispatch_slot: 0, is_atomic: false,
-            mem_size: 0, is_sc: false, is_release: false, barrier: true,
+            mem_size: 0, is_sc: false, is_release: false, is_acquire: false, barrier: true,
             is_fence_store: true, cache_maintenance: false, cbo_type: 0,
             force_virt: false, dest_phys_reg: 0, dest_valid: false, amo_op: 0,
             vec_uop: VEC_LSQ_UOP_EMPTY, cluster_id: 4, iq_local_id: 1,
@@ -579,6 +579,7 @@ impl OrderMmuResponderCL {
         for req in self.pending_req.drain() {
             if self.staged_len < 8 {
                 self.staged[self.staged_len] = DtlbTranslateResult {
+                    nack: false,
                     tag: req.tag,
                     paddr: req.vaddr,
                     fault: FAULT_NONE,

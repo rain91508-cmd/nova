@@ -167,6 +167,10 @@ pub struct PsqSinkCL {
     p_ncsc: PendingBatch<PsqNcScVerdictOut, 4>,
     #[pending]
     p_resp: PendingBatch<PsqRespPendingOut, 8>,
+    #[caller]
+    pub ack_c: Caller<usize, ()>,
+    #[pending]
+    p_ack: PendingBatch<usize, 4>,
 }
 
 impl PsqSinkCL {
@@ -177,9 +181,16 @@ impl PsqSinkCL {
 
 #[cl_impl]
 impl PsqSinkCL {
-    #[callee]
+    #[callee(vis = pipe)]
     pub fn recv_drain(&mut self, r: PsqDrainPaReq) {
         self.p_drain.push(r);
+        self.p_ack.push(r.idx);
+    }
+    #[once]
+    pub fn ack_poll(&mut self) {
+        for tag in self.p_ack.drain() {
+            let _ = self.ack_c.try_call(tag);
+        }
     }
     #[callee]
     pub fn recv_drained(&mut self, r: PsqUopDrainedOut<1>) {
@@ -576,6 +587,11 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
         bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
         bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
+        bind(
+            &mut sink.borrow_mut().ack_c,
+            &psq,
+            PhysicalStoreQueueCL::<16, 8, 32, 1>::drain_ack_ref(),
+        );
     }
 
     let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
@@ -656,6 +672,8 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         ns_ls_elem: 2,
         ordered: false,
         barrier: false,
+        is_release: false,
+        lq_snap_pos: 0,
     };
     r_items[1] = PsqReserveItem {
         vsq_id: 1,
@@ -663,6 +681,8 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         ns_ls_elem: 2,
         ordered: false,
         barrier: false,
+        is_release: false,
+        lq_snap_pos: 0,
     };
     sim.tick_parts(&mut [(id_resv, &mut || {
         resv.call(PsqReserveCreditsReq {
@@ -850,8 +870,12 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
     assert_eq!(r_hit.data[3], 0xEF);
     assert_eq!(r_inc.outcome, FWD_OUT_INCOMPLETE);
 
-    // Cycle 5-6: Store 0 drains (returns credit -> 23) and emits out_drain_pa + out_uop_drained;
-    // store 1 (Nacked) already emitted out_reissue_tlb!
+    // Cycle 5-7: Store 0 drains; credit returns at the
+    // downstream accept (PSQ section 3.5 pop-on-accept,
+    // DEV2-S7), one cycle after the beat. Store 1
+    // (Nacked) already emitted out_reissue_tlb!
+    sim.tick();
+    sim.tick();
     sim.tick();
     sim.tick();
     assert_eq!(psq.borrow().free_credits, 23);
@@ -966,6 +990,11 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
         bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
         bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
         bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
+        bind(
+            &mut sink.borrow_mut().ack_c,
+            &psq,
+            PhysicalStoreQueueCL::<16, 8, 32, 1>::drain_ack_ref(),
+        );
     }
 
     let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
@@ -987,7 +1016,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
     // Reserve a 2-cflow vector store at vsq_pos=5.
     sim.tick_parts(&mut [(id_resv, &mut || {
         let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
-        items[0] = PsqReserveItem { vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ordered: false, barrier: false };
+        items[0] = PsqReserveItem { vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ordered: false, barrier: false, is_release: false, lq_snap_pos: 0 };
         resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items });
     })]);
     sim.tick();

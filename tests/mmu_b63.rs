@@ -600,6 +600,7 @@ fn parent_direct_lane_backpressure_tracker_and_fanout() {
     // load proceeds to its PA request.
     sim.tick_parts(&mut [(id_mr, &mut || {
         mmu_r.call(DtlbTranslateResult {
+                    nack: false,
             tag: req.tag,
             paddr: 0x8000_1000,
             fault: FAULT_NONE,

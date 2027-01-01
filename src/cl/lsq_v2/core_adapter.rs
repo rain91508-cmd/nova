@@ -174,6 +174,10 @@ pub struct CoreSqEntry {
     is_atomic: bool,
     is_sc: bool,
     is_release: bool,
+    is_acquire: bool,
+    /// Dispatch load-allocation frontier (VSQ section
+    /// 3.6 rule 7), captured at insert commit.
+    v2_lq_snap_pos: u64,
     barrier: bool,
     is_fence_store: bool,
     order_cut_sent: bool,
@@ -229,6 +233,8 @@ const CORE_SQ_EMPTY: CoreSqEntry = CoreSqEntry {
     is_atomic: false,
     is_sc: false,
     is_release: false,
+    is_acquire: false,
+    v2_lq_snap_pos: 0,
     barrier: false,
     is_fence_store: false,
     order_cut_sent: false,
@@ -813,6 +819,8 @@ pub struct LsqV2CoreBridgeCL<
     #[pending]
     pending_v2_store_replay: PendingBatch<(usize, u64, bool), 8>,
     #[pending]
+    pending_v2_dest_release: PendingBatch<(usize, usize), 4>,
+    #[pending]
     pending_v2_bc: Pending<ParentBcContribution<NT>>,
     /// Registered L1D Sbuffer-empty status: polled in the
     /// once pass (callee bodies make no interface calls),
@@ -821,6 +829,12 @@ pub struct LsqV2CoreBridgeCL<
     state_sbuf_empty: bool,
     #[next]
     state_sbuf_empty_next: Next<bool>,
+    /// Recorded NC SC dest-release pushes (Parent W48);
+    /// Commit deferred-free FIFO consumer not composed.
+    #[state(default = 0)]
+    pub state_dest_release_push_cnt: usize,
+    #[state(default = (0, 0))]
+    pub state_dest_release_last: (usize, usize),
 
     // Outbound callers to core & memory hierarchy.
     #[caller]
@@ -1180,6 +1194,13 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
     pub fn v2_recv_store_replay(&mut self, r: (usize, u64, bool)) {
         self.pending_v2_store_replay.push(r);
     }
+    /// NC SC dest-release push sink (Parent W48): records
+    /// the push; the Commit deferred-free FIFO consumer
+    /// is not composed in this bridge yet.
+    #[callee]
+    pub fn v2_recv_dest_release(&mut self, r: (usize, usize)) {
+        self.pending_v2_dest_release.push(r);
+    }
 
     // ---- ONCE: route all scalar + vector events through LsqV2ParentCL ----
 
@@ -1311,6 +1332,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 is_sc: req.is_sc,
                 is_atomic: req.is_atomic,
                 is_release: req.is_release,
+                is_acquire: req.is_acquire,
+                lq_snap_pos: 0,
                 is_cbo: req.cache_maintenance,
                 cbo_type: req.cbo_type,
                 barrier: req.barrier,
@@ -1803,6 +1826,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 let is_sq =
                     (raw_tag.wrapping_shr((self.req_tag_idx_w + 1) as u32) & 1) != 0;
                 assert!(self.v2_dtlb_resp.try_call(DtlbTranslateResult {
+                    nack: false,
                     tag: raw_tag,
                     paddr: tr.paddr,
                     fault: tr.fault,
@@ -2538,6 +2562,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 is_atomic: req.is_atomic,
                 is_sc: req.is_sc,
                 is_release: req.is_release,
+                is_acquire: req.is_acquire,
+                v2_lq_snap_pos: self.v2_lq_enq_ptr[tid],
                 barrier: req.barrier,
                 is_fence_store: req.is_fence_store,
                 cache_maintenance: req.cache_maintenance,
@@ -2907,6 +2933,8 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     req.is_sc = s.is_sc;
                     req.is_atomic = s.is_atomic;
                     req.is_release = s.is_release;
+                    req.is_acquire = s.is_acquire;
+                    req.lq_snap = types::pure::age_key(s.v2_lq_snap_pos, self.lq_id_w);
                     req.is_cbo = s.cache_maintenance;
                     req.cbo_class = s.cbo_type;
                     req.barrier = s.barrier;
@@ -3036,6 +3064,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 req.vsq_pos = s.v2_vsq_pos;
                 req.uop_idx = 0;
                 req.scalar_data = sd.data;
+                req.cbo_zero = s.cbo_type == crate::cl::types::CBO_ZERO;
                 self.sq[idx].v2_std_req = req;
                 self.sq[idx].v2_std_pending = true;
                 self.sq[idx].v2_std_sent = false;
@@ -3260,6 +3289,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                 }
                 si = si.wrapping_add(1);
             }
+        }
+
+        for dr in self.pending_v2_dest_release.drain() {
+            self.state_dest_release_push_cnt =
+                self.state_dest_release_push_cnt.wrapping_add(1);
+            self.state_dest_release_last = dr;
         }
 
         // 6. Drain remaining external response buffers.
@@ -3545,6 +3580,11 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut p.ext_async_fault, &bridge, BrT::<NT>::v2_recv_async_fault_ref());
             bind(&mut p.ext_kill_rc, &bridge, BrT::<NT>::v2_recv_kill_rc_ref());
             bind(&mut p.ext_store_replay, &bridge, BrT::<NT>::v2_recv_store_replay_ref());
+            bind(
+                &mut p.ext_dest_release_push,
+                &bridge,
+                BrT::<NT>::v2_recv_dest_release_ref(),
+            );
             bind(&mut p.ext_bc_contribution, &bridge, BrT::<NT>::v2_recv_bc_ref());
             bind(&mut p.ext_sbuf_empty, &bridge, BrT::<NT>::v2_sbuf_empty_ref());
         }

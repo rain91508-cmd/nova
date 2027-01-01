@@ -39,7 +39,7 @@ use crate::cl::lsq_v2::psq::{
     PsqSettlePulsesIn, PsqTlbRespIn, PsqUopDrainedOut, PsqUopEntryInfo, PsqUopKey, PsqWriteAddrReq,
     PsqWriteAddrResp, PsqWriteDataReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
     PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_RESERVE_ITEM_EMPTY, PSQ_TLB_TXN_NONE, WD_FORM_CFLOW,
-    WD_FORM_PARK, WD_FORM_RESOLVE, WD_FORM_VEC_UOP,
+    WD_FORM_PARK, WD_FORM_RESOLVE,
 };
 use crate::cl::lsq_v2::rar::{
     LoadQueueRarCL, RarAllocAndQueryReq, RarFrontierTick, RarQueryItem, RarResp, RarRevokeItem,
@@ -203,6 +203,11 @@ pub struct ParentInsertStoreReq {
     pub is_sc: bool,
     pub is_atomic: bool,
     pub is_release: bool,
+    pub is_acquire: bool,
+    /// Dispatch-latched load-allocation frontier position
+    /// (VSQ section 3.6 rule 7); Parent stamps it at
+    /// insert, the caller value is ignored.
+    pub lq_snap_pos: u64,
     pub is_cbo: bool,
     pub cbo_type: u8,
     pub barrier: bool,
@@ -346,6 +351,8 @@ pub struct NsqEntry {
     pub ns_ls_elem: u8,
     pub ordered: bool,
     pub barrier: bool,
+    pub is_release: bool,
+    pub lq_snap_pos: u64,
 }
 
 pub const NSQ_ENTRY_EMPTY: NsqEntry = NsqEntry {
@@ -358,6 +365,8 @@ pub const NSQ_ENTRY_EMPTY: NsqEntry = NsqEntry {
     ns_ls_elem: 0,
     ordered: false,
     barrier: false,
+    is_release: false,
+    lq_snap_pos: 0,
 };
 
 /// Parent-owned dispatch-latched pending load record (Parent §2, §3.7).
@@ -905,6 +914,10 @@ impl<const NT: usize> PairedNeighbourSinkCL<NT> {
     pub fn recv_kill_rc(&mut self, _msg: (usize, usize)) {}
     #[callee]
     pub fn recv_store_replay(&mut self, _msg: (usize, u64, bool)) {}
+    /// Default dest-release sink: dropped until the
+    /// composed Commit deferred-free FIFO is bound.
+    #[callee]
+    pub fn recv_dest_release(&mut self, _msg: (usize, usize)) {}
 }
 
 /// `LSQv2ParentCL`: owns all external Block §3 ports, NSQ, pending table,
@@ -1360,6 +1373,8 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_vlq_ld_wb: Caller<usize, u32>,
     #[caller]
+    pub c_vlq_ld_wb_pos: Caller<usize, u64>,
+    #[caller]
     pub c_vlq_entry_alloc: Caller<VlqEntryRef, bool>,
 
     #[caller]
@@ -1516,6 +1531,12 @@ pub struct LsqV2ParentCL<
     pub c_psq_replay_search: Caller<PsqReplaySearchReq, PsqReplaySearchResp>,
     #[caller]
     pub c_psq_eorn: Caller<(), usize>,
+    #[caller]
+    pub c_psq_ld_wb: Caller<(usize, u64), ()>,
+    #[caller]
+    pub c_psq_drain_ack: Caller<usize, ()>,
+    #[caller]
+    pub c_psq_chain: Caller<(usize, u64), crate::cl::lsq_v2::psq::PsqChainOut>,
 
     #[caller]
     pub c_mb_alloc: Caller<MbAllocSlotReq, MbAllocSlotResp>,
@@ -1618,7 +1639,12 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_su_zero_part: Caller<(), ZeroPartEvent>,
     #[caller]
-    pub c_su_vstd: Caller<(usize, u32, u8, u64), (bool, [u8; VLENB], u16)>,
+    pub c_su_vstd: Caller<
+        (usize, u32, u8, u64),
+        (bool, [u8; VLENB], u16, u16, bool, [u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM]),
+    >,
+    #[caller]
+    pub c_su_fault_latch: Caller<(usize, u64), (bool, u16, FaultInfo)>,
     #[caller]
     pub c_su_vstd_delivered: Caller<VstdDeliveredReq, ()>,
     #[caller]
@@ -1682,6 +1708,10 @@ pub struct LsqV2ParentCL<
     /// (TestbenchInjection §3.2).
     #[caller]
     pub ext_sbuf_empty: Caller<(), bool>,
+    /// NC SC dest-release push (Parent W48): (tid,
+    /// dest_phys_reg) to Commit deferred-free FIFO.
+    #[caller]
+    pub ext_dest_release_push: Caller<(usize, usize), ()>,
 
     pub lq_id_w: u32,
     pub vsq_id_w: u32,
@@ -1977,7 +2007,7 @@ impl<
     }
 
     #[callee]
-    pub fn insert_store(&mut self, req: ParentInsertStoreReq) -> ParentInsertStoreResp {
+    pub fn insert_store(&mut self, mut req: ParentInsertStoreReq) -> ParentInsertStoreResp {
         assert!(req.tid < NT, "LSQv2Parent::insert_store tid out of range");
         let pending_cnt = self.pending_ins_store.len();
         // No VSQ/credit gate here (C-M1): dispatch reads the
@@ -2007,6 +2037,16 @@ impl<
         }
         let pos = self.state_vsq_enq_ptr[req.tid] + (pending_tid_cnt as u64);
         let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
+        // Dispatch latch (VSQ section 3.6 rule 7): load
+        // allocation frontier including same-cycle load
+        // inserts already presented this cycle.
+        let mut pending_ld_cnt = 0u64;
+        for pl in self.pending_ins_load.iter() {
+            if pl.tid == req.tid {
+                pending_ld_cnt += 1;
+            }
+        }
+        req.lq_snap_pos = self.state_vlq_enq_ptr[req.tid] + pending_ld_cnt;
         self.pending_ins_store.push(req);
         ParentInsertStoreResp {
             accepted: true,
@@ -2753,6 +2793,8 @@ impl<
                 ord_next[req.tid] = ord_next[req.tid].wrapping_add(1);
             }
             if self.ext_dcache_store_pa.try_call(req).is_some() {
+                // Accept pops the PSQ entry (PSQ section 3.5).
+                assert!(self.c_psq_drain_ack.try_call(req.idx).is_some(), "DEV2-S3 exactly-once: c_psq_drain_ack refused a payload (callee capacity below producer rate)");
                 let mut rest = PARENT_STORE_PA_QUEUE_EMPTY;
                 let mut i = 1usize;
                 while i < self.staged_store_pa.len {
@@ -3450,6 +3492,11 @@ impl<
         let mut ft_i = 0usize;
         while ft_i < NT {
             ld_wb[ft_i] = self.c_vlq_ld_wb.call(ft_i);
+            // Rl drain gate frontier (PSQ section 3.5).
+            assert!(self.c_psq_ld_wb.try_call((
+                ft_i,
+                self.c_vlq_ld_wb_pos.call(ft_i),
+            )).is_some(), "DEV2-S3 exactly-once: c_psq_ld_wb refused a payload (callee capacity below producer rate)");
             resp_frontier_pos[ft_i] = self.c_vsq_resp_frontier.call(ft_i);
             let pf = self.c_psq_frontiers.call((ft_i, self.state_vsq_enq_ptr[ft_i]));
             // Barrier/placeholder/fence arms fold into the
@@ -4417,7 +4464,7 @@ if self.ext_dtlb_req.rdy()
                     line_paddr: tr.paddr,
                     memory_type: tr.memory_type,
                     fault: tr.fault.fault_valid,
-                    nack: false,
+                    nack: tr.nack,
                 }).is_some(), "DEV2-S3 exactly-once: c_psq_tlb_resp refused a payload (callee capacity below producer rate)");
             }
         }
@@ -4607,19 +4654,90 @@ if self.ext_dtlb_req.rdy()
                 // §3.5 #2): completeness, not sta_done alone.
                 let chain_complete =
                     self.c_psq_is_chain_complete.call((std.tid, std.vsq_pos));
-                let form = if chain_complete { WD_FORM_VEC_UOP } else { WD_FORM_PARK };
-                // Once-per-occupancy (StoreUnit section 3.5 #3):
-                // a re-triggered STD whose whole value already
-                // delivered skips the PSQ write entirely.
-                let (_has_vstd, _vs_val, delivered_mask) = self
+                // One authoritative vse data route (StoreUnit
+                // section 3.5 #2/#3): per-cflow CFLOW writes
+                // gated by delivered_mask on a complete
+                // chain; the park form only converts STD-
+                // before-STA and marks no bit at accept --
+                // each write_addr park consumption marks its
+                // cflow bit. Once per cflow by the mask.
+                let (_has_vstd, _vs_val, delivered_mask, expected_mask, _sd, _reuse) = self
                     .c_su_vstd
                     .call((std.tid, std.vsq_id, std.uop_idx, std.vsq_pos));
-                let nacked = if delivered_mask == 0xFFFF {
-                    false
+                let form = if chain_complete { WD_FORM_CFLOW } else { WD_FORM_PARK };
+                let mut nacked = false;
+                if expected_mask != 0 && delivered_mask & expected_mask == expected_mask {
+                    // Re-STD after per-cflow delivery: no
+                    // overwrite; only the sta_done free gate.
+                    if chain_complete {
+                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                            tid: std.tid,
+                            vsq_id: std.vsq_id,
+                            uop_idx: std.uop_idx,
+                            vsq_pos: std.vsq_pos,
+                            mask: 0,
+                            sta_done: true,
+                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_valid: false,
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
+                    }
+                } else if chain_complete {
+                    let chain = self.c_psq_chain.call((std.tid, std.vsq_pos));
+                    let mut chain_bits = 0u16;
+                    let mut ci = 0usize;
+                    while ci < chain.len {
+                        let bit = 1u16.wrapping_shl(ci as u32);
+                        chain_bits |= bit;
+                        if delivered_mask & bit == 0 {
+                            let item = chain.items[ci];
+                            // CFLOW beat is bank-placed by the
+                            // caller (bank_to_reg routing).
+                            let mut beat_data = [0u8; VLENB];
+                            let mut blanes = 0u16;
+                            let mut b = 0usize;
+                            while b < VLENB {
+                                if item.bank_map[b].present {
+                                    let rb = (item.bank_to_reg[b] as usize) & (VLENB - 1);
+                                    beat_data[b] = std.vec_value[rb];
+                                    blanes |= 1u16.wrapping_shl(b as u32);
+                                }
+                                b += 1;
+                            }
+                            let n = self.c_psq_wdata.call(PsqWriteDataReq {
+                                tid: std.tid,
+                                form: WD_FORM_CFLOW,
+                                entry_or_vsq: item.ps_idx,
+                                vsq_id: std.vsq_id,
+                                vsq_pos: std.vsq_pos,
+                                alloc_gen: item.alloc_gen,
+                                byte_lanes: blanes,
+                                data: beat_data,
+                                sc_outcome: 0,
+                                amo_is_capture: false,
+                                cbo_zero: false,
+                            });
+                            if n {
+                                nacked = true;
+                            }
+                        }
+                        ci += 1;
+                    }
+                    if !nacked {
+                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                            tid: std.tid,
+                            vsq_id: std.vsq_id,
+                            uop_idx: std.uop_idx,
+                            vsq_pos: std.vsq_pos,
+                            mask: chain_bits,
+                            sta_done: true,
+                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_valid: false,
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
+                    }
                 } else {
-                    let n = self.c_psq_wdata.call(PsqWriteDataReq {
+                    nacked = self.c_psq_wdata.call(PsqWriteDataReq {
                         tid: std.tid,
-                        form,
+                        form: WD_FORM_PARK,
                         entry_or_vsq: std.vsq_pos as usize,
                         vsq_id: std.vsq_id,
                         vsq_pos: std.vsq_pos,
@@ -4630,20 +4748,7 @@ if self.ext_dtlb_req.rdy()
                         amo_is_capture: false,
                         cbo_zero: false,
                     });
-                    if !n {
-                        // Accepted park/scatter is the delivery;
-                        // a Nacked park sets nothing (section 3.5 #4).
-                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
-                            tid: std.tid,
-                            vsq_id: std.vsq_id,
-                            uop_idx: std.uop_idx,
-                            vsq_pos: std.vsq_pos,
-                            mask: 0xFFFF,
-                            sta_done: chain_complete,
-                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
-                    }
-                    n
-                };
+                }
                 if nacked && form == WD_FORM_PARK && !replay_search_fired {
                     let rsr = self.c_psq_replay_search.call(PsqReplaySearchReq {
                         tid: std.tid,
@@ -4679,7 +4784,7 @@ if self.ext_dtlb_req.rdy()
                 // §3.3 #1 park-first; G1-STD / B-7).
                 let chain_complete = self.c_psq_is_chain_complete.call((std.tid, std.vsq_pos));
                 let form = if chain_complete {
-                    WD_FORM_VEC_UOP
+                    WD_FORM_CFLOW
                 } else {
                     WD_FORM_PARK
                 };
@@ -4704,19 +4809,59 @@ if self.ext_dtlb_req.rdy()
                     sc_bytes[bi] = (std.scalar_data.wrapping_shr((bi as u32) * 8) & 0xFF) as u8;
                     bi = bi.wrapping_add(1);
                 }
-                let nacked = self.c_psq_wdata.call(PsqWriteDataReq {
-                    tid: std.tid,
-                    form,
-                    entry_or_vsq: std.vsq_pos as usize,
-                    vsq_id: std.vsq_id,
-                    vsq_pos: std.vsq_pos,
-                    alloc_gen: 0,
-                    byte_lanes: 0x00FF,
-                    data: sc_bytes,
-                    sc_outcome: 0,
-                    amo_is_capture: amo_capture,
-                    cbo_zero: false,
-                });
+                let nacked = if chain_complete {
+                    // Per-cflow route (StoreUnit section 3.5
+                    // #2): one CFLOW write per chain node.
+                    let chain = self.c_psq_chain.call((std.tid, std.vsq_pos));
+                    let mut any_nack = false;
+                    let mut ci = 0usize;
+                    while ci < chain.len {
+                        let item = chain.items[ci];
+                        let mut beat_data = [0u8; VLENB];
+                        let mut blanes = 0u16;
+                        let mut b = 0usize;
+                        while b < VLENB {
+                            if item.bank_map[b].present {
+                                let rb = (item.bank_to_reg[b] as usize) & 7;
+                                beat_data[b] = sc_bytes[rb];
+                                blanes |= 1u16.wrapping_shl(b as u32);
+                            }
+                            b += 1;
+                        }
+                        let n = self.c_psq_wdata.call(PsqWriteDataReq {
+                            tid: std.tid,
+                            form: WD_FORM_CFLOW,
+                            entry_or_vsq: item.ps_idx,
+                            vsq_id: std.vsq_id,
+                            vsq_pos: std.vsq_pos,
+                            alloc_gen: item.alloc_gen,
+                            byte_lanes: blanes,
+                            data: beat_data,
+                            sc_outcome: 0,
+                            amo_is_capture: amo_capture,
+                            cbo_zero: std.cbo_zero,
+                        });
+                        if n {
+                            any_nack = true;
+                        }
+                        ci += 1;
+                    }
+                    any_nack
+                } else {
+                    self.c_psq_wdata.call(PsqWriteDataReq {
+                        tid: std.tid,
+                        form,
+                        entry_or_vsq: std.vsq_pos as usize,
+                        vsq_id: std.vsq_id,
+                        vsq_pos: std.vsq_pos,
+                        alloc_gen: 0,
+                        byte_lanes: 0x00FF,
+                        data: sc_bytes,
+                        sc_outcome: 0,
+                        amo_is_capture: amo_capture,
+                        cbo_zero: std.cbo_zero,
+                    })
+                };
                 if !nacked {
                     // AMO STD accept mark (Parent §3.7): the
                     // pending record whose amo_sq_phys_idx
@@ -4889,6 +5034,15 @@ if self.ext_dtlb_req.rdy()
                 }
                 let sc = self.c_vsq_sc_pend.call(nc.tid);
                 if sc.found && sc.pos == nc.vsq_pos {
+                    // Dest-release hold (StoreUnit section
+                    // 3.4 #2, W48): a marked held dest pushes
+                    // to Commit at the async verdict.
+                    if sc.dest_release_pending {
+                        assert!(self.ext_dest_release_push.try_call((
+                            nc.tid,
+                            sc.dest_phys_reg,
+                        )).is_some(), "DEV2-S3 exactly-once: ext_dest_release_push refused a payload (callee capacity below producer rate)");
+                    }
                     assert!(self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
                         tid: nc.tid,
                         pos: nc.vsq_pos,
@@ -4990,7 +5144,9 @@ if self.ext_dtlb_req.rdy()
                             rob_idx: st.rob_idx,
                             vsq_id: st.vsq_id,
                             paddr: st.line_paddr,
-                            byte_present: if st.cbo_class != crate::cl::types::CBO_NONE {
+                            byte_present: if st.cbo_class != crate::cl::types::CBO_NONE
+                                && st.cbo_class != crate::cl::types::CBO_ZERO
+                            {
                                 u64::MAX
                             } else {
                                 types::pure::expand_bank_map_to_line_mask(&st.bank_map)
@@ -5041,11 +5197,25 @@ if self.ext_dtlb_req.rdy()
                         }
                     }
                 } else if st.is_vec && wr.ok {
-                    let (has_vstd, vs_val, delivered_mask) = self
+                    let (has_vstd, vs_val, delivered_mask, _exp, _sd, _reuse) = self
                         .c_su_vstd
                         .call((st.tid, st.vsq_id, st.uop_idx, st.vsq_pos));
                     let cflow_bit: u16 = 1u16.wrapping_shl(st.cflow_idx as u32);
-                    if has_vstd && (delivered_mask & cflow_bit) == 0 {
+                    if wr.park_reused {
+                        // Park consumption delivered this
+                        // cflow (StoreUnit section 3.5 #2);
+                        // elem_set returns to the VStd record.
+                        assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
+                            tid: st.tid,
+                            vsq_id: st.vsq_id,
+                            uop_idx: st.uop_idx,
+                            vsq_pos: st.vsq_pos,
+                            mask: cflow_bit,
+                            sta_done: false,
+                            reuse_elem_set: wr.reuse_elem_set,
+                            reuse_valid: true,
+                        }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
+                    } else if has_vstd && (delivered_mask & cflow_bit) == 0 {
                         let mut beat_data = [0u8; VLENB];
                         let mut blanes = 0u16;
                         let mut b = 0usize;
@@ -5077,9 +5247,23 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
+                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
-                    if st.is_last_cflow {
+                    if st.is_last_cflow && !st.nack {
+                        // Smallest-element fault_latch wins
+                        // over the last cflow fault (StoreUnit
+                        // section 3.4 #1).
+                        let (latch_valid, latch_elem, latch_fault) =
+                            self.c_su_fault_latch.call((st.tid, st.vsq_pos));
+                        let (f_valid, f_elem, f_info) = if latch_valid
+                            && (!st.fault.fault_valid || latch_elem <= st.fault_elem)
+                        {
+                            (true, latch_elem, latch_fault)
+                        } else {
+                            (st.fault.fault_valid, st.fault_elem, st.fault)
+                        };
                         if vsq_exec_cnt < VSQ_EXEC_MAX {
                             vsq_exec_tid = st.tid;
                             vsq_exec_items[vsq_exec_cnt] = VsqExecItem {
@@ -5088,9 +5272,9 @@ if self.ext_dtlb_req.rdy()
                                 uop_idx: st.uop_idx,
                                 zero_participation: false,
                                 fault: VsqFaultRec {
-                                    valid: st.fault.fault_valid,
-                                    elem: st.fault_elem,
-                                    fault_info: st.fault,
+                                    valid: f_valid,
+                                    elem: f_elem,
+                                    fault_info: f_info,
                                 },
                             };
                             vsq_exec_cnt = vsq_exec_cnt.wrapping_add(1);
@@ -5477,6 +5661,8 @@ if self.ext_dtlb_req.rdy()
                     dest_phys_reg: is.dest_phys_reg,
                     cluster_id: is.cluster_id,
                     iq_local_id: is.iq_local_id,
+                    is_release: is.is_release,
+                    lq_snap: types::pure::age_key(is.lq_snap_pos, self.lq_id_w),
                 };
                 ss_items[is.tid][cnt_tid[is.tid]] = SsAllocItem {
                     tid: is.tid,
@@ -5501,6 +5687,8 @@ if self.ext_dtlb_req.rdy()
                         ns_ls_elem: ns_elem,
                         ordered: is.vec_uop.ordered,
                         barrier: is.barrier,
+                        is_release: is.is_release,
+                        lq_snap_pos: is.lq_snap_pos,
                     };
                     resv_cnt[is.tid] += 1;
                     self.next_ins_store_resv.push((is.tid, pos));
@@ -5594,6 +5782,8 @@ if self.ext_dtlb_req.rdy()
                                 ns_ls_elem: n.ns_ls_elem,
                                 ordered: n.ordered,
                                 barrier: n.barrier,
+                                is_release: n.is_release,
+                                lq_snap_pos: n.lq_snap_pos,
                             };
                             assert!(self.c_psq_resv.try_call(PsqReserveCreditsReq {
                                 tid: t_cand,
@@ -6793,6 +6983,8 @@ if self.ext_dtlb_req.rdy()
                     ns_ls_elem: ns_elem,
                     ordered: is.vec_uop.ordered,
                     barrier: is.barrier,
+                    is_release: is.is_release,
+                    lq_snap_pos: is.lq_snap_pos,
                 };
             }
             self.state_vsq_enq_ptr[is.tid] = pos.wrapping_add(1);
@@ -7642,6 +7834,11 @@ impl<
                 &paired_neighbour_sink,
                 PairedNeighbourSinkCL::<NT>::sbuf_empty_ref(),
             );
+            bind(
+                &mut p.ext_dest_release_push,
+                &paired_neighbour_sink,
+                PairedNeighbourSinkCL::<NT>::recv_dest_release_ref(),
+            );
 
             bind(
                 &mut p.c_su_sta,
@@ -7682,6 +7879,11 @@ impl<
                 &mut p.c_su_vstd,
                 &store_unit,
                 StoreUnitCL::<NT>::read_vstd_for_uop_ref(),
+            );
+            bind(
+                &mut p.c_su_fault_latch,
+                &store_unit,
+                StoreUnitCL::<NT>::read_fault_latch_ref(),
             );
             bind(
                 &mut p.c_su_vstd_delivered,
@@ -7782,6 +7984,21 @@ impl<
                 &mut p.c_psq_eorn,
                 &psq,
                 PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::eorn_read_ref(),
+            );
+            bind(
+                &mut p.c_psq_ld_wb,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::ld_wb_tick_ref(),
+            );
+            bind(
+                &mut p.c_psq_drain_ack,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::drain_ack_ref(),
+            );
+            bind(
+                &mut p.c_psq_chain,
+                &psq,
+                PhysicalStoreQueueCL::<PSQ_SZ, ORB_SZ, VSQ_SZ, NT>::read_chain_ref(),
             );
             bind(
                 &mut p.c_lu_excl_clear,
@@ -7897,6 +8114,11 @@ impl<
                 &mut p.c_vlq_ld_wb,
                 &vlq,
                 VirtualLoadQueueCL::<VLQ_SZ, NT>::ld_wb_ptr_ref(),
+            );
+            bind(
+                &mut p.c_vlq_ld_wb_pos,
+                &vlq,
+                VirtualLoadQueueCL::<VLQ_SZ, NT>::ld_wb_pos_ref(),
             );
             bind(
                 &mut p.c_vsq_barrier_proc,
