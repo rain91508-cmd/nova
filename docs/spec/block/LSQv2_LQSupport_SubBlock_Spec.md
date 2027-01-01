@@ -62,8 +62,8 @@ RAR and RAW instantiate this module with different key widths.
 | `write` | CalleeIfcCL | `(entry_id, key)` — the key becomes CAM-visible after `num_w_delay` cycles (RAR 1, RAW 2 — the delayed-write model) | 1/cycle, ≤ `num_write` keys |
 | `read` | combinational read | `(entry_id) → key` — the read presents the committed key (1-cycle RegEnable semantics) | any |
 | `violation_match` | combinational read | `(query_key) → match mask` — match kind 1 (§3.3) | 1/cycle for each P0 slot — ≤ `P0Slots`/cycle for the RAW instance |
-| `release_violation_match` | combinational read | `(query_key) → match mask` — match kind 2 (§3.3) | 1/cycle for each lane — ≤ `LoadPorts`/cycle for the RAR instance |
-| `release_match` | combinational read | `(hashed_line_key) → match mask` — match kind 3 (§3.3) | 1/cycle |
+| `release_violation_match` | combinational read | `(query_key) → match mask` — match kind 2 (§3.3) | ≤ `RarBankPorts`/cycle for each RAR bank; presentation ≤ `LoadPorts`/cycle |
+| `release_match` | combinational read | `(hashed_line_key) → match mask` — match kind 3 (§3.3) | 1/cycle, in the key's bank only |
 
 `num_write = 3` is the write-bank count. The count is recorded for write-delay timing and initial-value-fold timing. The read side and the match side have no cap of 3. Match ports are per kind per instance, as the table states. Each kind's bound stands in the table. The combined bound matches RAR §3.2's `LoadPorts` + 1 bound. The CL model scans the whole array for each query.
 
@@ -73,8 +73,8 @@ RAW instantiates this module.
 
 | Method | Kind | Signature | Bound |
 |---|---|---|---|
-| `write` / `read` | as §1.2 | the key is a `BytePresentW`-bit byte-present bitmap. The bitmap is the uniform forwarding key's 64-bit bitmap (Block §0, §2.1). The RAW entry stores the bitmap (RAW §2). | 1/cycle, ≤ `num_write` keys |
-| `overlap_match` | combinational read | `(query_mask) → match mask` — an entry matches if and only if `(query_mask & entry_mask) != 0` | 1/cycle for each P0 slot — ≤ `P0Slots`/cycle for the RAW instance |
+| `write` / `read` | as §1.2 | the key is the 8-bit chunk summary of the byte-present bitmap. The bitmap is the uniform forwarding key's 64-bit bitmap (Block §0, §2.1). The RAW entry stores the summary only (RAW §0, §2). | 1/cycle, ≤ `num_write` keys |
+| `overlap_match` | combinational read | `(query_mask) → match mask` — an entry matches if and only if `(query_mask & entry_mask) != 0`. Both masks are 8-bit chunk summaries. The test is a necessary condition for byte overlap. | ≤ `RawBankPorts`/cycle for each RAW bank |
 
 ### 1.4 CallerIfcCL Outputs
 
@@ -164,7 +164,7 @@ Phase ordering: queries in `@update_once` see committed keys only. A key written
 - **No banked write ports.** The CL CAM is a list scan. Banking (`numWBank = 8`) is a hardware floorplanning concern. Only the delay and the match semantics are modeled, because those are behavioral.
 - **`LqVAddrModule` is not built.** The virtual-address CAM has no users.
 - **No age selection lives here.** Oldest-wins and youngest-wins live in the consumers (RAW §3, RAR §3). The VSQ-id age matrix is the VSQ's (§3.5). The matrix is not a support-library primitive, and the matrix is not PSQ state.
-- **No multi-port arbitration exists.** One query of each kind in each cycle suffices for the CL consumers. Each query runs on its own lane. Each lane has its own dedicated CAM port, so no arbitration exists. For the RAR instance, the query rule applies per lane: one query for each lane in each cycle, `LoadPorts` query ports plus 1 release port. No staging array exists. For the RAW instance, the rule applies per P0 slot. `violation_match` and `overlap_match` are each evaluated once for each contributor latched at P0. At most `P0Slots` of each are evaluated in each cycle at P1.
+- **No multi-port arbitration exists.** One query of each kind in each cycle suffices for the CL consumers. Each query runs on its own lane or bank port. The only arbitration is the RAR bank grant and the RAW bank queue (RAR §0, RAW §0). For the RAR instance, the query rule applies per bank query port. At most `RarBankPorts` queries search one bank in each cycle. Presentation stays `LoadPorts` queries plus 1 release. An excess query stalls at its presenter lane (RAR §0). No staging array exists. For the RAW instance, the rule applies per bank query port. `violation_match` and `overlap_match` are each evaluated once for each contributor latched at P0. At most `RawBankPorts` of each are evaluated for one bank in each cycle at P1. The total presentation width stays `P0Slots` (RAW §3.3).
 - **No separate generic data module.** The `LqRawDataModule` as a separate generic base is collapsed into the two concrete modules.
 - **The `PSQCredits` counter is not here (§1.1a).** Credit arithmetic lives with the counter's owner, the PSQ (`free_credits`, PSQ §2). The parent reads the counter for admission. The cancel-path return is also the PSQ's. The PSQ computes `credit_return` from its own `nsLsElem` and `psLsElem` records. The `redirect_clean` payload carries no `credit_return` field (§1.1a). This library provides the slot-id primitive only.
 - **RAR and RAW keys stay fragment-free.** RAW runs at line granularity, with one payload slot for each cflow. The 24-bit key and the mask CAM serve that granularity. No key variant and no mask variant is added for per-fragment payload slots.
