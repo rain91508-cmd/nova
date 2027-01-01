@@ -21,7 +21,7 @@ The LSQv2 variant is declared at Block §0. This file follows that declaration.
 
 - **Generation-side stall.** LRQ-full refuses the tail of `generation_alloc` at the source (§3.1, §3.8). `LRQSize` is an independent throughput parameter (Block §2.2, §2.6). Where all residents wait on an ungenerated ROB head (`C_SO`, `C_ST`, or IO/device), §3.9's squash-breaker discharges the cycle.
 - **No `C_UNCACHE` and commit-gated IO/device.** No uncache queue exists. NC and device loads use the normal PA path (Block §5) and never early-complete, though their VA-indexed L1 probe still fires. Side-effecting IO/device cflows (`side_effect = bit2 ∨ bit1`) wait in the LRQ for `committed` and `drain`, while NC LR cflows wait for `committed` alone (§3.3). Plain NC (`memoryPbmtNc`) does not wait.
-- **Sizes.** `LRQSize = 120` at parity and `24` at minimal (Block §2.2, §2.4), subject to `LRQSize ≥ MaxFlowNum` (Block §2.6). This file states no local constants.
+- **Sizes.** `LRQSize = 60` at parity and `24` at minimal (Block §2.2, §2.4). The scaled tiers take `VLQSize/2`. The floors are `LRQSize ≥ MaxFlowNum` and `LRQSize ≥ NumEnabledThreads × MaxFlowNum` (Block §2.6). This file states no local constants.
 - **Cause set (12 values, 4 bits).** `C_FF = 0`, `C_TM = 1`, `C_MA = 2`, `C_ST = 3`, `C_SMF = 4`, `C_SO = 5`, `C_RAR = 6`, `C_RAW = 7`, `C_KILLED = 8`, `C_DM = 9`, `C_DONE = 10`, `C_AQ = 11`. LoadUnit s3 arbitrates multi-cause replays into one cause per entry. `C_KILLED` is the squash mark (§3.5). `C_DONE` is the complete-held mark (§3.1). Neither mark enters s3 arbitration. `C_DM` is the NC D-Cache non-accept retry cause. No `C_DR`, `C_BC`, `C_NK`, `C_WF`, or `C_MF` exists.
 - **Predicates and VSQ-id frontiers.** `is_before` and `is_not_before` follow Block §0's sign-of-subtraction predicate over `(n + 2)`-bit extended keys (`(frontier, reference)` order, safe distance `2^(m-1)`). Parent publishes six VSQ-id frontiers (Block §3.6, PSQ §3.8). This structure consumes four: `st_addr_ready` (`C_MA`), `drain` (`C_ST`, `C_SMF`, §3.3 commit gate), `visibility` (`C_SMF`, `C_RAW`), and `data_ready` (`C_FF`). A zero-participation store (`psLsElem = 0`) never holds any of the four (PSQ §3.8).
 - **Per-uop MDP wait.** Strict and non-strict `C_MA` waiters both poll `st_addr_ready` (§3.2). No `st_data_ready_vec` exists.
@@ -79,7 +79,7 @@ On `squash_cancel` (or `replay_kill` with a pass in flight), this structure call
 
 ## 2. Internal State
 
-One global shared structure `state_lrq = { entries, free_list }` of aggregate depth `LRQSize` with no per-thread admission floor. Storage and allocation are global, while selection is banked by `bank = lrq_idx mod LoadPorts` (§3.3). `entries[i].uop.tid` is the owner field for every owner-filtered scan.
+One global shared structure `state_lrq = { entries, free_list }` of aggregate depth `LRQSize` with no per-thread admission floor. The SMT floor of Block §2.6 bounds the aggregate depth only. The floor reserves no per-thread share. Storage and allocation are global, while selection is banked by `bank = lrq_idx mod LoadPorts` (§3.3). `entries[i].uop.tid` is the owner field for every owner-filtered scan.
 
 | Field | Reset | Set / cleared by | Meaning |
 |---|---|---|---|
