@@ -2,7 +2,7 @@
 
 This set is the sole LSQv2 spec since 2026-12-30. The former source set is archived in nova-docs. No dual landing applies.
 
-This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Spec prose uses each term with exactly that meaning. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
+This dictionary registers the coined terms of the spec set. Each entry gives one term, one part of speech, and one meaning. Within the LSQv2 main table, spec prose uses each term with exactly that meaning. The scoped tables below register home-tagged senses for other blocks. A scoped sense can differ from the main-table sense. Its home tag names the block where that sense applies. Identifiers in backticks (field names, port names, parameters) are notation, not dictionary terms.
 
 The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, L1DCache, PL2 and MMU specs. The Frontend set is the parent spec and its child specs. The child specs are BACv2, BPredUnitv2 with its sub-blocks, FTQ, Fetch, TraceCache and Decode. Rename and Dispatch are neighbouring blocks. A new term is added here when a spec first uses it.
 
@@ -24,6 +24,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | beat | noun | One data transfer at the bank width, completed in one cycle. |
 | birth edge | noun | The `generation_alloc` edge at which a cflow's LRQ entry is allocated, in the cycle of the cflow's generation. |
 | bitmap | noun | The per-element valid record of a slot, one bit for each element of the uop's chunk. |
+| born-clean | adjective | Describing a new entry whose birth write sets or clears every per-occupancy field, so no field of the previous occupancy survives. |
 | born-released | adjective | Describing a new entry whose initial `released` value the release fold sets at its allocation. |
 | bypass | noun | The per-block configuration's direct firing of a Parent-routed call at the callee edge by a testbench driver, in place of the composed Parent's delivery. |
 | byte-key set | noun | The set of per-byte keys a beat carries, one key for each byte, each key naming one destination element byte. |
@@ -101,6 +102,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | liveness gate | noun | The asserted live-window bound that keeps ring-id comparisons exact. No width change removes the gate. |
 | mark pass | noun | The one cycle in which the parent writes a squash mark to every child |
 | masked-off element | noun | An element the mask excludes: it forms no cflow and takes the mask policy value at initialisation. |
+| match mask | noun | A bit mask over table entries with one bit set for each matching entry. The mask is multi-hot when several entries match. |
 | miss-born | adjective | Describing a storeList record that is inserted on an SSIT miss and carries no SSID. |
 | NACK | verb | To refuse a presented request as a whole, so the requester retries the complete request. |
 | nuke | noun | The invalidation of one load and the forced re-execution of that load, fired when an ordering hazard against the load is detected. |
@@ -329,7 +331,7 @@ Each home names the spec that owns the mechanism.
 
 The verb squash keeps its registered meaning in the main table.
 A frontend squash cancels a fetch target range and all younger work.
-The noun bank keeps its registered load-queue meaning in the main table.
+The noun bank keeps its registered load-queue meaning in the main table. In the PSQ, a bank is one entry-array partition by `ps_idx mod PsqBanks`, with its own data-write budget (PSQ §0).
 In the frontend, a bank is an array partition with its own ports and buffers.
 A frontend bank owns whole sets or rows. The CPredv2 spec is the home.
 The verb commit keeps its registered meaning in the main table.
