@@ -151,7 +151,7 @@ The `ld_wb_ptr` stall behind a completed-but-held entry is accepted. The stall i
 
 **Cancel-range derivation.** Every squash boundary is a ROB slot (`boundary_rob_idx`, with no `uop_idx`). Each ROB entry stores exclusive post-dispatch frontiers `vsq_snap` and `lq_snap` (Block §2, §6.6). Commit §3.7 emits the range start as `boundary_pos`: the anchor's frontier when `¬include_inst`, or the boundary's pre-dispatch frontier when `include_inst`.
 
-Step 1 marks `[max(boundary_pos, state_deq_ptr), state_enq_ptr)` directly over VLQ positions in both arms, with no `rob_idx` CAM, pair expansion, or parent lookup (`boundary_rob_idx` is diagnostic only). If `boundary_pos` lies below `state_deq_ptr`, the walk marks zero entries. Because VLQ allocates one entry per load uop in dispatch order (§3.1 #2), position order equals program order.
+Step 1 marks `[max(boundary_pos, state_deq_ptr), state_enq_ptr)` directly over VLQ positions in both arms, with no `rob_idx` CAM, pair expansion, or parent lookup (`boundary_rob_idx` is diagnostic only). If `boundary_pos` lies below `state_deq_ptr`, the walk marks every resident entry from `state_deq_ptr` onward. Because VLQ allocates one entry per load uop in dispatch order (§3.1 #2), position order equals program order.
 
 The VLQ's squash participation is the one-cycle mark. No multi-step squash phase exists for this structure. Any recovery timeline in the parent `recovering` FSM is Parent §4.2's. `state_deq_ptr` never moves during recovery. The dequeue restarts against the recovered state in the next cycle. A marked entry's pass still waits for its echo hold (§3.3).
 

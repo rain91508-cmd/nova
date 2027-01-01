@@ -289,8 +289,11 @@ atomically with retire-ready; clamp Commit before the owner then take the
 precise trap at head when eligible. Separate xRET, interrupt and FOF success
 from synchronous fault. No per-entry fault presence or payload.
 
-**Vector partial retirement.** Preserve existing LSQv2 field-major sibling
-order, chunk-based trap grant/cancel and ordered drain policy; ROB age alone
+**Vector partial retirement.** Preserve LSQv2 chunk-major sibling order for
+segment loads and stores (validate a chunk across fields before any
+irrevocable grant; segment-load chunk groups reserve MergeBuffer slots
+and release at chunk resolution), chunk-based trap grant/cancel and
+ordered drain policy; ROB age alone
 does not select surviving chunks. Verify already irrevocable effects obey the
 existing trap/retire contract (B3), not a new global drain gate or reordered
 vector split. Reuse the MergeBuffer instruction-fault record with a tagged
