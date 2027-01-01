@@ -384,7 +384,9 @@ pub mod pure {
 
     /// Extended ROB identity key, `ROBIdxW + 2` end to end
     /// (Block §0, §2): the ROB-published 2-bit `rob_gen` over
-    /// the `rob_idx` field, the core `RobTag` pack. Every LSQ
+    /// the slot-ring `rob_idx` field. `ROBIdxW` is the ring
+    /// index width, so consecutive allocations carry
+    /// consecutive keys across the ring wrap. Every LSQ
     /// `rob_idx` payload carries this key and every compare
     /// runs sign-of-subtraction at `ROB_ID_W`; `alloc_no`
     /// never truncates into the identity.

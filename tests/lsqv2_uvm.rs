@@ -3138,6 +3138,55 @@ async fn sc_free_double_free_alias(ctx: Ctx, h: Handles) {
     h.shared.arm_shape("commit_release", "single_sibling");
 }
 
+async fn sc_mb_orphan_rob_ring_wrap(ctx: Ctx, h: Handles) {
+    // MergeBuffer orphan sibling at the ROB slot-ring wrap:
+    // sibling 0 takes the last ROB slot of a generation and
+    // sibling 1 the first slot of the next generation. The
+    // spec reference (Block section 0 age-key law, VectorLSQ
+    // section 2 range identity) is that consecutive ROB
+    // allocations carry consecutive extended keys, so sibling
+    // 1 matches the fs_idx latch at base + uop_idx and shares
+    // sibling 0 fault record. A sparse key pack breaks the
+    // identity at the wrap and strands sibling 1 with an
+    // invalid fs_idx at MergeBuffer alloc_slot.
+    use nova::cl::lsq_v2::config::ROB_ID_W;
+    use nova::cl::lsq_v2::core_adapter::pure::rob_extended_key;
+    use nova::cl::lsq_v2::types::pure::age_key;
+    let base = rob_extended_key(2, 31);
+    let sib1 = rob_extended_key(3, 0);
+    check(
+        &ctx,
+        age_key((sib1 as u64).wrapping_sub(base as u64), ROB_ID_W) == 1,
+        format!(
+            "consecutive ROB allocations across slot-ring wrap must carry consecutive extended keys: base {base}, sibling1 {sib1}, ROB_ID_W {ROB_ID_W}"
+        ),
+    );
+    let r0 = dispatch_vec_uop(&ctx, &h, base, 0, 2, 800, 0).await;
+    check(&ctx, r0.accepted, "ring-wrap sibling 0 not accepted".to_string());
+    pump_cycles(&ctx, 2).await;
+    let fs_idx = fs_of_rob(&h, base).expect("sibling-0 MergeBuffer slot");
+    exec_vec_vacuous(&ctx, &h, base, 0, r0).await;
+    let r1 = dispatch_vec_uop(&ctx, &h, sib1, 1, 2, 801, 0).await;
+    check(&ctx, r1.accepted, "ring-wrap sibling 1 not accepted".to_string());
+    pump_cycles(&ctx, 2).await;
+    check(
+        &ctx,
+        fs_of_rob(&h, sib1) == Some(fs_idx),
+        format!(
+            "sibling 1 across ROB ring wrap must share fs_idx {fs_idx}, got {:?}",
+            fs_of_rob(&h, sib1)
+        ),
+    );
+    exec_vec_vacuous(&ctx, &h, sib1, 1, r1).await;
+    check_not_freed(&ctx, &h, fs_idx, "ring-wrap siblings dispatched");
+    commit_loads_to(&ctx, &h, r1.lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_idx, "ring-wrap commit release of last sibling");
+    h.shared
+        .free_clause("parent_w46_commit_last_surviving_sibling");
+    h.shared.arm_shape("commit_release", "multi_sibling");
+}
+
 macro_rules! free_scenario_fn {
     ($name:ident, $sc:ident) => {
         fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
@@ -3156,6 +3205,7 @@ free_scenario_fn!(sc_s4_burst8, sc_free_burst8);
 free_scenario_fn!(sc_s4_bulk_drain, sc_free_bulk_squash_drain);
 free_scenario_fn!(sc_s4_table_full, sc_free_table_full_nack);
 free_scenario_fn!(sc_s4_alias, sc_free_double_free_alias);
+free_scenario_fn!(sc_mb_orphan_ring_wrap, sc_mb_orphan_rob_ring_wrap);
 
 #[test]
 fn lsqv2_uvm_dev_s4_last_sibling_only_free_no_realloc() {
@@ -3213,6 +3263,12 @@ fn lsqv2_uvm_dev_s4_table_full_nack() {
 fn lsqv2_uvm_dev_s4_double_free_alias() {
     let (result, _shared) = run_scenario("s4_alias", sc_s4_alias);
     assert_pass("s4_alias", &result);
+}
+
+#[test]
+fn lsqv2_uvm_mb_orphan_sibling_rob_ring_wrap() {
+    let (result, _shared) = run_scenario("mb_orphan_ring_wrap", sc_mb_orphan_ring_wrap);
+    assert_pass("mb_orphan_ring_wrap", &result);
 }
 
 #[test]
@@ -5544,7 +5600,11 @@ fn s6_scenario_adapter_no_silent_drop() -> Coverage {
             .borrow()
             .slots
             .iter()
-            .any(|sl| sl.valid && sl.rob_idx == 520);
+            .any(|sl| {
+                sl.valid
+                    && sl.rob_idx
+                        == nova::cl::lsq_v2::core_adapter::pure::rob_extended_key(0, 520)
+            });
         if allocated {
             break;
         }
@@ -5553,7 +5613,7 @@ fn s6_scenario_adapter_no_silent_drop() -> Coverage {
     assert!(
         allocated,
         "adapter insert after same-cycle MergeBuffer free silently dropped \
-         (no slot for rob 520)"
+         (no slot for alloc 520)"
     );
     s6_sample(&mut cov, "adapter_no_silent_drop_mb_free_same_cycle");
     cov
@@ -8048,20 +8108,36 @@ mod dev2 {
             "sign-of-subtraction half point at VSQIdW/LQIdW"
         );
         assert!(
-            is_before(0, 2048, 12),
+            is_before(0, 64, 7),
             "sign-of-subtraction half point at ROBIdxW + 2"
         );
         // ROB identity is the ROB-published extended key
-        // (rob_gen over rob_idx, ROBIdxW + 2), never a
-        // truncated alloc_no: gen wraps 3 -> 0 at the slot
-        // boundary and order survives the wrap.
+        // (rob_gen over the slot-ring rob_idx, ROBIdxW + 2),
+        // never a truncated alloc_no: consecutive allocations
+        // carry consecutive keys across the slot-ring wrap
+        // (gen increments, slot restarts), gen wraps 3 -> 0
+        // at the key boundary, and order survives both wraps.
         use nova::cl::lsq_v2::config::ROB_ID_W;
         use nova::cl::lsq_v2::core_adapter::pure::rob_extended_key;
-        assert_eq!(ROB_ID_W, 12, "ROBIdxW + 2");
-        let older = rob_extended_key(3, 191);
+        assert_eq!(ROB_ID_W, 7, "ROBIdxW + 2 at the 32-entry ROB ring");
+        assert_eq!(
+            age_key(
+                (rob_extended_key(3, 0) as u64)
+                    .wrapping_sub(rob_extended_key(2, 31) as u64),
+                ROB_ID_W
+            ),
+            1,
+            "slot-ring wrap keeps consecutive extended keys"
+        );
+        let older = rob_extended_key(3, 31);
         let younger = rob_extended_key(0, 0);
-        assert_eq!(older, (3 << 10) | 191);
+        assert_eq!(older, (3 << 5) | 31);
         assert_eq!(younger, 0);
+        assert_eq!(
+            age_key((younger as u64).wrapping_sub(older as u64), ROB_ID_W),
+            1,
+            "gen wrap keeps consecutive extended keys"
+        );
         assert!(is_before(older, younger, ROB_ID_W), "gen wrap order");
         assert!(is_after(younger, older, ROB_ID_W), "gen wrap order");
         assert!(
