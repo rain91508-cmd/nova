@@ -40,6 +40,8 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 
 ## 2. Ranked findings against the update
 
+Each finding gives a recommended first implementation, an alternative with its tradeoff and a closure test. These are reviewer proposals. The §5 subtotal remains the original sizing example. Count any extra state once when evaluating an option. Resolve the replay progress bound in R1 together with the credit ownership in R6 before choosing a physical layout.
+
 ### R1 · Blocker — A full retained ring can prevent its own recovery
 
 **Sites and invariant.** A35–41,124–138,403–416,441–455 and [ADR-0011 lines 22–33](../adr/ADR-0011-per-uop-rob.md#L22-L33). Every surviving head must eventually complete under fair service, including when all younger positions die. A chunk can release after all fields resolve. Recovery regenerates the missing fields in fresh ROB slots. Killed slots remain in the occupied interval until ordered removal.
@@ -54,6 +56,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 
 **Minimum correction.** Give one explicit progress mechanism with a bound. For example, guarantee replacement capacity for the entire unresolved dependency before permitting a vulnerable head to fill the ring, including repeat cuts, or detach sufficient surviving execution and ownership state to let the old interval drain. Reserving a single spare and consuming it on the first retry is insufficient. Any early suffix removal needs a new generation and stale-reference proof under A135–138. Carry the guarantee through the mandatory post-recovery checkpoint, PC owner, queue reservation and destination credits. Test every head offset with one and two successive cuts.
 
+**Recommendation.** For the first banked experiment, protect capacity before exposing a group to an interior replay. Define K as the maximum number of fresh positions needed to make the oldest survivor independently removable. Include every later dependency that can hold its completion. For a group of g fields with one ROB position per field that waits only for its own fields, K ≤ g−1 after a nonempty prefix. The example needs one replacement. With eight such fields the worst cut needs seven. Do not assume that bound if a carrier waits for instruction-wide finality. Withhold K slots from unrelated admission and reserve the corresponding resources in R6. After a cut, give the oldest continuation first use of those credits.
+
+**Tradeoff and alternative.** The reserve reduces effective capacity and guarantees only one repair unless replenished. For the initial control, allow a speculative cut only if the reserve is protected and recovery can run in an ordered mode that prevents another credit-consuming cut before replenishment. For load-order hazards, settle older stores and finish earlier load checks before permitting later loads to register. Keep checks enabled. Prove coverage of other legal redirects separately. Where the reserve cannot fit, enter the ordered mode **before** admitting the vulnerable work. If a legal source can still exhaust the reserve, reject this implementation option. Evaluate a separate, bounded holding record for the surviving prefix that lets killed positions drain, with explicit transfer of fault, map and queue ownership. Changing the retained-ring rule requires owner review.
+
+**Closure test.** Cover the last ordinary credit, every interior cut, and a new cut on each regenerated suffix. Under fair service and eventually quiescent redirects, demonstrate either that the unsafe admission is unreachable or that the head advances with unrelated Rename blocked. In particular C=8 cannot hold eight original fields plus seven spare slots. Show progress on that configuration or exclude the resource tuple explicitly.
+
 ### R2 · Blocker — A continuation needs an identity independent of its original slot run
 
 **Sites and invariant.** A244–253,261–271,418–426,441–455,539–543. A continuation must recover the correct dynamic template, preserved operands, mappings and disposition for every regenerated ordinal. [ADR-0011](../adr/ADR-0011-per-uop-rob.md#L28-L34) and [VectorLSQ line 128](../spec/block/LSQv2_VectorLSQ_SubBlock_Spec.md#L128) still use base plus ordinal. [MB lines 240–275](../spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md#L240-L275) expects the template at the nuke, before the continuation register has it.
@@ -63,6 +71,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 **Impact.** Rejecting valid replay, joining a replacement with dead work, or using an observation-only instruction word as execution input. A447 asks for a repaired join but gives no interface that selects it. The [current redirect](../../src/cl/lsq_v2/core_adapter.rs#L3214-L3230) carries a scalar PC.
 
 **Minimum correction.** Name a lifetime-protected functional template source, retained before loss of the last recoverable copy. Define its capacity and backpressure. Use the original arithmetic only on a verified contiguous run. At a cut carry an instruction handle, expected ordinal, attempt and surviving operand/mapping context into Rename, Dispatch, fault, trace and Commit. Explicitly invalidate a superseded continuation and kill its outstanding effects. An exclusive cut **after ordinal zero** has one survivor. Only a cut **before zero** has none. Define this by the first killed ordinal and include/exclude semantics.
+
+**Recommendation.** Reserve a functional record for each active split instruction before accepting its first uop. Name it by thread, record index and incarnation. Retain the template, expansion context, source bindings and valid destination assignments until the last possible replay has passed. Hold physical source references across prefix retirement. At a cut, preserve the bindings below the first killed ordinal. Associate the new suffix with the same instruction handle and a fresh attempt. Check each result against its own live ordinal and attempt so a surviving prefix response remains admissible. Backpressure record reuse until stale replies drain or can be distinguished.
+
+**Tradeoff and alternative.** A direct per-uop binding simplifies lookup but adds storage to every slot. A bounded table of contiguous runs can save those bits. Give each run a first ordinal, first qualified position and length. Split or truncate runs at a cut, then append the new run. Reserve run capacity before allowing another cut or provide a fallback. The 32-entry template allowance in §5 does not price an unbounded run list.
+
+**Closure test.** Execute the 29–36 example, retire the original first position, evict the trace, cut again through 35, and delay replies from both old attempts. Accept each surviving result once, reject every killed result and reconstruct the original operands with probes disabled.
 
 ### R3 · Blocker — One replay producer does not imply one outstanding retirement association
 
@@ -74,6 +88,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 
 **Minimum correction.** Record the latest release binding per affected dynamic instruction, or block overwriting until acknowledged. Update it on every cut and close only on accepted final consumption, including a final truncation without an original last sibling. Prefer explicit terminal events over comparing against a future unallocated tag. Assert unique release through simultaneous retirement, squash-walk stamp, W51/W52, trap and retry. Count the write port and lifetime in the ROB experiment.
 
+**Recommendation.** Keep one regeneration engine per thread and store the release obligation with each live instruction record. At acceptance of the first sibling, assign sole custody to its stamp. On accepted first-sibling retirement, transfer custody to the instruction record atomically. The capture notice (W51) invalidates the old terminal binding even if custody is still stamped. The regeneration notice (W52) records the new generation-qualified terminal for the matching attempt, without freeing anything. Consume W46 only on an accepted terminal outcome or a whole kill from the current custodian. A trap or truncation can provide that outcome without a last sibling. Hold an unacknowledged release and block reuse. Give a same-edge superseding cut priority over a stale terminal notification.
+
+**Tradeoff and alternative.** The endpoint allowance in §5 is 32(t+2) bits before any additional incarnation and attempt fields. A single pending register costs less, but requires an interlock that prevents a second instruction from needing that register while the first still owns it. Do not stall an already required redirect to protect the register.
+
+**Closure test.** Force W52 for X before X's first retirement, then W51 for Y. Include a stale X terminal on the new cut, delayed release acceptance and a full-width retire batch. For each instruction, allocated records minus acknowledged frees must equal live obligations, with exactly one custodian per live obligation and zero left after drain.
+
 ### R4 · High — Commit lacks a durable per-destination decision for partial success
 
 **Sites and invariant.** A273–283,383–392,418–439,543–554 requires a per-sibling disposition bitmap that survives through Commit. The [MB record and completion format](../spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md#L87-L109) instead puts alias-old in a transient completion kind. The producer can discover truncation after an earlier clean result has left. A completion is not proof of installation permission.
@@ -81,6 +101,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 **Witness.** Two-register unit-stride FOF, tail undisturbed. The higher register completes cleanly and its WB indication is consumed. A fault in the first register then limits VL to three. If the tail position is killed, ordinary squash must return its new allocation and inhibit installation. If it instead retires with alias disposition, Commit cannot recover that decision from the departed completion. The two routes must be mutually exclusive. Harder case — two fields in the same chunk, field 0 faults at segment 3, field 1 already has valid segments 0–2. Squashing everything after the carrier by ROB position loses those elements of field 1. Keeping the entire field-1 mapping without repairing its tail can expose stale data. See [MB lines 175–187](../spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md#L175-L187).
 
 **Impact and minimum correction.** Specify Commit's qualified disposition read and ACK, including a winner arriving after WB. Retain the proposed bitmap or an equivalent proven derivation, plus the repaired mapping and initialization evidence. Distinguish retained, repaired, alias-old and killed destinations. Do not release a predecessor needed by a pending fill. Cut successful FOF retirement after the required surviving field results, count once, and restart younger consumers with the correct VL even for agnostic tail. The [RISC-V V rules](https://docs.riscv.org/reference/isa/unpriv/v-st-ext) refer to the zeroth **segment**. Segment 3 in chunk zero truncates. A430–435 is correct here. Reject a producer that equates chunk zero with segment zero.
+
+**Recommendation.** Key Commit's read by the R2 handle and architectural destination offset. Track which field results must survive, which allocations alias the predecessor, and which partial values still need repair. Hold old physical values through the last repair read. Permit installation only after the producing attempt is final and all required writes are acknowledged. For each allocation, route release exclusively through either squash reclaim or the accepted retirement disposition. Stall the affected architectural outcome while required evidence is missing and allow unrelated older work to advance.
+
+**Tradeoff and alternative.** For a first implementation use explicit per-destination state. Four mutually exclusive outcomes need two bits per destination if encoded directly, plus any independent readiness and acknowledgment state. Eight destinations across 32 records cost 512 bits for that encoding, 256 more than §5's alias-only example. A derivation from final VL and field ranges can replace stored outcomes only if it reproduces the same mapping and repair actions for masked, prestart and repeated slices.
+
+**Closure test.** Deliver WB for the higher destination first, then inject the segment-3 fault. Check every field's elements 0–2, all protected tail bytes, predecessor lifetime, one VL update and one retirement. Repeat with the carrier killed and with a stalled release sink. No allocation may appear on both release paths.
 
 ### R5 · High — The ROB needs a single effective store cut
 
@@ -90,6 +116,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 
 **Minimum correction.** Enumerate reachable cuts by source, including external invalidate, trap, replay and interrupt. Exclude impossible cuts by assertion. Select any effective rounded cut before projecting the two masks or accepting a reclamation beat. Use that cut for ROB, checkpoints, queue frontiers, IQ, trace, credits and attempt transfer. When irreversible, exclude an interior cut or prove a persistent completion path that will never repeat committed effects. Preserve chunk-major order. No general drain barrier follows from this finding.
 
+**Recommendation.** Put final cut selection in the ROB recovery controller. For each source, translate its inclusive or exclusive request into the first killed ordinal, qualify the instruction and consult the store grant state. Before any irrevocable field, round a permitted interior cut to the chunk start and use the pre-frontiers of that effective position. Freeze new grants for the affected chunk while the decision is pending. A grant already accepted counts as irreversible. Publish one decision to every recovery consumer and invalidate any pending work computed from the original cut.
+
+**Tradeoff and alternative.** Prefer preventing an interior cut after the first irrevocable grant where the source can legally wait. Finish that chunk before servicing a deferrable request and measure the added latency. For a source that cannot wait, retain evidence of the irrevocable fields, their validation and the new suffix binding until disposition. Require an explicit safe late-fault path before permitting that combination. If neither approach works, escalate the conflicting grant and redirect rules in §8.
+
+**Closure test.** For the cut at 6, compare every consumer's first killed position and both queue frontiers. Inject the request before, on and after the grant of 4, then force a fault in regenerated 6. Each irreversible byte must be observed exactly once. Cover every legal source and assert the others unreachable.
+
 ### R6 · High — Rename and Dispatch can charge the same last resource twice
 
 **Sites and invariant.** A192–196,203–214,299–307,501–506, [Rename §§1–2](../spec/block/Rename_Block_Spec.md#L5-L32), [Dispatch §§1–2](../spec/block/Dispatch_Block_Spec.md#L5-L55) and [the tuple check](../spec/block/LSQv2_Block_Spec.md#L821-L822). Each capacity debit has one owner. Physical queue positions are assigned only on actual ordered Dispatch acceptance.
@@ -97,6 +129,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 **Witness.** At n, an overflow load takes the last ROB slot and last base at Rename. At n+1 the registered FIFO presents it for Dispatch. A fresh test of global free ROB and PC credits now returns zero. When the older prefix drains, the load can remain holder of the only base at P=1, waiting for itself. Conversely, two stages each promising the same unreserved last queue slot can overcommit. The ambiguity also affects a ready-at-admission NOP if its FIFO representation later expects a live ROB slot after retirement.
 
 **Minimum correction.** Define two ordered accepted masks and one reservation ledger. Rename owns slot, map, save, PC and serialization. Dispatch consumes the carried entitlement and its own live IQ/queue credits once, recording actual VSQ/VLQ bits then. Reserve prospective capacity without creating fictitious age positions. On refusal retain the exact suffix. Cancel outstanding reservations once. Bypass the NOP's execution path completely or define an ordered zero-allocation token that cannot mutate a recycled row. Keep the trace capture and checkpoint countdown aligned with accepted positions. Define simultaneous debit, return and forwarding priorities.
+
+**Recommendation.** Start with registered credits and no same-edge return bypass. Give each accepted FIFO item its qualified ROB identity and enough information to distinguish resources already owned, reserved for transfer, and still required. Dispatch checks ownership for the first class, converts reservations for the second and debits available capacity only for the third. Write the queue masks on actual acceptance. For a retirement-only NOP, bypass execution insertion and preserve a zero-allocation position in the ordered frontier calculation. Never send a late write to that position after reuse.
+
+**Tradeoff and alternative.** Returning credits next cycle shortens the control path but can leave a slot idle. Add forwarding one resource at a time if measurement justifies it. Preserve the invariant that available, reserved and allocated units sum to capacity, with each unit in exactly one class. For shared PC bases count distinct records for capacity and track the references separately.
+
+**Closure test.** With P=1 give the last base to the oldest waiting item, stall its IQ, then release only the IQ. It must dispatch without another base becoming free. Repeat with squash instead of acceptance, an AMO refused by one queue and a NOP retiring before the next memory admission. Check the ledger on every edge.
 
 ### R7 · High — The revised retirement interface cannot rely on the current watermark oracle
 
@@ -106,6 +144,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 
 **Minimum correction.** Make the accepted bounded identity list authoritative on both sides. Remove distance checks based on retired count across gaps. Check residency and exact owner before touching state. A diagnostic unbounded log can check the skip behavior without driving it. Run this case before comparing banked and unbanked runs.
 
+**Recommendation.** For the reference and first banked comparison, replay the accepted retirement lanes against an independent log of actual Dispatch allocations. For hardware, derive an ordered list per queue from those same accepted lanes and masks. For each set bit, use the row expiry and lifted cursor to skip departed entries, then verify the surviving allocation's owner before marking it. An unexpected live-owner mismatch is an assertion failure. The diagnostic watermark may advance across gaps without generating writes. Keep the existing completion and echo conditions for physical dequeue.
+
+**Tradeoff and alternative.** An explicit list needs up to eight identities per queue at width eight. Coalesce consecutive qualified allocations into ranges only after proving that no killed hole or change of owner is hidden. If the receiver accepts fewer ranges, reduce the Commit prefix or reserve a lossless queue before publication.
+
+**Closure test.** Run the 0→121 witness and gaps exceeding a full age modulus. Compare the exact set of writes with the log. The only candidate is the newly retired allocation, and if it has already departed there are zero writes. No unrelated resident slot changes.
+
 ### R8 · Medium — The published dense sum omits a named ROB write and its readers
 
 **Sites and invariant.** A43–96,418–426,526–543, [dispatch stamp](../spec/block/LSQv2_Block_Spec.md#L455) and [Parent exit events](../spec/block/LSQv2_LSQParentCL_SubBlock_Spec.md#L335-L342). State that drives a free must be functional and priced.
@@ -113,6 +157,12 @@ The [owner record](landing_2026-12-31-compact-banked-rob-audit-rulings.md), [fir
 **Witness.** A sibling-0 load that never issues is killed before retirement. The backward walk must present its record index atomically with the reclaimed stamp. No field in A54–73 or A301–303 identifies that index. A prefetched head read made before Dispatch can also contain a false negative. Clearing the wrong record can corrupt another instruction.
 
 **Minimum correction.** Specify a coherent 12-bit stamp plane at current width, or a sparse reverse lookup with qualified owner, uniqueness, age, capacity and bandwidth proof. Price Dispatch write, allocation clear, retirement and walk reads, window forwarding and terminal bypass. Also locate the surviving ordinal and template. If stored elsewhere, preserve their lookup and cancellation through replay. Keep 49 + S as the common-plane subtotal.
+
+**Recommendation.** Use the direct 12-bit stamp plane for the first comparison. Clear valid on allocation, write the stamp only on accepted sibling-0 Dispatch and read it on both Commit and backward reclaim. Qualify pending updates by the old or new slot owner. A same-edge old release reads the old stamp before initialization. A stalled release retains its association. Invalidate or forward into every prefetched copy when Dispatch creates a stamp.
+
+**Tradeoff and alternative.** The direct cost is 384 / 1,536 / 3,072 bits at the three depths, already charged in §5. At larger depths compare a sparse directory indexed by the 32 instruction records. For the stamped phase, storing valid, qualified slot and six count bits costs 32(t+7) = 448 / 512 / 544 bits for one thread before reuse of existing fields. In the sparse design the record index implies the five-bit record ID. Reverse lookup can require 32 tag matches per queried slot, plus arbitration for concurrent retirement and reclamation. Measure that cost and any extra cycles before choosing it.
+
+**Closure test.** Prefetch a head before stamping it, then kill a never-issued sibling 0 while reclaim and Commit contend. Apply backpressure, reuse the slot and deliver a delayed old update. Both layouts must return the same one record ID, with no update to the replacement owner. Report actual reader count, stalls and timing for each layout.
 
 ## 3. Cross-check of all 22 original findings
 
@@ -305,7 +355,20 @@ The [configured widths](../../src/cl/params.rs#L150-L220) and A526–535 give se
 
 Retain a pinned-reference run to identify baseline deltas. Establish phase 5E prerequisites 3E, 1P, 2G and 2H first. Test the corrected control and the candidate independently against upstream golden Sail under [AGENTS §2](../../AGENTS.md#L40-L55). Keep the code-generation Sail tree out of that comparison. The local ProbeVal assertion must read an independently captured original address. The functional retirement stream must come from accepted Commit effects, never a pre-tick snapshot or debug value. Rerun with probes disabled. Execute the Ratchet driver and synthesize the actual port and bypass implementation before approving a layout.
 
-## 7. Decisions needed
+## 7. Recommendations for remaining qualification work
+
+The following items from §§1 and 3 still need evidence or an interface decision. The ranked findings above cover the other unresolved cases.
+
+| Earlier item | Recommended next step | Evidence needed to close |
+|---|---|---|
+| B4, B5 and Dec 31 items 3, 5, 6 | Use R1–R4 together. Carry architectural element or segment coordinates into Commit and preserve the incoming VSTART on speculative recovery. | With nonzero VSTART and EEW different from SEW, verify a second fault, a truncation and a successful retry against the retirement stream and Sail. Check mapping and release ownership after each. |
+| H2 · ordinary effects | Build a table of producers for FS, VS, VXSAT and VSTART reset. Prefer an explicit success-qualified reset indication where classification cannot be proved. A dense one-bit fallback costs N bits. | Cover stores, flags-only operations, zero participation and explicit CSR clears. A killed operation cannot clear VSTART. |
+| H6, H9 · SMT and admission | Apply R6 to the actual resource tuple. Start with guaranteed capacity for each enabled thread. If shared capacity is insufficient, restrict the configuration or prove bounded service for a different sharing rule. | A continuously active peer cannot consume the oldest thread's last progress reservation. Include R1 recovery demand in the proof. |
+| M2 · expansion count | For the indexed cases in §4, use the landed beat contract as the first comparison. Count positions by data uop and beats by index transport. Retain longer position streams as separate stress tests. | Decode, Rename, Dispatch, completion, W46 and Commit agree on the original instruction count, ordinal range, destination set and final event. |
+| M4 · physical implementation | Start with one rotated head window and an independently scheduled narrow recovery read. Add a second recovery view only if contention warrants it. Use exact threshold crossing on a separate expiry plane. | Report simultaneous walks, prefix stalls, refill latency, multiple rows expiring together and the effect of additional stages on throughput. |
+| L1 and Dec 31 item 14 · sizing | Generate a field inventory from enabled widths. Start with R8's direct stamps, then price any replacement metadata and readers. | Reconcile the two-bit MB discrepancy, derive every tag and selector at all three depths, and identify any feature whose state is outside the common slot. |
+
+## 8. Decisions needed
 
 1. **Recovery policy, only if progress cannot be guaranteed within the existing rules.** R1 demonstrates a dependency cycle. If reserving capacity or retaining a detached survivor suffices, keep the chosen ring policy. If the fix needs early removal of retained slots or changes preserved results, the owner must approve that change and its identity proof.
 2. **Reachable irreversible store cuts.** If an interior cut after a grant is architecturally reachable and no exact continuation exists, decide where to defer that redirect or which grant becomes indivisible. First establish reachability. Do not reopen chunk-major ordering.
@@ -313,5 +376,5 @@ Retain a pinned-reference run to identify baseline deltas. Establish phase 5E pr
 
 **Implementation conformance.** Resolve the transport-to-position table with the landed beat contract, add the credit ledger and recovery bindings, implement the durable disposition and stamp readers, qualify all committed traffic and update the observation path. The four human rulings and LSQ-10 streaming decision need no repeat vote. Keep ROB-1 open.
 
-**Limits.** Static review and independent arithmetic checks only. The counterexamples are specification traces. No Ratchet, RTL, co-simulation, synthesis or workload run was performed. This review adds only this audit record. No ADR, operative spec, source, index or queue edit, commit or push.
+**Limits.** Static review and independent arithmetic checks only. The counterexamples are specification traces. No Ratchet, RTL, co-simulation, synthesis or workload run was performed. Only this audit record was updated. No ADR, operative spec, source, index or queue edit, commit or push.
 
