@@ -17,9 +17,9 @@ use nova::cl::lsq_v2::merge_buffer::{
 };
 use nova::cl::lsq_v2::parent::{
     LsqV2Minimal, LsqV2ParentCL, LsqV2Parity, LsqV2Parity2T, ParentCommitLoadsReq,
-    ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq, ParentInsertStoreResp,
-    ParentScalarRespOut, ParentSquashReq, ParentViolationSignal, PARENT_SCALAR_RESP_EMPTY,
-    PARENT_VIOLATION_EMPTY,
+    ParentCommitStoresReq, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
+    ParentInsertStoreResp, ParentScalarRespOut, ParentSquashReq, ParentViolationSignal,
+    PARENT_SCALAR_RESP_EMPTY, PARENT_VIOLATION_EMPTY,
 };
 use nova::cl::lsq_v2::psq::{
     PsqAsyncFaultOut, PsqDrainPaReq, PSQ_ASYNC_FAULT_EMPTY, PSQ_DRAIN_PA_REQ_EMPTY,
@@ -235,7 +235,11 @@ fn bind_ext_sink<
 ) {
     {
         let mut p = parent.borrow_mut();
-        bind(&mut p.ext_scalar_resp, sink, LsqV2ExtSinkCL::recv_scalar_ref());
+        bind(
+            &mut p.ext_scalar_resp,
+            sink,
+            LsqV2ExtSinkCL::recv_scalar_ref(),
+        );
         bind(&mut p.ext_vec_resp, sink, LsqV2ExtSinkCL::recv_vec_ref());
         bind(&mut p.ext_vrf_write, sink, LsqV2ExtSinkCL::recv_vrf_ref());
         bind(&mut p.ext_violation, sink, LsqV2ExtSinkCL::recv_viol_ref());
@@ -254,11 +258,7 @@ fn bind_ext_sink<
             sink,
             LsqV2ExtSinkCL::recv_afault_ref(),
         );
-        bind(
-            &mut p.ext_kill_rc,
-            sink,
-            LsqV2ExtSinkCL::recv_kill_rc_ref(),
-        );
+        bind(&mut p.ext_kill_rc, sink, LsqV2ExtSinkCL::recv_kill_rc_ref());
         bind(
             &mut p.ext_store_replay,
             sink,
@@ -369,20 +369,18 @@ fn lsqv2_minimal_end_to_end_scalar_load_snoop_and_squash() {
         let pa_cnt = sink.borrow().load_pa_cnt;
         if !mmu_answered && mmu_cnt > 0 {
             let req = sink.borrow().mmu_reqs[0];
-            sim.tick_parts(&mut [
-                (id_mr, &mut || {
-                    mmu_r.call(DtlbTranslateResult {
-                        tag: req.tag,
-                        is_sq: req.is_sq,
-                        tlb_hint: req.tlb_hint,
-                        paddr: 0x8000_1000,
-                        fault: FAULT_NONE,
-                        l1_hit: true,
-                        l1_data: 0,
-                        memory_type: MEM_TYPE_CACHEABLE,
-                    })
-                }),
-            ]);
+            sim.tick_parts(&mut [(id_mr, &mut || {
+                mmu_r.call(DtlbTranslateResult {
+                    tag: req.tag,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    paddr: 0x8000_1000,
+                    fault: FAULT_NONE,
+                    l1_hit: true,
+                    l1_data: 0,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                })
+            })]);
             mmu_answered = true;
         } else if !pa_answered && pa_cnt > 0 {
             let preq = sink.borrow().load_pa_reqs[0];
@@ -495,9 +493,21 @@ fn lsqv2_s2_same_cycle_vec_load_dispatch_vacuous_exec_and_w46_free() {
     let mut ex_vld: Caller<VecExecLoadReq, ()> = Caller::unbound();
     let mut cmt_ld: Caller<ParentCommitLoadsReq, ()> = Caller::unbound();
 
-    bind(&mut ins_ld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::insert_load_ref());
-    bind(&mut ex_vld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::execute_vec_load_ref());
-    bind(&mut cmt_ld, &sub.parent, LsqV2ParentCL::<24, 32, 16, 8, 1>::commit_loads_ref());
+    bind(
+        &mut ins_ld,
+        &sub.parent,
+        LsqV2ParentCL::<24, 32, 16, 8, 1>::insert_load_ref(),
+    );
+    bind(
+        &mut ex_vld,
+        &sub.parent,
+        LsqV2ParentCL::<24, 32, 16, 8, 1>::execute_vec_load_ref(),
+    );
+    bind(
+        &mut cmt_ld,
+        &sub.parent,
+        LsqV2ParentCL::<24, 32, 16, 8, 1>::commit_loads_ref(),
+    );
 
     let id_il = sim.declare_external(&ins_ld);
     let id_ev = sim.declare_external(&ex_vld);
@@ -763,20 +773,18 @@ fn lsqv2_s3_unaligned_vec_load_bank_remap_and_vec_store_opt6_w19b() {
         let pc = sink.borrow().load_pa_cnt;
         if !mmu_done && mc > 0 {
             let req = sink.borrow().mmu_reqs[0];
-            sim.tick_parts(&mut [
-                (id_mr, &mut || {
-                    mmu_r.call(DtlbTranslateResult {
-                        tag: req.tag,
-                        is_sq: req.is_sq,
-                        tlb_hint: req.tlb_hint,
-                        paddr: 0x8000_1000,
-                        fault: FAULT_NONE,
-                        l1_hit: true,
-                        l1_data: 0,
-                        memory_type: MEM_TYPE_CACHEABLE,
-                    })
-                }),
-            ]);
+            sim.tick_parts(&mut [(id_mr, &mut || {
+                mmu_r.call(DtlbTranslateResult {
+                    tag: req.tag,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    paddr: 0x8000_1000,
+                    fault: FAULT_NONE,
+                    l1_hit: true,
+                    l1_data: 0,
+                    memory_type: MEM_TYPE_CACHEABLE,
+                })
+            })]);
             mmu_done = true;
         } else if !dc_done && pc > 0 {
             let preq = sink.borrow().load_pa_reqs[0];
@@ -1354,6 +1362,8 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
     let mut non_spec: Caller<(usize, u32), ()> = Caller::unbound();
     let mut mmu_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
     let mut dc_lr: Caller<LoadPaResp, ()> = Caller::unbound();
+    let mut cmt_st: Caller<ParentCommitStoresReq, ()> = Caller::unbound();
+    let mut dc_st: Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()> = Caller::unbound();
 
     bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
     bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
@@ -1363,6 +1373,8 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
     bind(&mut non_spec, &sub.parent, Par::non_spec_inst_ready_ref());
     bind(&mut mmu_r, &sub.parent, Par::dtlb_result_ref());
     bind(&mut dc_lr, &sub.parent, Par::dcache_load_resp_ref());
+    bind(&mut cmt_st, &sub.parent, Par::commit_stores_ref());
+    bind(&mut dc_st, &sub.parent, Par::dcache_store_resp_ref());
 
     let id_il = sim.declare_external(&ins_ld);
     let id_is = sim.declare_external(&ins_st);
@@ -1372,6 +1384,8 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
     let id_ns = sim.declare_external(&non_spec);
     let id_mr = sim.declare_external(&mmu_r);
     let id_dl = sim.declare_external(&dc_lr);
+    let id_cs = sim.declare_external(&cmt_st);
+    let id_ds = sim.declare_external(&dc_st);
     sim.elaborate().expect("elaborate S2 test");
 
     let mut mmu_idx = 0usize;
@@ -1540,6 +1554,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
                 mem_size: 8,
                 is_atomic: true,
                 amo_op: AMO_OP_ADD,
+                amo_pair_lq_idx: 1,
                 dest_phys_reg: 7,
                 ..ParentInsertStoreReq::default()
             });
@@ -1553,11 +1568,43 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
                 sre_id: 1,
                 mem_size: 8,
                 is_atomic: true,
+                amo_sq_phys_idx: 1,
                 dest_phys_reg: 7,
                 ..ParentInsertLoadReq::default()
             });
         }),
     ]);
+    // Commit and drain the older SC store: the aq AMO
+    // load half waits C_ST for strictly older drain
+    // (DEV2-S6).
+    sim.tick_parts(&mut [(id_cs, &mut || {
+        let mut rh = [0u32; 8];
+        rh[0] = 2;
+        cmt_st.call(ParentCommitStoresReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(2),
+            retire_pos: 10,
+            rob_head_len: 1,
+            rob_heads: rh,
+        });
+    })]);
+    let mut spa_idx = 0usize;
+    for _ in 0..40 {
+        let sc = sink.borrow().store_pa_cnt;
+        if spa_idx < sc {
+            let req = sink.borrow().store_pa_reqs[spa_idx];
+            spa_idx += 1;
+            sim.tick_parts(&mut [(id_ds, &mut || {
+                dc_st.call(nova::cl::lsq_v2::psq::PsqDcacheRespIn {
+                    tag_idx: req.idx,
+                    fault: 0,
+                    exok: false,
+                })
+            })]);
+        } else {
+            sim.tick();
+        }
+    }
     sim.tick_parts(&mut [
         (id_es, &mut || {
             ex_sta.call(ScalarExecStoreAddrReq {
@@ -1674,8 +1721,46 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
     {
         let psq_b = sub.psq.borrow();
         let slot = psq_b.uop_meta[1].link_head as usize;
-        assert!(psq_b.entries[slot].data_valid, "AMO resolution must set PSQ data_valid");
-        assert_eq!(psq_b.entries[slot].data[0], 42, "AMOADD(32, 10) must write 42 into PSQ");
+        assert!(
+            psq_b.entries[slot].data_valid,
+            "AMO resolution must set PSQ data_valid"
+        );
+        assert_eq!(
+            psq_b.entries[slot].data[0], 42,
+            "AMOADD(32, 10) must write 42 into PSQ"
+        );
+    }
+
+    // Commit and drain the AMO store half so ld_wb_ptr
+    // passes the aq reference before the younger SO load
+    // (DEV2-S6 C_AQ).
+    sim.tick_parts(&mut [(id_ns, &mut || non_spec.call((0, 3)))]);
+    sim.tick_parts(&mut [(id_cs, &mut || {
+        let mut rh = [0u32; 8];
+        rh[0] = 3;
+        cmt_st.call(ParentCommitStoresReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(3),
+            retire_pos: 10,
+            rob_head_len: 1,
+            rob_heads: rh,
+        });
+    })]);
+    for _ in 0..60 {
+        let sc = sink.borrow().store_pa_cnt;
+        if spa_idx < sc {
+            let req = sink.borrow().store_pa_reqs[spa_idx];
+            spa_idx += 1;
+            sim.tick_parts(&mut [(id_ds, &mut || {
+                dc_st.call(nova::cl::lsq_v2::psq::PsqDcacheRespIn {
+                    tag_idx: req.idx,
+                    fault: 0,
+                    exok: false,
+                })
+            })]);
+        } else {
+            sim.tick();
+        }
     }
 
     // 4. Strictly-ordered load (rob=4) must hold at s2 until non_spec_inst_ready(4) arrives (B-4).
@@ -1738,7 +1823,7 @@ fn lsqv2_s2_lr_sc_amo_rmw_and_non_spec_head_gate() {
         "strictly_ordered load must NOT issue PA read before non_spec_inst_ready"
     );
     sim.tick_parts(&mut [(id_ns, &mut || non_spec.call((0, 4)))]);
-    for _ in 0..6 {
+    for _ in 0..24 {
         sim.tick();
         if sink.borrow().load_pa_cnt > pa_before {
             break;

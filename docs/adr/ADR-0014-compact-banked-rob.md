@@ -6,10 +6,20 @@ Design direction agreed on 2026-12-30 and refined by the owner on
 2026-12-31 after the [independent audit](../records/audit_2026-12-30-compact-banked-rob.md).
 This revision supersedes the original 50-bit/forced-BB-split proposal;
 see the [audit ruling record](../records/landing_2026-12-31-compact-banked-rob-audit-rulings.md).
+The owner refined the experiment again on 2026-12-31 and 2027-01-01
+after the [second independent audit](../records/audit_2026-12-31-compact-banked-rob.md).
+The four human rulings are sticky LSQ frontier expiry per row, chunk-major
+segment stores, chunk-major segment loads with chunk-group release, and
+retirement-only NOPs. The remaining findings have semi-auto dispositions
+under the existing contracts; implementation and qualification remain open.
 The dense target is **49 bits plus a parameterized PC-base selector**.
 It is an experiment reference, not a measured area, timing or IPC result.
-Keep the functional unbanked model and the operative specs until the
+Keep the functional unbanked model as the comparison baseline until the
 experiment passes its qualification gates and the owner selects a layout.
+This ADR records the proposed ROB contract and cross-block dependencies,
+not an operative LSQ spec change. The LSQ spec owner will conform the
+LSQ homes separately; the existing conflicting clauses are not evidence
+of vector qualification.
 Refines only the proposed physical ROB organization in
 [ADR-0012](ADR-0012-rename-checkpoint-sharing.md#proposed-physical-rob-organization);
 checkpoint sharing and [ADR-0011](ADR-0011-per-uop-rob.md) stay in force.
@@ -36,7 +46,8 @@ Reference widths: 64 BB rows, 32 architectural indices, 256 physical registers
 per INT/FP/VEC class and 64 fflags registers. All widths are configuration
 derived. Let P be the per-thread overflow PC-base capacity; the reference
 selector encodes 0 = immutable BB origin, 1..P = overflow record. Let
-S = ceil(log2(P+1)); P is an experimental parameter, not a ruled depth.
+S = ceil(log2(P+1)); P >= 1 unless a proven progress escape exists.
+P is an experimental parameter, not a ruled depth.
 
 | Group | Field | Bits | Reason |
 |---|---|---:|---|
@@ -69,10 +80,18 @@ This example is not a capacity recommendation. The selector can instead
 reside in a coherent sidecar; charge its storage and reads either way.
 
 Price all shared state separately: immutable BB origins and exact successor
-metadata; overflow base records (address, valid/ownership, references and
-reservations); LSQ row sidecar and wrap shadow; generation/attempt state and
-queues; fault, vector fault and serialized records; per-class FIPs; WB
-buffers; checkpoint table, head windows, and read/write/arbiter circuitry.
+metadata (including terminal owner); overflow base records (address,
+valid/ownership, references and reservations); LSQ row sidecar including
+expiry and wrap shadow; independent queue age and physical cursors;
+generation/attempt state and queues; fault, vector fault/continuation and
+serialized records; per-class FIPs; WB buffers and upstream reservations;
+checkpoint table, head windows, and read/write/arbiter circuitry.
+Re-derive vector storage from configured widths: the LSQ-10 95-bit fault
+record subtotal is 1+64+8+8+7+7 at VLEN=128 before its named thread and
+qualified instruction owner, required cancellation/finality/repair and
+lifetime state. Count every copy in completion and write staging.
+For 256 physical VEC registers, PhysVecRegW is eight, not seven. These
+are accounting requirements, not a final vector record size.
 Do not compare 49 or 52 alone against the audit's conservative 70-bit
 starting estimate. Report total storage, replication and measured ports.
 
@@ -85,6 +104,14 @@ partitions. Use one descriptor for base, C, mask, bank geometry and tag
 semantics across ROB, Rename, Commit, LSQ, WB, scoreboards, checkpoints and
 recovery. Each thread has a valid committed recovery base and boot checkpoint;
 prove initial physical allocation ownership and arbitration fairness.
+Assert legal combined resource tuples, not merely legal ROB geometry.
+Per register class provide disjoint initial mappings for enabled threads
+plus a proved usable progress reservation; checkpoint capacity must cover
+each boot owner plus usable saves. At 256 FP/VEC registers, eight sets of
+32 consume the entire class before any rename. Do not share reclaimable
+initial mappings across threads. Unused ROB partitions do not silently
+change LSQ active-thread divisors. Derive widths and admission credits
+from the configured resource tuple.
 The 32-entry integrated configuration remains the reference. Replace the
 old non-power-of-two 192-entry scaling point with 128 and/or 256 entries.
 Do not silently change executable baseline parameters.
@@ -122,8 +149,12 @@ Prove outstanding-response lifetime or drain/cancel before generation wrap
 makes identity ambiguous; current two-bit generation alone is insufficient.
 The LSQ's expressly sanctioned post-retirement accesses (device, NC LR/SC)
 use retained, generation-qualified LSQ allocation and destination ownership
-with deferred free, not an inappropriate live-ROB check. No debug sequence
-number participates in functional identity.
+with deferred free, not an inappropriate live-ROB check. After transfer,
+exclude such committed owners structurally from speculative ROB-age
+cancellation: an aged committed LR can compare as younger before tag wrap.
+Keep queue, destination and attempt ownership through the last result,
+wakeup and deferred release, including same-edge response and overwrite.
+No debug sequence number participates in functional identity.
 
 ## PC, BB and branch information
 
@@ -161,32 +192,60 @@ retirement or squash and completion/invalidation of delayed references.
 Reserve bases atomically at Rename with ROB slots and all other resources.
 If the next uop needs a new base and none is free, stop admission before it;
 allow uops using available bases in the prefix. Do not stall retirement or
-recovery on a new base. Absorbed NOPs acquire no bases. Unbounded gaps from
-NOP absorption mean N resident entries can require N distinct overflow bases
-in the worst case; price reservations too. A smaller pool deliberately
-allows capacity stalls. Compare capacities and stalls, not just selector bits.
-This avoids forced-BB exhaustion on an all-absorbed stream; ordinary NOP
-retirement/PC/count and interrupt accounting remain conformance obligations.
+recovery on a new base. NOPs are admitted and retired as described below,
+and require the same PC anchor/base lifetime as any admitted uop.
+Re-evaluate worst-case base demand including discontinuities and retained
+squashed positions; a pool with capacity N is a conservative upper bound
+for N resident slots alone, not a bound on delayed users or reservations.
+A smaller pool deliberately allows capacity stalls. Compare capacities and
+stalls, not just selector bits. No forced compression-related BB split.
+
+**Retirement-only NOPs (human-ruled).** Decode may eliminate execution
+of a legal, side-effect-free no-op (including C.NOP or eligible x0-destination
+operations), not its architectural retirement. Allocate one ordinary ROB
+entry with can_commit set at accepted admission, is_last_uop set, no
+destination, and its actual PC/length/BB stamp. It consumes admission,
+ROB and Commit bandwidth, not IQ, LSQ, PRF or execution/WB resources.
+A fault, required debug/trigger action or other non-eliminable effect retains
+ordinary service. Retire under the normal counter-inhibition and retirement
+ordering rules; squashed no-ops do not count. All-NOP and mixed-length runs
+must progress and support precise interrupts, single-step and PC observation.
+Trace capture represents the no-op or falls back to ordinary service;
+do not silently discard its retirement. No extra dense field is required.
+This follows the retirement-resource treatment documented for Intel
+Goldmont and later ([optimization manual, section 6.8.2.6](https://cdrdv2-public.intel.com/821614/356477-Optimization-Reference-Manual-V2-050.pdf)).
+Existing Decode absorption and its co-sim alignment workaround remain
+baseline code until ROB-1 conformance; replace both in the experiment.
 
 Keep the three-bit decoded branch type. Repurpose unused IndirectCond to
 ReturnAndCall for JALR exchanging x1/x5: RAS pop then push. Verify all
 Decode/BTB/BAC/BPU/RAS encoding consumers and old producers; supported RISC-V
 conditional branches are direct, JALR is unconditional. Retain both actions
 in prediction, training and correction, including trace delivery. Do not
-infer decoded type from BTB hits. Privileged returns take the serialized
+infer decoded type from BTB hits. Treat combined RAS pop-then-push as one
+atomic checkpoint transaction: read old top, retain overwritten value,
+save/restore and release once, including empty/full/bypass cases. Equal
+link-register operands use push only. Privileged returns take the serialized
 action path. Keep resolved actual_taken even for a taken branch whose target
 equals fall-through.
 
 For a non-sequential taken branch, the dynamic BB ends at that transfer.
 Commit obtains the exact architectural successor from the successor BB's
-entry PC, not an arbitrary subsequent ROB uop (absorbed instructions may
-intervene). If that BB is not yet allocated or a correction is pending,
-retain the precise resolved terminal target in existing frontend BB metadata
-until consumed. Do not block retirement on successor BB allocation or use a
-predicted target as a resolved target. If not taken, use exact fall-through.
-Inclusive replay restarts at instruction start; exclusive restart uses actual
-successor (including exact 16/32-bit length). Empty ROB commit PC and interrupt
-EPC reflect the precise architectural boundary. Protect BB rows and both
+entry PC, not an arbitrary subsequent ROB uop. Bind that successor or
+fallback to a qualified surviving nonsequential terminal owner in frontend
+metadata (or an equally exact terminal predicate). A taken nonterminal that
+targets fall-through still retires to fall-through. Older corrections override
+younger apparent terminals; late killed resolves cannot replace them. If
+the matching successor BB is not allocated or correction is pending, retain
+the precise resolved terminal target, including address zero with explicit
+validity, until all required consumers accept it. Do not block retirement
+on successor BB allocation or use a predicted target as a resolved target.
+If not taken, use exact fall-through.
+At an actual instruction boundary inclusive replay starts at the original
+instruction PC and exclusive replay uses its exact successor (including
+16/32-bit length). A boundary inside a split instruction uses the qualified
+suffix continuation below, not a scalar PC increment. Empty ROB commit PC
+and interrupt EPC reflect the precise architectural boundary. Protect BB rows and both
 types of PC-base record against recycle until buffered head windows,
 lookup replies, branch resolves, training companions, trace stamps and
 recovery consumers are done or safely invalidated. Use qualified references
@@ -202,8 +261,14 @@ index is zero. A flags-only uop has normal kind none. Retain independent
 allocated_new qualifiers. Keep both mappings together in the narrow payload;
 do not require a sparse fflags mapping queue. Segment and expanded vector
 uops retain one ordinary destination each; the index-chunk expansion
-envelope streams under LSQ-10 ruling a (2026-12-31): up to 64 chunks, dispatch backpressure, capacities unchanged. No assumption that
-sibling physical destinations are consecutive.
+envelope streams under LSQ-10 ruling a (2026-12-31): up to 64 chunks,
+dispatch backpressure, capacities unchanged. No assumption that sibling
+physical destinations are consecutive. Distinguish transport ordinal,
+architectural data-register offset and the qualified physical destination;
+a repeated transport slice is not another architectural destination.
+The LSQ owner must reconcile the indexed expansion and mapping protocol
+before the full vector experiment. Do not enlarge dense ROB mappings or
+assume an extra new architectural mapping per transport slice.
 
 The committed RenameMap supplies old mappings to retirement; no old physical
 mapping per ROB slot. Do not confuse ownership of a new allocation with
@@ -234,8 +299,9 @@ duplicating reclaimed bits.
 LSQ recovery requires exclusive post-dispatch VSQ and VLQ age frontiers per
 uop. Store the information in a shared row sidecar, not the dense payload.
 For each fixed eight-consecutive-slot row across all banks, latch the two
-pre-row frontier bases and two eight-bit masks of actual queue allocations.
-Use the same generation/partition identity as the ROB. One slot can allocate
+pre-row frontier bases, two eight-bit masks of actual queue allocations,
+and one sticky expiry bit for each queue. Use the same generation/partition
+identity as the ROB. One slot can allocate
 zero or one of each queue; an AMO or aq-load placeholder may allocate both;
 a barrier placeholder allocates VSQ. Capture acceptance in order at Dispatch,
 not predictions at Rename; no partial multi-queue acceptance.
@@ -247,24 +313,60 @@ pre_Q(i)   = Q_base + popcount(Q_mask[0..i-1])
 ```
 
 Age-key arithmetic follows the LSQ configured modulus. Exclusive recovery
-uses the post-frontier; inclusive recovery uses the pre-frontier, or
-committed frontier at head. The allocation id for a set mask bit is pre_Q(i)
-(equivalently post_Q(i)-1). Honor the undispatched suffix and
-committed boundary: do not read an unwritten sidecar as a frontier. Preserve
-actual accepted masks across a dispatch split and partial retirement; no
-loss of older bits needed by younger slots. A physical row can overlap two
-live generations at ring wrap; provide one protected shadow row per thread
-or an equivalent bounded mechanism, only reuse when references drain.
-Account valid/dispatch watermark, reservation, shadow, ports and timing.
+uses the post-frontier; inclusive recovery uses the actual dispatched
+boundary's pre-frontier, including at head. If the killed suffix never
+dispatched, there are no accepted allocations to cancel in that suffix.
+Do not read an unwritten row or use an ancient committed sample as a live
+queue cursor. The allocation id for a set mask bit is pre_Q(i)
+(equivalently post_Q(i)-1). Preserve actual accepted masks across a dispatch
+split, partial retirement and squash; no loss of older bits or accepted
+allocation history needed by younger slots. A physical row can overlap
+two live generations at ring wrap; provide one protected shadow row per
+thread or an equivalent bounded mechanism, only reuse when references
+drain. Expiry belongs to the same protected row owner.
+
+**Frontier expiry (human-ruled).** Set a row's queue-specific sticky bit
+at or before that queue's monotone dequeue/deallocation cursor reaches
+Q_base + 8, the latest possible derived frontier of an eight-slot row.
+Clear only on a new row owner, not on age-key wrap; preserve partial-row
+and shadow lifetimes. Track the crossing from the prior bounded cursor
+and its advance before ambiguity, including same-edge dequeue, dispatch
+and redirect. If the bit is set, every frontier of that row is at or before
+current dequeue; use current dequeue as cancel start. Before expiry lift
+the specified frontier in the proven bounded epoch and clip against dequeue.
+Prove per configuration that the crossing and unexpired comparisons fit
+their age windows; if not, use a correct bounded crossing mechanism before
+admitting that configuration. Older uncommitted ROB loads may already
+have left the VLQ; queue residency, not ROB retirement, governs expiry.
+The VSQ and VLQ are independent.
+
+For a lifted boundary b, cancel the intersection of [b, enqueue) and
+[dequeue, enqueue). A boundary before dequeue cancels all remaining killed
+resident entries, not zero. Bound the clipped mark walk by queue depth,
+and consistently include or exclude same-edge accepted allocations.
+Mark once, discard killed arrivals and preserve asynchronous echo/free
+rules. No cancellation of committed or otherwise irrevocable owners.
+Allocation remains forward-only; never rewind queue pointers.
+
+Keep separate coherent age and physical cursors. In depth D, a proven
+resident allocation at offset d from the dequeue age maps to
+(dequeue_slot + d) mod D; check the matching owner. Do not compute the
+physical slot by truncated age modulo D for non-power-of-two depths
+(e.g. VLQ120). Bounds cover delayed references, not just live occupancy.
+Use exact accepted normally retiring allocation identities/ranges with
+owner checks; skip canceled holes separately and skip already freed
+allocations, never write recycled slots via a stale retirement watermark.
 
 For single-thread VSQ128/VLQ120, age keys are 9+9 bits. Two eight-bit masks
-make 34 bits per row, 4.25 nominal bits/uop before overhead, versus
-18 bits/uop for direct snapshots. Derive widths for every queue configuration.
-This changes the representation of the existing LSQ frontier contract,
-not the recovery semantics or queue-pointer rewind policy.
+and two expiry bits make 36 bits per row, 4.5 nominal bits/uop before
+overhead, versus 18 bits/uop for unqualified direct snapshots. Account
+valid/dispatch watermark, reservation, shadow, expiry update logic, physical
+cursors, ports and timing separately. Derive widths per configuration.
+No additional dense payload bit or queue-pointer rewind.
 
-Remove is_load and head_release. Publish retirement bounds for both queues
-from normally retired uops, never squashed positions. Publish a valid,
+Remove is_load and head_release. Publish exact accepted retirement
+identities/bounds for both queues from normally retired uops, never
+squashed positions. Publish a valid,
 generation-qualified non-speculative head tag and derive its exact live LSQ
 allocation identities from the sidecar. Only the matching queue allocation
 may take a head action; no SQ-first search by stale ROB slot. LSQ owns the
@@ -289,23 +391,73 @@ atomically with retire-ready; clamp Commit before the owner then take the
 precise trap at head when eligible. Separate xRET, interrupt and FOF success
 from synchronous fault. No per-entry fault presence or payload.
 
-**Vector partial retirement.** Preserve LSQv2 chunk-major sibling order for
-segment loads and stores (validate a chunk across fields before any
-irrevocable grant; segment-load chunk groups reserve MergeBuffer slots
-and release at chunk resolution), chunk-based trap grant/cancel and
-ordered drain policy; ROB age alone
-does not select surviving chunks. Verify already irrevocable effects obey the
-existing trap/retire contract (B3), not a new global drain gate or reordered
-vector split. Reuse the MergeBuffer instruction-fault record with a tagged
-notification/read and keep precise fault element, truncated VL and alias-old
-disposition until Commit consumes them under the W46 lifetime rule.
-Commit owns architectural VL truncation for FOF success, VSTART for trap
-entry, and required VSTART reset on successful vector retirement. A FOF
-synchronous exception at architectural element zero traps; later elements
-truncate VL even if element zero was masked. For segment FOF use the zeroth
-segment. Reconcile LSQv2's current first-active-element wording with the ISA
-and verify against upstream golden Sail. Keep partial vector writes and
-destinations consistent with the current trap-survival contract.
+**Vector segment expansion and partial retirement (human-ruled).**
+Supersede the field-major sibling ordering from the first audit rulings:
+expand, admit and allocate consecutive ROB uops in chunk-major order for
+both segment stores and segment loads. Visit every field of a chunk
+before the next chunk; destination mapping remains independent of
+transport order. Execution may still issue out of order. Preserve
+chunk-based trap grant/cancel, ordered drain and per-uop ROB retirement;
+do not infer survival merely from the retired ROB prefix.
+
+Grant irrevocable segment-store effects only for chunks proven safe across
+all fields and all earlier chunks; a later field's fault must never cancel
+already granted bytes in an earlier field. No global drain gate. For segment
+loads, release MergeBuffer work slots for the oldest resolved chunk group
+after all its fields have resolved, all older chunks are final, and required
+writes or cover/repair transfers are accepted. Do not hold all segment
+slots until full instruction finality. Reserve admission resources for a
+complete chunk group (up to the supported field count, eight) and guarantee
+at least one group progresses under SMT and streaming. At parity a legal
+24-transport-uop segment load cannot all reside in a 16-slot MergeBuffer;
+backpressure alone is not a progress proof. Prove bounded progress across
+ROB, PRF, VLQ/VSQ, PSQ, MB and checkpoints without assuming larger capacities.
+An individual transport completion or MB slot recycle does not publish a
+partial architectural data register as ready, or lose repair metadata.
+
+Reuse the qualified MergeBuffer instruction-fault record for precise fault
+element, truncated VL, alias-old and repair disposition. Keep the instruction
+owner and W46 duty independent of recycled VLQ/MB slots until Commit
+consumes the disposition and acknowledges exactly one free. Track accepted,
+resolved, canceled and undispatched siblings distinctly, including partial
+squash; elect one carrier for simultaneous minimum faults with a deterministic
+tie-break. Cancel a killed suffix without awaiting its missing admissions.
+Keep repair ownership across chunk release and repeated destination slices;
+publish mappings/data only where architecturally allowed.
+
+Commit owns VL truncation for FOF success, VSTART for trap entry, and
+VSTART reset on successful vector retirement, including stores with no
+destination. A FOF exception at architectural element zero traps; later
+elements truncate VL even if element zero was masked. For segment FOF
+use the zeroth segment. Express fault/restart once in architectural
+element/segment units (data EEW for ordinary memory chunks, data SEW for
+indexed, with mode-specific mask/whole-register handling), not a generic
+chunk times VLEN/SEW formula. E.g. with VLEN=128 and EEW=32, chunk 1
+starts at element 4 even if SEW=8. Preserve architectural nonzero VSTART
+through speculative redirects; do not confuse retry with trap resume.
+Reconcile current first-active wording, restart units, segment hold,
+grant/cancel, and W46 homes with these rules; verify against golden Sail.
+
+**Split-instruction replay.** The per-uop squash boundary and preserved
+older result of ADR-0011 remain. For RAR flush-after or RAW inclusive nuke
+inside a split instruction, use a qualified dynamic-instruction continuation
+(from the original template and expansion context, next missing ordinal,
+surviving mappings and fault owner). Regenerate only the killed suffix with
+fresh qualified slot identities, re-run Rename consistently, repair the
+sibling join across killed positions/wrap, and cancel stale trace work.
+Neither PC+length (skips missing siblings) nor ordinary complete re-expansion
+(duplicates the surviving prefix) is sufficient. One original architectural
+retirement or trap disposition, independent of uop retirement. Retain the
+continuation/owner even if older siblings already retired; price the
+non-dense state. This is a correctness dependency, not a new dense ROB
+field or architectural VSTART write. The latest orphan-sibling ring-key
+fix corrects contiguous key encoding at wrap; it does not prove suffix
+continuation on a real redirect.
+
+The detailed segment, transport, restart, repair and progress contracts
+and all LSQ restatement corrections are owned by the LSQ spec owner (LSQ-11,
+with the landed LSQ-10 streaming decision). This ADR deliberately does not
+modify those specs or their queue/record files.
 
 **Serialization.** One active tagged owner per thread, capacity reserved
 at Rename before first admitted sibling. Accept through the last required
@@ -357,8 +509,15 @@ Give each WB lane its own buffered event path (FIFO or skid capacity derived
 from conflict and credit-return latency). Grant completions per bank using
 explicit accept masks and fair arbitration; retain ungranted events, recheck
 ownership, and publish side effects once on their accepted transaction.
-Reserve downstream capacity rather than pop failed calls. Independent
-narrow status updates may have more write bandwidth than payload RAM; price
+Reserve downstream capacity rather than pop failed calls. Carry credit
+to FU launch or retain the result at the producer until accepted, including
+LSQ finals, SC verdicts, direct completion, partial writes and kill settlement.
+No finite FIFO plus fail-loud overflow proves arbitrary downstream stall
+safety. Scoreboard wakeup must coincide with accepted data or a guaranteed
+qualified bypass; otherwise retract/replay dependent work. Jointly reserve
+all required sinks of a multi-effect uop or track each effect exactly once;
+independent fair arbiters may otherwise deadlock on opposite halves.
+Independent narrow status updates may have more write bandwidth than payload RAM; price
 multiwriter logic, buffer depths and backpressure. Commit publishes one
 accepted retirement transaction across map, LSQ, CSR, counters and ROB;
 no partial side-effect publication after a refusal. Integrate class FIP
@@ -380,17 +539,26 @@ stages preserve IPC. Measure pressure with one and multiple threads.
 Keep full original PC, sequence, word, execution status, memory classification,
 uop ordinal and duplicate CSR/fflags data as Ratchet ProbeVal or observation
 only when no remaining hardware reader exists. Functional identity in LSQ,
-type, length, mapping and real flags remain. Explicit Commit retirement
+transport ordinal and qualified continuation/fault owner, type, length,
+mapping and real flags remain. Explicit Commit retirement
 observation records report reconstructed functional PC, register/CSR effects,
 trap/interrupt, successful FOF and partial-vector outcomes including absence
 of original last sibling. Assert derived_pc == independently captured original
 probe_pc for every relevant valid uop and check live BB/base ownership; probe
 values never feed functional logic. Compare functional retirement records
 to the unbanked model and upstream Sail independently of debug probes.
+Compare full XLEN virtual start PC, successor and EPC, not a physical
+address normalization such as norm_pa; test differing upper halves and
+perturb each oracle independently. Aggregate vector effects until explicit
+architectural success, trap or cancellation; do not infer retirement from
+a last-sequence match. Count NOP retirement exactly.
 
 Rejected options: two general destination descriptors or per-uop full PC/CSR;
-branch-type table per BB; forced offset-overflow BB allocations (NOP-only
-deadlock); per-FT PC rows regardless of live ROB references; per-entry fault
+branch-type table per BB; forced offset-overflow BB allocations; silently
+absorbed NOP retirement or a separate NOP-run accounting queue for the
+baseline; field-major segment order with irrevocable later-chunk grants;
+full-instruction MB work-slot hold under streaming; per-FT PC rows
+regardless of live ROB references; per-entry fault
 and serialization flags; generic head-release bit; mixed-class FIP; blind
 population of rejected Rename suffix. Keep the independent credit-controlled
 base over artificially changing the predictor's BB boundaries.
@@ -403,21 +571,39 @@ Homes/dependents:
 Dispatch, LSQv2 Block/Parent/MergeBuffer/VSQ/VLQ, CSRFile and co-sim.
 [ROB-1](../queue.md) and revised
 [phase 5E](../plans/2026-12-30-paired-frontend-trace-implementation.md)
-remain open; FE-9 checkpoint/trace integration is already landed. LSQ-10 ruled streaming expansion 2026-12-31; LSQ-11
-tracks existing vector trap/FOF/alias conformance. Address both before
-claiming complete vector coverage.
+remain open; FE-9 checkpoint/trace integration is already landed. LSQ-10
+ruled streaming expansion 2026-12-31. LSQ-11 tracks vector trap/FOF/alias
+conformance and must incorporate the second-round chunk-major and
+chunk-group rules above. The LSQ spec owner owns the operative updates;
+ROB-1 owns the compact layout, frontier and retirement interfaces,
+continuation integration, NOPs, RAS, and independent observation.
+Current LSQ formulas, field-major and segment-hold wording, stale
+watermark/zero-mark clauses, grant/cancel, W46 and width census are
+explicit dependent-site obligations, not changed by this ADR. Resolve
+them before claiming full vector coverage. Existing historical audit
+and landing records remain unchanged; this ADR records the superseding
+decisions. No source or operative spec changed in this revision.
 
 Qualification: compare banked vs unbanked across power-of-two depths,
 full/empty, offsets, partial accept, wrap with shadow and same-edge reuse;
 wrong-path and stale WB at each effect point and generation wrap, sanctioned
 post-retire LSQ writes, multiple WB conflicts, exact fault arbitration and
-serialization ACKs. Exercise long absorbed-NOP gaps and streams, PC-base
-exhaustion and recovery, mixed length/straddle/trace, exact taken successor
-before next BB, dual RAS actions, boot/empty-ROB faults and interrupts.
-Exercise both allocation masks, AMO/fence placeholders, undispatched recovery,
-multiple same-class frees and fflags frees with partial FIP grants, checkpoint
-owner races, vector partial trap and FOF alias/truncation/restart, including
-legal expansion envelope. Compare retirement and free-list state with
+serialization ACKs. Exercise long all-NOP and mixed-length NOP streams,
+instret reads/inhibit, trace fallback, precise interrupts and single-step,
+PC-base exhaustion and recovery, mixed length/straddle/trace, taken-to-
+fallthrough before another terminal, corrected/missing successor BB and
+valid target zero, atomic dual RAS action, boot/empty-ROB faults.
+Exercise both allocation masks and sticky expiry across multiple age wraps,
+shadow lifetime, VLQ120 physical projection, clipped cancel and stale
+watermark with holes, same-edge dequeue/redirect/admission, AMO/fence
+placeholders and undispatched recovery. Verify committed LR/SC long latency
+across more than half a ROB tag range, upstream full/credit backpressure and
+wakeups, partial FIP grants, checkpoint and resource-admission races.
+Exercise inclusive/exclusive mid-vector replay, chunk-major segment
+grant/cancel, clean 24-chunk load in 16-MB slots and 64-chunk streaming,
+multi-thread group progress, fault-unit conversion (EEW!=SEW), FOF alias/
+truncation/restart, tied faults, canceled undispatched siblings and W46
+custody after slot reuse. Test full-width PC oracle and disabled probes. Compare retirement and free-list state with
 unbanked reference and independent Sail, run Ratchet driver, measure total
 storage/ports, bank and buffer conflicts, first-head/redirect latency,
 sustained retirement, base stalls and predictor pool pressure. No hardware

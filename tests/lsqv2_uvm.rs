@@ -191,11 +191,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 
+use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM};
 use nova::cl::lsq_v2::load_unit::{
     LoadPaReq, LoadPaResp, LoadUnitCL, ScalarExecLoadReq, VecExecLoadReq, LOAD_PA_REQ_EMPTY,
     SCALAR_EXEC_LOAD_EMPTY, VEC_EXEC_LOAD_EMPTY,
 };
-use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM};
+use nova::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY;
 use nova::cl::lsq_v2::lrq::{
     LoadQueueReplayCL, LrqBreakerOut, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp,
     LrqGenItem, LrqKillCflowReq, LrqReissueOut, LrqStatusTick, LrqUopInfo, C_FF,
@@ -206,11 +207,10 @@ use nova::cl::lsq_v2::merge_buffer::{
     MB_CREATE_VEC_LOAD_EMPTY, MB_IDX_NONE, MB_VRF_WRITE_BATCH_EMPTY,
 };
 use nova::cl::lsq_v2::parent::{
-    LsqV2Minimal, LsqV2ParentCL, LsqV2Subsystem, ParentCommitLoadsReq, ParentCommitStoresReq,
-    ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq, ParentInsertStoreResp,
-    ParentBcContribution, ParentScalarRespOut, ParentSquashReq, ParentViolationSignal,
-    PARENT_BC_EMPTY, PARENT_SCALAR_RESP_EMPTY,
-    PARENT_VIOLATION_EMPTY,
+    LsqV2Minimal, LsqV2ParentCL, LsqV2Subsystem, ParentBcContribution, ParentCommitLoadsReq,
+    ParentCommitStoresReq, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
+    ParentInsertStoreResp, ParentScalarRespOut, ParentSquashReq, ParentViolationSignal,
+    PARENT_BC_EMPTY, PARENT_SCALAR_RESP_EMPTY, PARENT_VIOLATION_EMPTY,
 };
 use nova::cl::lsq_v2::psq::{
     PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDrainPaReq, PSQ_ASYNC_FAULT_EMPTY,
@@ -220,15 +220,17 @@ use nova::cl::lsq_v2::store_unit::{
     ExecStoreDataReq, ScalarExecStoreAddrReq, StoreUnitCL, VecExecStoreReq, EXEC_STORE_DATA_EMPTY,
     SCALAR_EXEC_STORE_ADDR_EMPTY, VEC_EXEC_STORE_EMPTY,
 };
-use nova::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY;
 use nova::cl::lsq_v2::types::{
-    DtlbTranslateReq, DtlbTranslateResult, CFLOW_BEAT_EMPTY, VEC_LSQ_UOP_EMPTY,
-    MEM_TYPE_DEVICE_IO, VEC_MODE_UNIT_STRIDE, VIOL_BREAKER, VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
-    DTLB_TRANSLATE_REQ_EMPTY,
+    DtlbTranslateReq, DtlbTranslateResult, CFLOW_BEAT_EMPTY, DTLB_TRANSLATE_REQ_EMPTY,
+    MEM_TYPE_DEVICE_IO, VEC_LSQ_UOP_EMPTY, VEC_MODE_UNIT_STRIDE, VIOL_BREAKER,
+    VIOL_RAR_FLUSH_AFTER, VIOL_RAW_NUKE,
 };
 use nova::cl::lsq_v2::vector_lsq::VectorLsqCL;
 use nova::cl::types::{FAULT_NONE, MEM_TYPE_CACHEABLE};
-use ratchet::{bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, PendingBatch, ProbeVal, Sim, TapReceiver};
+use ratchet::{
+    bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, PendingBatch, ProbeVal, Sim,
+    TapReceiver,
+};
 use ratchet_verify::prelude::*;
 
 type Par = LsqV2ParentCL<24, 32, 16, 8, 1>;
@@ -434,9 +436,7 @@ impl Coverage {
             ],
         )
         .illegal("plan_overwrite", |v: &String| v == "plan_overwrite")
-        .illegal("interval_plus2_tax", |v: &String| {
-            v == "interval_plus2_tax"
-        })
+        .illegal("interval_plus2_tax", |v: &String| v == "interval_plus2_tax")
         .illegal("zero_part_overwrites_active", |v: &String| {
             v == "zero_part_overwrites_active"
         })
@@ -530,7 +530,10 @@ impl Coverage {
         // still in flight (sta_done not yet set).
         let replay_clause = cov(
             "lsqv2_residual_replay_sta_clause",
-            &["storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta","storeunit_3_7_promotion_represent_sta_std_fresh"],
+            &[
+                "storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta",
+                "storeunit_3_7_promotion_represent_sta_std_fresh",
+            ],
         )
         .illegal("replay_inflight_duplicate_sta", |v: &String| {
             v == "replay_inflight_duplicate_sta"
@@ -570,9 +573,10 @@ impl Coverage {
                 "storeunit_3_6_top_line_cross_wrap_no_overflow",
             ],
         )
-        .illegal("cancel_return_lost_stale_meta_frontier_pin", |v: &String| {
-            v == "cancel_return_lost_stale_meta_frontier_pin"
-        });
+        .illegal(
+            "cancel_return_lost_stale_meta_frontier_pin",
+            |v: &String| v == "cancel_return_lost_stale_meta_frontier_pin",
+        );
         // Arm x shape cross. Waived (ignore) cells: a partial
         // squash is the promotion arm's shape, bulk/burst/table
         // shapes belong to their named arms, and the alloc NACK
@@ -1222,33 +1226,54 @@ impl Component for Env {
                         m.vsq_pos, HI_PHYS, LO_PHYS
                     ),
                 );
+                }
+                sh.drain_board.borrow_mut().write_actual(
+                    c,
+                    (m.vsq_pos, seq),
+                    (m.phys_addr, m.beat.data),
+                );
+                sh.drain_log.borrow_mut().push(*m);
             }
-            sh.drain_board.borrow_mut().write_actual(
-                c,
-                (m.vsq_pos, seq),
-                (m.phys_addr, m.beat.data),
-            );
-            sh.drain_log.borrow_mut().push(*m);
-        });
-        monitor!(self.taps.dtlb_req, "mon_dtlb_req", DtlbTranslateReq, |sh: &Rc<Shared>, _c: &Ctx, m: &DtlbTranslateReq| {
-            sh.mmu_log.borrow_mut().push(*m);
-        });
-        monitor!(self.taps.scalar_resp, "mon_scalar_resp", ParentScalarRespOut, |sh: &Rc<Shared>, _c: &Ctx, m: &ParentScalarRespOut| {
-            sh.scalar_resp_log.borrow_mut().push(*m);
-        });
+        );
+        monitor!(
+            self.taps.dtlb_req,
+            "mon_dtlb_req",
+            DtlbTranslateReq,
+            |sh: &Rc<Shared>, _c: &Ctx, m: &DtlbTranslateReq| {
+                sh.mmu_log.borrow_mut().push(*m);
+            }
+        );
+        monitor!(
+            self.taps.scalar_resp,
+            "mon_scalar_resp",
+            ParentScalarRespOut,
+            |sh: &Rc<Shared>, _c: &Ctx, m: &ParentScalarRespOut| {
+                sh.scalar_resp_log.borrow_mut().push(*m);
+            }
+        );
         // Violation monitor (DEV-S3): every Parent presentation,
         // in observed order; boundary polarity is checked by the
         // directed scenarios against the kind-derived expectation.
-        monitor!(self.taps.viol, "mon_viol", ParentViolationSignal, |sh: &Rc<Shared>, _c: &Ctx, m: &ParentViolationSignal| {
-            if m.valid {
-                sh.viol_log.borrow_mut().push(*m);
+        monitor!(
+            self.taps.viol,
+            "mon_viol",
+            ParentViolationSignal,
+            |sh: &Rc<Shared>, _c: &Ctx, m: &ParentViolationSignal| {
+                if m.valid {
+                    sh.viol_log.borrow_mut().push(*m);
+                }
             }
-        });
-        monitor!(self.taps.load_pa, "mon_load_pa", LoadPaReq, |sh: &Rc<Shared>, _c: &Ctx, m: &LoadPaReq| {
-            if m.valid {
-                sh.load_pa_log.borrow_mut().push(*m);
+        );
+        monitor!(
+            self.taps.load_pa,
+            "mon_load_pa",
+            LoadPaReq,
+            |sh: &Rc<Shared>, _c: &Ctx, m: &LoadPaReq| {
+                if m.valid {
+                    sh.load_pa_log.borrow_mut().push(*m);
+                }
             }
-        });
+        );
         // W46 monitor (DEV-S4): every Parent fault_state_free fire
         // to MergeBuffer, in observed order. A fault record that
         // frees with no entry here is the bulk-squash defect.
@@ -1306,15 +1331,39 @@ fn run_scenario(name: &str, scenario: Scenario) -> (TestResult, Rc<Shared>) {
     let sink = sim.add_named("ext_sink", LsqV2UvmSinkCL::construct());
     {
         let mut p = sub.parent.borrow_mut();
-        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(
+            &mut p.ext_scalar_resp,
+            &sink,
+            LsqV2UvmSinkCL::recv_scalar_ref(),
+        );
         bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
         bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
         bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(
+            &mut p.ext_dcache_load_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_load_pa_ref(),
+        );
+        bind(
+            &mut p.ext_dcache_store_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_pa_ref(),
+        );
+        bind(
+            &mut p.ext_async_fault,
+            &sink,
+            LsqV2UvmSinkCL::recv_afault_ref(),
+        );
+        bind(
+            &mut p.ext_kill_rc,
+            &sink,
+            LsqV2UvmSinkCL::recv_kill_rc_ref(),
+        );
+        bind(
+            &mut p.ext_store_replay,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_replay_ref(),
+        );
         bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
     }
     // Monitor taps on Parent external callers (before elaborate).
@@ -1567,7 +1616,11 @@ async fn store_scenario(ctx: Ctx, h: Handles, kind: Kind, timing: Timing) {
         },
     )
     .await;
-    check(&ctx, r_st.accepted, "dispatch insert_store not accepted".into());
+    check(
+        &ctx,
+        r_st.accepted,
+        "dispatch insert_store not accepted".into(),
+    );
     let vsq_pos = r_st.vsq_pos;
     for (seq, beat) in expected_beats(kind).into_iter().enumerate() {
         h.shared
@@ -1680,10 +1733,17 @@ async fn store_scenario(ctx: Ctx, h: Handles, kind: Kind, timing: Timing) {
     }
 
     // Complete the chain.
-    let ok = pump_until(&ctx, &h, "complete chain (2 of 2 cflows)", 80, usize::MAX, |h| {
-        let (sta_done, arrived, latched) = chain_state(h, vsq_pos);
-        sta_done && latched >= 2 && arrived >= latched
-    })
+    let ok = pump_until(
+        &ctx,
+        &h,
+        "complete chain (2 of 2 cflows)",
+        80,
+        usize::MAX,
+        |h| {
+            let (sta_done, arrived, latched) = chain_state(h, vsq_pos);
+            sta_done && latched >= 2 && arrived >= latched
+        },
+    )
     .await;
     check(&ctx, ok, "chain never completed".into());
 
@@ -1701,7 +1761,11 @@ async fn store_scenario(ctx: Ctx, h: Handles, kind: Kind, timing: Timing) {
             !vec_track_live(h)
         })
         .await;
-        check(&ctx, freed, "vector store uop never freed by delivery-done".into());
+        check(
+            &ctx,
+            freed,
+            "vector store uop never freed by delivery-done".into(),
+        );
     }
 
     // Commit and drain, bounded: a partial-chain STD that scattered
@@ -1913,12 +1977,20 @@ async fn fs_scenario(ctx: Ctx, h: Handles, case: FsCase) {
         },
     )
     .await;
-    check(&ctx, r0.accepted, "sibling-0 insert_load not accepted".into());
+    check(
+        &ctx,
+        r0.accepted,
+        "sibling-0 insert_load not accepted".into(),
+    );
     for _ in 0..4 {
         ctx.next_cycle().await;
     }
     let fs0 = mb_slot_fs(&h, 0);
-    check(&ctx, fs0.is_some(), "sibling-0 MergeBuffer slot missing".into());
+    check(
+        &ctx,
+        fs0.is_some(),
+        "sibling-0 MergeBuffer slot missing".into(),
+    );
     let latch_fs = h.vector_lsq.borrow().fs_latch[0].fs_idx;
     check(
         &ctx,
@@ -1969,7 +2041,11 @@ async fn fs_scenario(ctx: Ctx, h: Handles, case: FsCase) {
             }
         }
         _ => {
-            check(&ctx, r1.accepted, "sibling-1 insert_load not accepted".into());
+            check(
+                &ctx,
+                r1.accepted,
+                "sibling-1 insert_load not accepted".into(),
+            );
             let inherit = fs1.is_some() && fs1 == fs0;
             check(
                 &ctx,
@@ -2187,7 +2263,11 @@ async fn insert_scalar_load(
         },
     )
     .await;
-    check(ctx, r.accepted, format!("insert_load rob {rob_idx} not accepted"));
+    check(
+        ctx,
+        r.accepted,
+        format!("insert_load rob {rob_idx} not accepted"),
+    );
     r
 }
 
@@ -2343,7 +2423,11 @@ async fn viol_raw_scenario(ctx: Ctx, h: Handles) {
         scalar_resp_seen(h, 3)
     })
     .await;
-    check(&ctx, done, "speculative younger load never completed".into());
+    check(
+        &ctx,
+        done,
+        "speculative younger load never completed".into(),
+    );
     // RAW CAM write delay settles before the STA lands.
     for _ in 0..2 {
         ctx.next_cycle().await;
@@ -2480,8 +2564,16 @@ fn run_breaker_scenario() -> Coverage {
     }
     let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
     let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
-    bind(&mut gen, &lrq, LoadQueueReplayCL::<24, 1>::generation_alloc_ref());
-    bind(&mut status, &lrq, LoadQueueReplayCL::<24, 1>::update_status_ref());
+    bind(
+        &mut gen,
+        &lrq,
+        LoadQueueReplayCL::<24, 1>::generation_alloc_ref(),
+    );
+    bind(
+        &mut status,
+        &lrq,
+        LoadQueueReplayCL::<24, 1>::update_status_ref(),
+    );
     let id_gen = sim.declare_external(&gen);
     let id_st = sim.declare_external(&status);
     sim.elaborate().expect("elaborate LRQ breaker env");
@@ -2774,8 +2866,21 @@ async fn dispatch_vec_instr(
     let mut fs_idx = None;
     for uop_idx in 0..sib_total {
         let rob = base_rob + uop_idx as u32;
-        let r = dispatch_vec_uop(ctx, h, rob, uop_idx, sib_total, seq_base + uop_idx as u64, 0).await;
-        check(ctx, r.accepted, format!("vec dispatch rob {rob} not accepted"));
+        let r = dispatch_vec_uop(
+            ctx,
+            h,
+            rob,
+            uop_idx,
+            sib_total,
+            seq_base + uop_idx as u64,
+            0,
+        )
+        .await;
+        check(
+            ctx,
+            r.accepted,
+            format!("vec dispatch rob {rob} not accepted"),
+        );
         pump_cycles(ctx, 2).await;
         if uop_idx == 0 {
             fs_idx = fs_of_rob(h, rob);
@@ -3029,7 +3134,11 @@ async fn sc_free_table_full_nack(ctx: Ctx, h: Handles) {
     for i in 0..24u32 {
         let rob = 100 + i;
         let r = dispatch_vec_uop(&ctx, &h, rob, 0, 1, 500 + i as u64, 0).await;
-        check(&ctx, r.accepted, format!("fill dispatch rob {rob} not accepted"));
+        check(
+            &ctx,
+            r.accepted,
+            format!("fill dispatch rob {rob} not accepted"),
+        );
         last_pos = r.lq_pos;
         pump_cycles(&ctx, 2).await;
         exec_vec_vacuous(&ctx, &h, rob, 0, r).await;
@@ -3138,6 +3247,55 @@ async fn sc_free_double_free_alias(ctx: Ctx, h: Handles) {
     h.shared.arm_shape("commit_release", "single_sibling");
 }
 
+async fn sc_mb_orphan_rob_ring_wrap(ctx: Ctx, h: Handles) {
+    // MergeBuffer orphan sibling at the ROB slot-ring wrap:
+    // sibling 0 takes the last ROB slot of a generation and
+    // sibling 1 the first slot of the next generation. The
+    // spec reference (Block section 0 age-key law, VectorLSQ
+    // section 2 range identity) is that consecutive ROB
+    // allocations carry consecutive extended keys, so sibling
+    // 1 matches the fs_idx latch at base + uop_idx and shares
+    // sibling 0 fault record. A sparse key pack breaks the
+    // identity at the wrap and strands sibling 1 with an
+    // invalid fs_idx at MergeBuffer alloc_slot.
+    use nova::cl::lsq_v2::config::ROB_ID_W;
+    use nova::cl::lsq_v2::core_adapter::pure::rob_extended_key;
+    use nova::cl::lsq_v2::types::pure::age_key;
+    let base = rob_extended_key(2, 31);
+    let sib1 = rob_extended_key(3, 0);
+    check(
+        &ctx,
+        age_key((sib1 as u64).wrapping_sub(base as u64), ROB_ID_W) == 1,
+        format!(
+            "consecutive ROB allocations across slot-ring wrap must carry consecutive extended keys: base {base}, sibling1 {sib1}, ROB_ID_W {ROB_ID_W}"
+        ),
+    );
+    let r0 = dispatch_vec_uop(&ctx, &h, base, 0, 2, 800, 0).await;
+    check(&ctx, r0.accepted, "ring-wrap sibling 0 not accepted".to_string());
+    pump_cycles(&ctx, 2).await;
+    let fs_idx = fs_of_rob(&h, base).expect("sibling-0 MergeBuffer slot");
+    exec_vec_vacuous(&ctx, &h, base, 0, r0).await;
+    let r1 = dispatch_vec_uop(&ctx, &h, sib1, 1, 2, 801, 0).await;
+    check(&ctx, r1.accepted, "ring-wrap sibling 1 not accepted".to_string());
+    pump_cycles(&ctx, 2).await;
+    check(
+        &ctx,
+        fs_of_rob(&h, sib1) == Some(fs_idx),
+        format!(
+            "sibling 1 across ROB ring wrap must share fs_idx {fs_idx}, got {:?}",
+            fs_of_rob(&h, sib1)
+        ),
+    );
+    exec_vec_vacuous(&ctx, &h, sib1, 1, r1).await;
+    check_not_freed(&ctx, &h, fs_idx, "ring-wrap siblings dispatched");
+    commit_loads_to(&ctx, &h, r1.lq_pos).await;
+    pump_cycles(&ctx, 8).await;
+    check_freed_once(&ctx, &h, fs_idx, "ring-wrap commit release of last sibling");
+    h.shared
+        .free_clause("parent_w46_commit_last_surviving_sibling");
+    h.shared.arm_shape("commit_release", "multi_sibling");
+}
+
 macro_rules! free_scenario_fn {
     ($name:ident, $sc:ident) => {
         fn $name(ctx: Ctx, h: Handles) -> Pin<Box<dyn Future<Output = ()>>> {
@@ -3156,6 +3314,7 @@ free_scenario_fn!(sc_s4_burst8, sc_free_burst8);
 free_scenario_fn!(sc_s4_bulk_drain, sc_free_bulk_squash_drain);
 free_scenario_fn!(sc_s4_table_full, sc_free_table_full_nack);
 free_scenario_fn!(sc_s4_alias, sc_free_double_free_alias);
+free_scenario_fn!(sc_mb_orphan_ring_wrap, sc_mb_orphan_rob_ring_wrap);
 
 #[test]
 fn lsqv2_uvm_dev_s4_last_sibling_only_free_no_realloc() {
@@ -3213,6 +3372,12 @@ fn lsqv2_uvm_dev_s4_table_full_nack() {
 fn lsqv2_uvm_dev_s4_double_free_alias() {
     let (result, _shared) = run_scenario("s4_alias", sc_s4_alias);
     assert_pass("s4_alias", &result);
+}
+
+#[test]
+fn lsqv2_uvm_mb_orphan_sibling_rob_ring_wrap() {
+    let (result, _shared) = run_scenario("mb_orphan_ring_wrap", sc_mb_orphan_ring_wrap);
+    assert_pass("mb_orphan_ring_wrap", &result);
 }
 
 #[test]
@@ -3313,11 +3478,7 @@ fn spawn_dtlb_responder(ctx: &Ctx, h: &Handles) {
 /// reactive DTLB responder task keeping s0/s1 advancing. A
 /// cflow latch that persists across cycles is recorded once,
 /// at the sim cycle first seen.
-async fn observe_vec_load_cflows(
-    ctx: &Ctx,
-    h: &Handles,
-    cycles: usize,
-) -> Vec<(usize, u32, u64)> {
+async fn observe_vec_load_cflows(ctx: &Ctx, h: &Handles, cycles: usize) -> Vec<(usize, u32, u64)> {
     spawn_dtlb_responder(ctx, h);
     let mut seen: Vec<(usize, u32, u64)> = Vec::new();
     for _ in 0..cycles {
@@ -3399,7 +3560,11 @@ fn cflow_lines(seen: &[(usize, u32, u64)], rob_idx: u32) -> usize {
 async fn sc_lane_vec_load_2cflow_interval(ctx: Ctx, h: Handles) {
     let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 800, 8).await;
     let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 801, 8).await;
-    check(&ctx, a.accepted && b.accepted, "vec dispatch not accepted".into());
+    check(
+        &ctx,
+        a.accepted && b.accepted,
+        "vec dispatch not accepted".into(),
+    );
     pump_cycles(&ctx, 2).await;
     let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 8, 0x1038));
     let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 8, 0x2038));
@@ -3448,7 +3613,11 @@ async fn sc_lane_vec_load_2cflow_interval(ctx: Ctx, h: Handles) {
 async fn sc_lane_vec_load_1cflow_no_tax(ctx: Ctx, h: Handles) {
     let a = dispatch_vec_uop(&ctx, &h, 10, 0, 1, 810, 4).await;
     let b = dispatch_vec_uop(&ctx, &h, 11, 0, 1, 811, 4).await;
-    check(&ctx, a.accepted && b.accepted, "vec dispatch not accepted".into());
+    check(
+        &ctx,
+        a.accepted && b.accepted,
+        "vec dispatch not accepted".into(),
+    );
     pump_cycles(&ctx, 2).await;
     let _a_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(10, a, 4, 0x1000));
     let b_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(11, b, 4, 0x2000));
@@ -3552,7 +3721,11 @@ async fn sc_lane_squash_held_skid(ctx: Ctx, h: Handles) {
     // record is post-recovery), exec presented into the
     // released lane.
     let c = dispatch_vec_uop(&ctx, &h, 12, 0, 1, 832, 4).await;
-    check(&ctx, c.accepted, "successor vec dispatch not accepted".into());
+    check(
+        &ctx,
+        c.accepted,
+        "successor vec dispatch not accepted".into(),
+    );
     pump_cycles(&ctx, 2).await;
     let c_done = spawn_item(&ctx, &h.ex_vld_seqr, vec_load_exec_req(12, c, 4, 0x4000));
     let seen = observe_vec_load_cflows(&ctx, &h, 32).await;
@@ -4037,7 +4210,11 @@ impl AdapterEnv {
             let mut b = core.bridge.borrow_mut();
             bind(&mut b.csr_vm_read, &sink, BridgeSinkCL::csr_vm_read_ref());
             bind(&mut b.translate_req, &sink, BridgeSinkCL::recv_xlate_ref());
-            bind(&mut b.dcache_load_req, &sink, BridgeSinkCL::recv_dc_ld_ref());
+            bind(
+                &mut b.dcache_load_req,
+                &sink,
+                BridgeSinkCL::recv_dc_ld_ref(),
+            );
             bind(
                 &mut b.dcache_store_pa_req,
                 &sink,
@@ -4048,8 +4225,16 @@ impl AdapterEnv {
                 &sink,
                 BridgeSinkCL::recv_exec_resp_ref(),
             );
-            bind(&mut b.fu_real_complete, &sink, BridgeSinkCL::recv_pair_ref());
-            bind(&mut b.fu_early_complete, &sink, BridgeSinkCL::recv_early_ref());
+            bind(
+                &mut b.fu_real_complete,
+                &sink,
+                BridgeSinkCL::recv_pair_ref(),
+            );
+            bind(
+                &mut b.fu_early_complete,
+                &sink,
+                BridgeSinkCL::recv_early_ref(),
+            );
             bind(&mut b.fu_nack, &sink, BridgeSinkCL::recv_pair_ref());
             bind(&mut b.sb_set_reg, &sink, BridgeSinkCL::recv_usize_ref());
             bind(
@@ -4776,7 +4961,10 @@ fn residual_scenario_promotion_represent_sta() -> Coverage {
     replay_scenario_store_replay_no_duplicate_sta(false, true)
 }
 
-fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_present_sta: bool) -> Coverage {
+fn replay_scenario_store_replay_no_duplicate_sta(
+    sta_done_at_replay: bool,
+    re_present_sta: bool,
+) -> Coverage {
     use nova::cl::lsq_v2::psq::{PsqDcacheRespIn, PsqUopKey};
     use nova::cl::lsq_v2::vsq::{
         VsqEntry, VsqEntryRef, VsqHeldDests, VSQ_ENTRY_EMPTY, VSQ_HELD_DESTS_EMPTY,
@@ -4941,38 +5129,118 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         let mut b = bridge.borrow_mut();
         bind(&mut b.csr_vm_read, &sink, BridgeSinkCL::csr_vm_read_ref());
         bind(&mut b.translate_req, &sink, BridgeSinkCL::recv_xlate_ref());
-        bind(&mut b.dcache_load_req, &sink, BridgeSinkCL::recv_dc_ld_ref());
-        bind(&mut b.dcache_store_pa_req, &sink, BridgeSinkCL::recv_dc_st_ref());
-        bind(&mut b.lsq_execute_resp, &sink, BridgeSinkCL::recv_exec_resp_ref());
-        bind(&mut b.fu_real_complete, &sink, BridgeSinkCL::recv_pair_ref());
-        bind(&mut b.fu_early_complete, &sink, BridgeSinkCL::recv_early_ref());
+        bind(
+            &mut b.dcache_load_req,
+            &sink,
+            BridgeSinkCL::recv_dc_ld_ref(),
+        );
+        bind(
+            &mut b.dcache_store_pa_req,
+            &sink,
+            BridgeSinkCL::recv_dc_st_ref(),
+        );
+        bind(
+            &mut b.lsq_execute_resp,
+            &sink,
+            BridgeSinkCL::recv_exec_resp_ref(),
+        );
+        bind(
+            &mut b.fu_real_complete,
+            &sink,
+            BridgeSinkCL::recv_pair_ref(),
+        );
+        bind(
+            &mut b.fu_early_complete,
+            &sink,
+            BridgeSinkCL::recv_early_ref(),
+        );
         bind(&mut b.fu_nack, &sink, BridgeSinkCL::recv_pair_ref());
         bind(&mut b.sb_set_reg, &sink, BridgeSinkCL::recv_usize_ref());
-        bind(&mut b.lsq_violation_squash, &sink, BridgeSinkCL::recv_viol_ref());
-        bind(&mut b.async_fault_record, &sink, BridgeSinkCL::recv_afault_ref());
-        bind(&mut b.lsq_tlbi_sync_comp, &sink, BridgeSinkCL::recv_usize_ref());
+        bind(
+            &mut b.lsq_violation_squash,
+            &sink,
+            BridgeSinkCL::recv_viol_ref(),
+        );
+        bind(
+            &mut b.async_fault_record,
+            &sink,
+            BridgeSinkCL::recv_afault_ref(),
+        );
+        bind(
+            &mut b.lsq_tlbi_sync_comp,
+            &sink,
+            BridgeSinkCL::recv_usize_ref(),
+        );
         bind(&mut b.lsq_bc_out, &sink, BridgeSinkCL::recv_lsq_bc_ref());
         bind(&mut b.sbuf_empty_in, &sink, BridgeSinkCL::sbuf_empty_ref());
-        bind(&mut b.v2_insert_load, &stub, ParentStubCL::insert_load_ref());
-        bind(&mut b.v2_insert_store, &stub, ParentStubCL::insert_store_ref());
+        bind(
+            &mut b.v2_insert_load,
+            &stub,
+            ParentStubCL::insert_load_ref(),
+        );
+        bind(
+            &mut b.v2_insert_store,
+            &stub,
+            ParentStubCL::insert_store_ref(),
+        );
         bind(&mut b.v2_exec_load, &stub, ParentStubCL::exec_load_ref());
-        bind(&mut b.v2_exec_store_addr, &stub, ParentStubCL::exec_sta_ref());
+        bind(
+            &mut b.v2_exec_store_addr,
+            &stub,
+            ParentStubCL::exec_sta_ref(),
+        );
         bind(&mut b.v2_exec_vec_load, &stub, ParentStubCL::exec_vld_ref());
-        bind(&mut b.v2_exec_vec_store, &stub, ParentStubCL::exec_vst_ref());
-        bind(&mut b.v2_exec_store_data, &stub, ParentStubCL::exec_std_ref());
-        bind(&mut b.v2_commit_loads, &stub, ParentStubCL::commit_loads_ref());
-        bind(&mut b.v2_commit_stores, &stub, ParentStubCL::commit_stores_ref());
+        bind(
+            &mut b.v2_exec_vec_store,
+            &stub,
+            ParentStubCL::exec_vst_ref(),
+        );
+        bind(
+            &mut b.v2_exec_store_data,
+            &stub,
+            ParentStubCL::exec_std_ref(),
+        );
+        bind(
+            &mut b.v2_commit_loads,
+            &stub,
+            ParentStubCL::commit_loads_ref(),
+        );
+        bind(
+            &mut b.v2_commit_stores,
+            &stub,
+            ParentStubCL::commit_stores_ref(),
+        );
         bind(&mut b.v2_non_spec, &stub, ParentStubCL::non_spec_ref());
         bind(&mut b.v2_violation_ack, &stub, ParentStubCL::viol_ack_ref());
-        bind(&mut b.v2_dc_load_resp, &stub, ParentStubCL::dc_ld_resp_ref());
-        bind(&mut b.v2_dc_store_resp, &stub, ParentStubCL::dc_st_resp_ref());
+        bind(
+            &mut b.v2_dc_load_resp,
+            &stub,
+            ParentStubCL::dc_ld_resp_ref(),
+        );
+        bind(
+            &mut b.v2_dc_store_resp,
+            &stub,
+            ParentStubCL::dc_st_resp_ref(),
+        );
         bind(&mut b.v2_dtlb_resp, &stub, ParentStubCL::dtlb_resp_ref());
         bind(&mut b.v2_squash, &stub, ParentStubCL::squash_ref());
         bind(&mut b.v2_tlbi_inv, &stub, ParentStubCL::tlbi_inv_ref());
-        bind(&mut b.v2_tlbi_sync_comp, &stub, ParentStubCL::tlbi_sync_comp_ref());
+        bind(
+            &mut b.v2_tlbi_sync_comp,
+            &stub,
+            ParentStubCL::tlbi_sync_comp_ref(),
+        );
         bind(&mut b.v2_snoop, &stub, ParentStubCL::snoop_ref());
-        bind(&mut b.v2_psq_drained, &stub, ParentStubCL::psq_drained_ref());
-        bind(&mut b.v2_psq_sta_settled, &stub, ParentStubCL::psq_sta_done_ref());
+        bind(
+            &mut b.v2_psq_drained,
+            &stub,
+            ParentStubCL::psq_drained_ref(),
+        );
+        bind(
+            &mut b.v2_psq_sta_settled,
+            &stub,
+            ParentStubCL::psq_sta_done_ref(),
+        );
         bind(
             &mut b.v2_psq_raw_settled,
             &stub,
@@ -4980,9 +5248,17 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         );
         bind(&mut b.v2_lu_ld_free, &stub, ParentStubCL::ld_free_ref());
         bind(&mut b.v2_su_sta_free, &stub, ParentStubCL::sta_free_ref());
-        bind(&mut b.v2_vsq_entry_read, &stub, ParentStubCL::vsq_read_ref());
+        bind(
+            &mut b.v2_vsq_entry_read,
+            &stub,
+            ParentStubCL::vsq_read_ref(),
+        );
         bind(&mut b.v2_order_cut, &stub, ParentStubCL::order_cut_ref());
-        bind(&mut b.v2_order_release, &stub, ParentStubCL::order_release_ref());
+        bind(
+            &mut b.v2_order_release,
+            &stub,
+            ParentStubCL::order_release_ref(),
+        );
         bind(&mut b.v2_held_dests, &stub, ParentStubCL::held_dests_ref());
         bind(&mut b.v2_dest_rel, &stub, ParentStubCL::dest_rel_ref());
     }
@@ -5087,10 +5363,8 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         cov.sample_replay_clause("storeunit_3_7_promotion_represent_sta_std_fresh")
             .unwrap_or_else(|l| panic!("illegal residual replay coverage bin {l}"));
     } else {
-        cov.sample_replay_clause(
-            "storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta",
-        )
-        .unwrap_or_else(|l| panic!("illegal residual replay coverage bin {l}"));
+        cov.sample_replay_clause("storeunit_3_7_replay_inflight_std_represent_no_duplicate_sta")
+            .unwrap_or_else(|l| panic!("illegal residual replay coverage bin {l}"));
     }
     cov
 }
@@ -5252,8 +5526,14 @@ fn lsqv2_uvm_dev_s5d_coverage_closure() {
 struct ParentEnv {
     sim: Sim,
     sub: LsqV2Minimal,
-    ins_ld: (ExternalId, Caller<ParentInsertLoadReq, ParentInsertLoadResp>),
-    ins_st: (ExternalId, Caller<ParentInsertStoreReq, ParentInsertStoreResp>),
+    ins_ld: (
+        ExternalId,
+        Caller<ParentInsertLoadReq, ParentInsertLoadResp>,
+    ),
+    ins_st: (
+        ExternalId,
+        Caller<ParentInsertStoreReq, ParentInsertStoreResp>,
+    ),
     ex_vld: (ExternalId, Caller<VecExecLoadReq, ()>),
 }
 impl ParentEnv {
@@ -5263,15 +5543,47 @@ impl ParentEnv {
         let sink = sim.add_named("s6_sink", LsqV2UvmSinkCL::construct());
         {
             let mut par = sub.parent.borrow_mut();
-            bind(&mut par.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(
+                &mut par.ext_scalar_resp,
+                &sink,
+                LsqV2UvmSinkCL::recv_scalar_ref(),
+            );
             bind(&mut par.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
-            bind(&mut par.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
-            bind(&mut par.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-            bind(&mut par.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-            bind(&mut par.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-            bind(&mut par.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-            bind(&mut par.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-            bind(&mut par.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(
+                &mut par.ext_vrf_write,
+                &sink,
+                LsqV2UvmSinkCL::recv_vrf_ref(),
+            );
+            bind(
+                &mut par.ext_violation,
+                &sink,
+                LsqV2UvmSinkCL::recv_viol_ref(),
+            );
+            bind(
+                &mut par.ext_dcache_load_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_load_pa_ref(),
+            );
+            bind(
+                &mut par.ext_dcache_store_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_pa_ref(),
+            );
+            bind(
+                &mut par.ext_async_fault,
+                &sink,
+                LsqV2UvmSinkCL::recv_afault_ref(),
+            );
+            bind(
+                &mut par.ext_kill_rc,
+                &sink,
+                LsqV2UvmSinkCL::recv_kill_rc_ref(),
+            );
+            bind(
+                &mut par.ext_store_replay,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_replay_ref(),
+            );
             bind(&mut par.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
         }
         macro_rules! ext {
@@ -5286,7 +5598,13 @@ impl ParentEnv {
         let ins_st = ext!(ParentInsertStoreReq, ParentInsertStoreResp, insert_store_ref);
         let ex_vld = ext!(VecExecLoadReq, (), execute_vec_load_ref);
         sim.elaborate().expect("elaborate LsqV2Minimal s6");
-        ParentEnv { sim, sub, ins_ld, ins_st, ex_vld }
+        ParentEnv {
+            sim,
+            sub,
+            ins_ld,
+            ins_st,
+            ex_vld,
+        }
     }
     fn tick(&mut self, mut acts: Vec<(ExternalId, Box<dyn FnMut()>)>) {
         let mut parts: Vec<(ExternalId, &mut dyn FnMut())> = acts
@@ -5544,7 +5862,11 @@ fn s6_scenario_adapter_no_silent_drop() -> Coverage {
             .borrow()
             .slots
             .iter()
-            .any(|sl| sl.valid && sl.rob_idx == 520);
+            .any(|sl| {
+                sl.valid
+                    && sl.rob_idx
+                        == nova::cl::lsq_v2::core_adapter::pure::rob_extended_key(0, 520)
+            });
         if allocated {
             break;
         }
@@ -5553,7 +5875,7 @@ fn s6_scenario_adapter_no_silent_drop() -> Coverage {
     assert!(
         allocated,
         "adapter insert after same-cycle MergeBuffer free silently dropped \
-         (no slot for rob 520)"
+         (no slot for alloc 520)"
     );
     s6_sample(&mut cov, "adapter_no_silent_drop_mb_free_same_cycle");
     cov
@@ -5683,15 +6005,39 @@ fn run_breaker_composed_scenario(head_rob: Option<u32>) -> Coverage {
     let sink = sim.add_named("breaker_ext_sink", LsqV2UvmSinkCL::construct());
     {
         let mut p = sub.parent.borrow_mut();
-        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(
+            &mut p.ext_scalar_resp,
+            &sink,
+            LsqV2UvmSinkCL::recv_scalar_ref(),
+        );
         bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
         bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
         bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(
+            &mut p.ext_dcache_load_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_load_pa_ref(),
+        );
+        bind(
+            &mut p.ext_dcache_store_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_pa_ref(),
+        );
+        bind(
+            &mut p.ext_async_fault,
+            &sink,
+            LsqV2UvmSinkCL::recv_afault_ref(),
+        );
+        bind(
+            &mut p.ext_kill_rc,
+            &sink,
+            LsqV2UvmSinkCL::recv_kill_rc_ref(),
+        );
+        bind(
+            &mut p.ext_store_replay,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_replay_ref(),
+        );
         bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
     }
     let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
@@ -5961,8 +6307,14 @@ struct CensusEnv {
     sim: Sim,
     sub: LsqV2Minimal,
     sink: CompHandle<LsqV2UvmSinkCL>,
-    ins_st: (ExternalId, Caller<ParentInsertStoreReq, ParentInsertStoreResp>),
-    ins_ld: (ExternalId, Caller<ParentInsertLoadReq, ParentInsertLoadResp>),
+    ins_st: (
+        ExternalId,
+        Caller<ParentInsertStoreReq, ParentInsertStoreResp>,
+    ),
+    ins_ld: (
+        ExternalId,
+        Caller<ParentInsertLoadReq, ParentInsertLoadResp>,
+    ),
     ex_ld: (ExternalId, Caller<ScalarExecLoadReq, ()>),
     sta: (ExternalId, Caller<ScalarExecStoreAddrReq, ()>),
     std_: (ExternalId, Caller<ExecStoreDataReq, ()>),
@@ -5971,7 +6323,10 @@ struct CensusEnv {
     squash: (ExternalId, Caller<ParentSquashReq, ()>),
     dtlb_r: (ExternalId, Caller<DtlbTranslateResult, ()>),
     dc_r: (ExternalId, Caller<LoadPaResp, ()>),
-    dc_st_r: (ExternalId, Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()>),
+    dc_st_r: (
+        ExternalId,
+        Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()>,
+    ),
     viol_ack: (ExternalId, Caller<usize, ()>),
     tlbi: (ExternalId, Caller<usize, ()>),
     mmu_answered: usize,
@@ -5985,18 +6340,50 @@ impl CensusEnv {
         let sink = sim.add_named("census1_sink", LsqV2UvmSinkCL::construct());
         {
             let mut p = sub.parent.borrow_mut();
-            bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(
+                &mut p.ext_scalar_resp,
+                &sink,
+                LsqV2UvmSinkCL::recv_scalar_ref(),
+            );
             bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
             bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
             bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-            bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-            bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-            bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-            bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-            bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(
+                &mut p.ext_dcache_load_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_load_pa_ref(),
+            );
+            bind(
+                &mut p.ext_dcache_store_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_pa_ref(),
+            );
+            bind(
+                &mut p.ext_async_fault,
+                &sink,
+                LsqV2UvmSinkCL::recv_afault_ref(),
+            );
+            bind(
+                &mut p.ext_kill_rc,
+                &sink,
+                LsqV2UvmSinkCL::recv_kill_rc_ref(),
+            );
+            bind(
+                &mut p.ext_store_replay,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_replay_ref(),
+            );
             bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
-            bind(&mut p.ext_bc_contribution, &sink, LsqV2UvmSinkCL::recv_bc_ref());
-            bind(&mut p.ext_sbuf_empty, &sink, LsqV2UvmSinkCL::sbuf_empty_query_ref());
+            bind(
+                &mut p.ext_bc_contribution,
+                &sink,
+                LsqV2UvmSinkCL::recv_bc_ref(),
+            );
+            bind(
+                &mut p.ext_sbuf_empty,
+                &sink,
+                LsqV2UvmSinkCL::sbuf_empty_query_ref(),
+            );
         }
         macro_rules! ext {
             ($req:ty, $ret:ty, $callee:ident) => {{
@@ -6141,7 +6528,13 @@ impl CensusEnv {
         assert!(r.accepted, "insert_load rob {rob} not accepted");
         r
     }
-    fn exec_load(&mut self, rob: u32, ins: ParentInsertLoadResp, strictly_ordered: bool, ss_dep: Option<u32>) {
+    fn exec_load(
+        &mut self,
+        rob: u32,
+        ins: ParentInsertLoadResp,
+        strictly_ordered: bool,
+        ss_dep: Option<u32>,
+    ) {
         let caller = self.ex_ld.1.clone();
         self.tick(vec![(
             self.ex_ld.0,
@@ -6558,15 +6951,39 @@ fn run_cancel_burst_scenario() -> Coverage {
     let sink = sim.add_named("cancel_ext_sink", LsqV2UvmSinkCL::construct());
     {
         let mut p = sub.parent.borrow_mut();
-        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(
+            &mut p.ext_scalar_resp,
+            &sink,
+            LsqV2UvmSinkCL::recv_scalar_ref(),
+        );
         bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
         bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
         bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(
+            &mut p.ext_dcache_load_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_load_pa_ref(),
+        );
+        bind(
+            &mut p.ext_dcache_store_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_pa_ref(),
+        );
+        bind(
+            &mut p.ext_async_fault,
+            &sink,
+            LsqV2UvmSinkCL::recv_afault_ref(),
+        );
+        bind(
+            &mut p.ext_kill_rc,
+            &sink,
+            LsqV2UvmSinkCL::recv_kill_rc_ref(),
+        );
+        bind(
+            &mut p.ext_store_replay,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_replay_ref(),
+        );
         bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
     }
     let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
@@ -6798,15 +7215,39 @@ fn run_top_line_cross_scenario() -> Coverage {
     let sink = sim.add_named("top_line_ext_sink", LsqV2UvmSinkCL::construct());
     {
         let mut p = sub.parent.borrow_mut();
-        bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+        bind(
+            &mut p.ext_scalar_resp,
+            &sink,
+            LsqV2UvmSinkCL::recv_scalar_ref(),
+        );
         bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
         bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
         bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-        bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-        bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-        bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-        bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-        bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+        bind(
+            &mut p.ext_dcache_load_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_load_pa_ref(),
+        );
+        bind(
+            &mut p.ext_dcache_store_pa,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_pa_ref(),
+        );
+        bind(
+            &mut p.ext_async_fault,
+            &sink,
+            LsqV2UvmSinkCL::recv_afault_ref(),
+        );
+        bind(
+            &mut p.ext_kill_rc,
+            &sink,
+            LsqV2UvmSinkCL::recv_kill_rc_ref(),
+        );
+        bind(
+            &mut p.ext_store_replay,
+            &sink,
+            LsqV2UvmSinkCL::recv_store_replay_ref(),
+        );
         bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
     }
     let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
@@ -6883,43 +7324,40 @@ fn lsqv2_uvm_pyo3ci_top_line_cross_wrap() {
 // ============================================================================
 mod dev2 {
     use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+    use nova::cl::lsq_v2::load_unit::{
+        LoadPaReq, LoadPaResp, LoadUnitCL, PairedAccepted, PairedDirectOutcome, ScalarExecLoadReq,
+        SCALAR_EXEC_LOAD_EMPTY,
+    };
+    use nova::cl::lsq_v2::parent::{
+        LsqV2Subsystem, ParentCommitStoresReq, ParentInsertLoadReq, ParentInsertLoadResp,
+        ParentInsertStoreReq, ParentInsertStoreResp, ParentScalarRespOut,
+    };
     use nova::cl::lsq_v2::psq::{
-        PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut,
-        PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem,
-        PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
-        PsqReplaySearchReq, PsqReplaySearchResp, PsqReserveCreditsReq, PsqRespPendingOut,
-        PsqSetCanWbReq, PsqTlbRespIn,
-        PsqAllocTlbTxnReq, PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
-        PsqWriteDataReq, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_MISS, PSQ_FWD_QUERY_ITEM_EMPTY,
-        PSQ_IDX_NONE, PSQ_REISSUE_TLB_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
-        WD_FORM_RESOLVE,
-        WD_FORM_VEC_UOP,
+        PhysicalStoreQueueCL, PsqAllocTlbTxnReq, PsqAsyncFaultOut, PsqDcacheRespIn,
+        PsqDeferredRawOut, PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem,
+        PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut, PsqReplaySearchReq,
+        PsqReplaySearchResp, PsqReserveCreditsReq, PsqReserveItem, PsqRespPendingOut,
+        PsqSetCanWbReq, PsqTlbRespIn, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq,
+        PsqWriteAddrResp, PsqWriteDataReq, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_MISS,
+        PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_IDX_NONE, PSQ_REISSUE_TLB_EMPTY, PSQ_RESERVE_ITEM_EMPTY,
+        WD_FORM_CFLOW, WD_FORM_PARK, WD_FORM_RESOLVE, WD_FORM_VEC_UOP,
     };
     use nova::cl::lsq_v2::store_unit::{
         ExecStoreDataReq, ScalarExecStoreAddrReq, StoreUnitCL, VecExecStoreReq, VstdDeliveredReq,
         EXEC_STORE_DATA_EMPTY, SCALAR_EXEC_STORE_ADDR_EMPTY, VEC_EXEC_STORE_EMPTY,
     };
     use nova::cl::lsq_v2::types::{
-        BankByteEntry, DtlbTranslateReq, DtlbTranslateResult, BANK_BYTE_EMPTY,
-        DTLB_TRANSLATE_RESULT_EMPTY, VEC_MODE_UNIT_STRIDE,
+        BankByteEntry, DtlbTranslateReq, DtlbTranslateResult, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
+        DTLB_TRANSLATE_RESULT_EMPTY, MEM_TYPE_DEVICE_IO, VEC_MODE_UNIT_STRIDE,
     };
     use nova::cl::lsq_v2::vsq::{
-        VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqEnqAllocReq,
-        VsqConsumedHeadsReq, VsqEnqAllocResp, VsqEntryRef, VsqFaultRec, VsqFreeNotifyReq,
-        VsqRedirectCleanReq,
-        VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
-        VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
-    };
-    use nova::cl::lsq_v2::parent::{
-        LsqV2Subsystem, ParentInsertLoadReq, ParentInsertLoadResp, ParentInsertStoreReq,
-        ParentInsertStoreResp,
-    };
-    use nova::cl::lsq_v2::load_unit::{
-        LoadUnitCL, PairedAccepted, PairedDirectOutcome, ScalarExecLoadReq,
-        SCALAR_EXEC_LOAD_EMPTY,
+        VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqConsumedHeadsReq,
+        VsqEnqAllocReq, VsqEnqAllocResp, VsqEntryRef, VsqFaultRec, VsqFreeNotifyReq,
+        VsqRedirectCleanReq, VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq,
+        VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
     };
     use nova::cl::types::{
-        CBO_NONE, DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE, PairedLoadResp,
+        PairedLoadResp, CBO_NONE, DIRECT_DTLB_HIT, FAULT_NONE, MEM_TYPE_CACHEABLE,
     };
     use ratchet::{
         bind, cl_component, cl_impl, Caller, CompHandle, ExternalId, Pending, PendingBatch,
@@ -7077,11 +7515,31 @@ mod dev2 {
             {
                 let mut p = psq.borrow_mut();
                 bind(&mut p.out_drain_pa, &sink, Dev2PsqSinkCL::recv_drain_ref());
-                bind(&mut p.out_uop_drained, &sink, Dev2PsqSinkCL::recv_drained_ref());
-                bind(&mut p.out_reissue_tlb, &sink, Dev2PsqSinkCL::recv_reissue_ref());
-                bind(&mut p.out_deferred_raw, &sink, Dev2PsqSinkCL::recv_def_ref());
-                bind(&mut p.out_async_fault, &sink, Dev2PsqSinkCL::recv_afault_ref());
-                bind(&mut p.out_nc_sc_verdict, &sink, Dev2PsqSinkCL::recv_ncsc_ref());
+                bind(
+                    &mut p.out_uop_drained,
+                    &sink,
+                    Dev2PsqSinkCL::recv_drained_ref(),
+                );
+                bind(
+                    &mut p.out_reissue_tlb,
+                    &sink,
+                    Dev2PsqSinkCL::recv_reissue_ref(),
+                );
+                bind(
+                    &mut p.out_deferred_raw,
+                    &sink,
+                    Dev2PsqSinkCL::recv_def_ref(),
+                );
+                bind(
+                    &mut p.out_async_fault,
+                    &sink,
+                    Dev2PsqSinkCL::recv_afault_ref(),
+                );
+                bind(
+                    &mut p.out_nc_sc_verdict,
+                    &sink,
+                    Dev2PsqSinkCL::recv_ncsc_ref(),
+                );
                 bind(
                     &mut p.out_resp_pending,
                     &sink,
@@ -7285,7 +7743,10 @@ mod dev2 {
         }
 
         fn tick_zero_part(&mut self, pos: u64) {
-            let req = PsqUopKey { tid: 0, vsq_pos: pos };
+            let req = PsqUopKey {
+                tid: 0,
+                vsq_pos: pos,
+            };
             let (sim, zero_part, id) = (&mut self.sim, &mut self.zero_part, self.id_zero_part);
             sim.tick_parts(&mut [(id, &mut || zero_part.call(req))]);
             sim.tick();
@@ -7445,9 +7906,7 @@ mod dev2 {
         let slot0 = env.entry_slot(0, false).expect("pos0 resident");
         // Free pos0 and recycle its slot for pos4.
         let (sim, cancel, id) = (&mut env.sim, &mut env.cancel_ret, env.id_cancel);
-        sim.tick_parts(&mut [(id, &mut || {
-            cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 })
-        })]);
+        sim.tick_parts(&mut [(id, &mut || cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 }))]);
         env.sim.tick();
         env.sim.tick();
         env.reserve(&[(4, 4)]);
@@ -7476,9 +7935,7 @@ mod dev2 {
         env.reserve(&[(5, 0)]);
         assert!(env.tick_wa(&[PsqEnv::wa_req(5, 0)])[0].ok);
         let (sim, cancel, id) = (&mut env.sim, &mut env.cancel_ret, env.id_cancel);
-        sim.tick_parts(&mut [(id, &mut || {
-            cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 })
-        })]);
+        sim.tick_parts(&mut [(id, &mut || cancel.call(PsqUopKey { tid: 0, vsq_pos: 0 }))]);
         env.sim.tick();
         // Recycled vsq_id 5 at pos8 (same meta slot, pt=8).
         env.reserve(&[(5, 8)]);
@@ -7497,9 +7954,7 @@ mod dev2 {
         // same meta slot must not clear the live meta.
         env.reserve(&[(1, 1)]);
         let (sim, w1a, id) = (&mut env.sim, &mut env.w1a, env.id_w1a);
-        sim.tick_parts(&mut [(id, &mut || {
-            w1a.call(PsqUopKey { tid: 0, vsq_pos: 9 })
-        })]);
+        sim.tick_parts(&mut [(id, &mut || w1a.call(PsqUopKey { tid: 0, vsq_pos: 9 }))]);
         let r = env.tick_wa(&[PsqEnv::wa_req(1, 1)]);
         assert!(r[0].ok, "stale w1a clear killed live meta: {r:?}");
     }
@@ -7595,10 +8050,26 @@ mod dev2 {
         let sink = sim.add_named("dev2_vsq_sink", Dev2VsqSinkCL::construct());
         {
             let mut v = vsq.borrow_mut();
-            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
-            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
-            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
-            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
+            bind(
+                &mut v.out_set_can_wb,
+                &sink,
+                Dev2VsqSinkCL::recv_can_wb_ref(),
+            );
+            bind(
+                &mut v.out_redirect_clean,
+                &sink,
+                Dev2VsqSinkCL::recv_redirect_ref(),
+            );
+            bind(
+                &mut v.out_free_notify,
+                &sink,
+                Dev2VsqSinkCL::recv_free_ref(),
+            );
+            bind(
+                &mut v.out_consumed_heads,
+                &sink,
+                Dev2VsqSinkCL::recv_consumed_ref(),
+            );
         }
         let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
         let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -7723,10 +8194,18 @@ mod dev2 {
         let mut mark_c: Caller<VstdDeliveredReq, ()> = Caller::unbound();
         bind(&mut std_c, &su, StoreUnitCL::<1>::execute_store_data_ref());
         bind(&mut sta_c, &su, StoreUnitCL::<1>::execute_vec_store_ref());
-        bind(&mut peek_c, &su, StoreUnitCL::<1>::peek_s0_translate_req_ref());
+        bind(
+            &mut peek_c,
+            &su,
+            StoreUnitCL::<1>::peek_s0_translate_req_ref(),
+        );
         bind(&mut sent_c, &su, StoreUnitCL::<1>::mark_s0_tlb_sent_ref());
         bind(&mut res_c, &su, StoreUnitCL::<1>::deliver_tlb_result_ref());
-        bind(&mut mark_c, &su, StoreUnitCL::<1>::mark_vstd_delivered_ref());
+        bind(
+            &mut mark_c,
+            &su,
+            StoreUnitCL::<1>::mark_vstd_delivered_ref(),
+        );
         let id_std = sim.declare_external(&std_c);
         let id_sta = sim.declare_external(&sta_c);
         let id_peek = sim.declare_external(&peek_c);
@@ -7841,7 +8320,11 @@ mod dev2 {
         let mut outc: Caller<PairedDirectOutcome, ()> = Caller::unbound();
         let mut resp: Caller<PairedLoadResp, ()> = Caller::unbound();
         bind(&mut ex, &lu, LoadUnitCL::<1>::execute_load_ref());
-        bind(&mut acc, &lu, LoadUnitCL::<1>::deliver_paired_accepted_ref());
+        bind(
+            &mut acc,
+            &lu,
+            LoadUnitCL::<1>::deliver_paired_accepted_ref(),
+        );
         bind(
             &mut outc,
             &lu,
@@ -8048,20 +8531,36 @@ mod dev2 {
             "sign-of-subtraction half point at VSQIdW/LQIdW"
         );
         assert!(
-            is_before(0, 2048, 12),
+            is_before(0, 64, 7),
             "sign-of-subtraction half point at ROBIdxW + 2"
         );
         // ROB identity is the ROB-published extended key
-        // (rob_gen over rob_idx, ROBIdxW + 2), never a
-        // truncated alloc_no: gen wraps 3 -> 0 at the slot
-        // boundary and order survives the wrap.
+        // (rob_gen over the slot-ring rob_idx, ROBIdxW + 2),
+        // never a truncated alloc_no: consecutive allocations
+        // carry consecutive keys across the slot-ring wrap
+        // (gen increments, slot restarts), gen wraps 3 -> 0
+        // at the key boundary, and order survives both wraps.
         use nova::cl::lsq_v2::config::ROB_ID_W;
         use nova::cl::lsq_v2::core_adapter::pure::rob_extended_key;
-        assert_eq!(ROB_ID_W, 12, "ROBIdxW + 2");
-        let older = rob_extended_key(3, 191);
+        assert_eq!(ROB_ID_W, 7, "ROBIdxW + 2 at the 32-entry ROB ring");
+        assert_eq!(
+            age_key(
+                (rob_extended_key(3, 0) as u64)
+                    .wrapping_sub(rob_extended_key(2, 31) as u64),
+                ROB_ID_W
+            ),
+            1,
+            "slot-ring wrap keeps consecutive extended keys"
+        );
+        let older = rob_extended_key(3, 31);
         let younger = rob_extended_key(0, 0);
-        assert_eq!(older, (3 << 10) | 191);
+        assert_eq!(older, (3 << 5) | 31);
         assert_eq!(younger, 0);
+        assert_eq!(
+            age_key((younger as u64).wrapping_sub(older as u64), ROB_ID_W),
+            1,
+            "gen wrap keeps consecutive extended keys"
+        );
         assert!(is_before(older, younger, ROB_ID_W), "gen wrap order");
         assert!(is_after(younger, older, ROB_ID_W), "gen wrap order");
         assert!(
@@ -8090,7 +8589,10 @@ mod dev2 {
         // is the first holder, frontier = 0 for every fold.
         let (sim, redirect, id) = (&mut env.sim, &mut env.redirect, env.id_redir);
         sim.tick_parts(&mut [(id, &mut || {
-            redirect.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 2 })
+            redirect.call(PsqRedirectCleanReq {
+                tid: 0,
+                vsq_snap_pos: 2,
+            })
         })]);
         sim.tick();
         let fr = env.psq.borrow().frontiers_read((0, 3));
@@ -8105,7 +8607,10 @@ mod dev2 {
         // until physical free (Parent §3.4 sq_empty).
         let (sim, redirect, id) = (&mut env.sim, &mut env.redirect, env.id_redir);
         sim.tick_parts(&mut [(id, &mut || {
-            redirect.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 1 })
+            redirect.call(PsqRedirectCleanReq {
+                tid: 0,
+                vsq_snap_pos: 1,
+            })
         })]);
         sim.tick();
         let fr = env.psq.borrow().frontiers_read((0, 3));
@@ -8134,7 +8639,11 @@ mod dev2 {
         positions[0] = 0;
         let (sim, can_wb, id) = (&mut env.sim, &mut env.can_wb, env.id_can_wb);
         sim.tick_parts(&mut [(id, &mut || {
-            can_wb.call(PsqSetCanWbReq { tid: 0, len: 1, positions })
+            can_wb.call(PsqSetCanWbReq {
+                tid: 0,
+                len: 1,
+                positions,
+            })
         })]);
         for _ in 0..6 {
             env.sim.tick();
@@ -8156,7 +8665,11 @@ mod dev2 {
             .expect("outstanding beat");
         let (sim, dc_resp, id) = (&mut env.sim, &mut env.dc_resp, env.id_dc_resp);
         sim.tick_parts(&mut [(id, &mut || {
-            dc_resp.call(PsqDcacheRespIn { tag_idx: tag, fault: 0, exok: true })
+            dc_resp.call(PsqDcacheRespIn {
+                tag_idx: tag,
+                fault: 0,
+                exok: true,
+            })
         })]);
         for _ in 0..4 {
             env.sim.tick();
@@ -8176,10 +8689,26 @@ mod dev2 {
         let sink = sim.add_named("dev2_s2_vsq_sink", Dev2VsqSinkCL::construct());
         {
             let mut v = vsq.borrow_mut();
-            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
-            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
-            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
-            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
+            bind(
+                &mut v.out_set_can_wb,
+                &sink,
+                Dev2VsqSinkCL::recv_can_wb_ref(),
+            );
+            bind(
+                &mut v.out_redirect_clean,
+                &sink,
+                Dev2VsqSinkCL::recv_redirect_ref(),
+            );
+            bind(
+                &mut v.out_free_notify,
+                &sink,
+                Dev2VsqSinkCL::recv_free_ref(),
+            );
+            bind(
+                &mut v.out_consumed_heads,
+                &sink,
+                Dev2VsqSinkCL::recv_consumed_ref(),
+            );
         }
         let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
         let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -8210,7 +8739,11 @@ mod dev2 {
             items[i].ns_ls_elem = 1;
         }
         sim.tick_parts(&mut [(id_enq, &mut || {
-            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 4, items });
+            let _ = enq.call(VsqEnqAllocReq {
+                tid: 0,
+                len: 4,
+                items,
+            });
         })]);
         sim.tick();
         // Barrier hold: fence unprocessed holds bp/placeholder
@@ -8240,7 +8773,11 @@ mod dev2 {
         }
         let _ = VSQ_FAULT_NONE;
         sim.tick_parts(&mut [(id_exec, &mut || {
-            exec.call(VsqSetExecutedReq { tid: 0, len: 3, items: exec_items })
+            exec.call(VsqSetExecutedReq {
+                tid: 0,
+                len: 3,
+                items: exec_items,
+            })
         })]);
         sim.tick();
         // Trap/head grant walk: rob_head at sibling base,
@@ -8295,7 +8832,11 @@ mod dev2 {
         items2[0].is_fence = true;
         items2[0].ns_ls_elem = 0;
         sim.tick_parts(&mut [(id_enq, &mut || {
-            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 1, items: items2 });
+            let _ = enq.call(VsqEnqAllocReq {
+                tid: 0,
+                len: 1,
+                items: items2,
+            });
         })]);
         sim.tick();
         assert_eq!(
@@ -8322,16 +8863,56 @@ mod dev2 {
         let sink = sim.add_named("dev2_s2_sink", super::LsqV2UvmSinkCL::construct());
         {
             let mut p = sub.parent.borrow_mut();
-            bind(&mut p.ext_scalar_resp, &sink, super::LsqV2UvmSinkCL::recv_scalar_ref());
-            bind(&mut p.ext_vec_resp, &sink, super::LsqV2UvmSinkCL::recv_vec_ref());
-            bind(&mut p.ext_vrf_write, &sink, super::LsqV2UvmSinkCL::recv_vrf_ref());
-            bind(&mut p.ext_violation, &sink, super::LsqV2UvmSinkCL::recv_viol_ref());
-            bind(&mut p.ext_dcache_load_pa, &sink, super::LsqV2UvmSinkCL::recv_load_pa_ref());
-            bind(&mut p.ext_dcache_store_pa, &sink, super::LsqV2UvmSinkCL::recv_store_pa_ref());
-            bind(&mut p.ext_async_fault, &sink, super::LsqV2UvmSinkCL::recv_afault_ref());
-            bind(&mut p.ext_kill_rc, &sink, super::LsqV2UvmSinkCL::recv_kill_rc_ref());
-            bind(&mut p.ext_store_replay, &sink, super::LsqV2UvmSinkCL::recv_store_replay_ref());
-            bind(&mut p.ext_dtlb_req, &sink, super::LsqV2UvmSinkCL::recv_mmu_ref());
+            bind(
+                &mut p.ext_scalar_resp,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_scalar_ref(),
+            );
+            bind(
+                &mut p.ext_vec_resp,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_vec_ref(),
+            );
+            bind(
+                &mut p.ext_vrf_write,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_vrf_ref(),
+            );
+            bind(
+                &mut p.ext_violation,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_viol_ref(),
+            );
+            bind(
+                &mut p.ext_dcache_load_pa,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_load_pa_ref(),
+            );
+            bind(
+                &mut p.ext_dcache_store_pa,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_store_pa_ref(),
+            );
+            bind(
+                &mut p.ext_async_fault,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_afault_ref(),
+            );
+            bind(
+                &mut p.ext_kill_rc,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_kill_rc_ref(),
+            );
+            bind(
+                &mut p.ext_store_replay,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_store_replay_ref(),
+            );
+            bind(
+                &mut p.ext_dtlb_req,
+                &sink,
+                super::LsqV2UvmSinkCL::recv_mmu_ref(),
+            );
         }
         let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
         let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
@@ -9090,6 +9671,16 @@ mod dev2 {
         ex_sta: Caller<ScalarExecStoreAddrReq, ()>,
         dtlb_r: Caller<DtlbTranslateResult, ()>,
         walk_done: Caller<usize, bool>,
+        dc_r: Caller<LoadPaResp, ()>,
+        std_: Caller<ExecStoreDataReq, ()>,
+        commit_st: Caller<ParentCommitStoresReq, ()>,
+        non_spec: Caller<(usize, u32), ()>,
+        dc_st_r: Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()>,
+        id_dc: ExternalId,
+        id_std: ExternalId,
+        id_cs: ExternalId,
+        id_ns: ExternalId,
+        id_dcs: ExternalId,
         id_is: ExternalId,
         id_il: ExternalId,
         id_el: ExternalId,
@@ -9108,15 +9699,39 @@ mod dev2 {
             let sink = sim.add_named("dev2_s5_sink", LsqV2UvmSinkCL::construct());
             {
                 let mut p = sub.parent.borrow_mut();
-                bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+                bind(
+                    &mut p.ext_scalar_resp,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_scalar_ref(),
+                );
                 bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
                 bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
                 bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-                bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-                bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-                bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-                bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-                bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+                bind(
+                    &mut p.ext_dcache_load_pa,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_load_pa_ref(),
+                );
+                bind(
+                    &mut p.ext_dcache_store_pa,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_store_pa_ref(),
+                );
+                bind(
+                    &mut p.ext_async_fault,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_afault_ref(),
+                );
+                bind(
+                    &mut p.ext_kill_rc,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_kill_rc_ref(),
+                );
+                bind(
+                    &mut p.ext_store_replay,
+                    &sink,
+                    LsqV2UvmSinkCL::recv_store_replay_ref(),
+                );
                 bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
             }
             let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> =
@@ -9127,18 +9742,33 @@ mod dev2 {
             let mut ex_sta: Caller<ScalarExecStoreAddrReq, ()> = Caller::unbound();
             let mut dtlb_r: Caller<DtlbTranslateResult, ()> = Caller::unbound();
             let mut walk_done: Caller<usize, bool> = Caller::unbound();
+            let mut dc_r: Caller<LoadPaResp, ()> = Caller::unbound();
+            let mut std_: Caller<ExecStoreDataReq, ()> = Caller::unbound();
+            let mut commit_st: Caller<ParentCommitStoresReq, ()> = Caller::unbound();
+            let mut non_spec: Caller<(usize, u32), ()> = Caller::unbound();
+            let mut dc_st_r: Caller<nova::cl::lsq_v2::psq::PsqDcacheRespIn, ()> = Caller::unbound();
             bind(&mut ins_st, &sub.parent, Par::insert_store_ref());
             bind(&mut ins_ld, &sub.parent, Par::insert_load_ref());
             bind(&mut ex_ld, &sub.parent, Par::execute_load_ref());
             bind(&mut ex_sta, &sub.parent, Par::execute_store_addr_ref());
             bind(&mut dtlb_r, &sub.parent, Par::dtlb_result_ref());
             bind(&mut walk_done, &sub.parent, Par::tlb_walk_done_ref());
+            bind(&mut dc_r, &sub.parent, Par::dcache_load_resp_ref());
+            bind(&mut std_, &sub.parent, Par::execute_store_data_ref());
+            bind(&mut commit_st, &sub.parent, Par::commit_stores_ref());
+            bind(&mut non_spec, &sub.parent, Par::non_spec_inst_ready_ref());
+            bind(&mut dc_st_r, &sub.parent, Par::dcache_store_resp_ref());
             let id_is = sim.declare_external(&ins_st);
             let id_il = sim.declare_external(&ins_ld);
             let id_el = sim.declare_external(&ex_ld);
             let id_es = sim.declare_external(&ex_sta);
             let id_mr = sim.declare_external(&dtlb_r);
             let id_wd = sim.declare_external(&walk_done);
+            let id_dc = sim.declare_external(&dc_r);
+            let id_std = sim.declare_external(&std_);
+            let id_cs = sim.declare_external(&commit_st);
+            let id_ns = sim.declare_external(&non_spec);
+            let id_dcs = sim.declare_external(&dc_st_r);
             sim.elaborate().expect("elaborate dev2 s5 subsystem");
             for _ in 0..4 {
                 sim.tick();
@@ -9153,6 +9783,16 @@ mod dev2 {
                 ex_sta,
                 dtlb_r,
                 walk_done,
+                dc_r,
+                std_,
+                commit_st,
+                non_spec,
+                dc_st_r,
+                id_dc,
+                id_std,
+                id_cs,
+                id_ns,
+                id_dcs,
                 id_is,
                 id_il,
                 id_el,
@@ -9221,6 +9861,93 @@ mod dev2 {
             self.sim.tick();
         }
 
+        fn insert_load_req(&mut self, req: ParentInsertLoadReq) -> ParentInsertLoadResp {
+            let mut r = ParentInsertLoadResp::default();
+            let (sim, ins_ld, id) = (&mut self.sim, &mut self.ins_ld, self.id_il);
+            sim.tick_parts(&mut [(id, &mut || r = ins_ld.call(req))]);
+            assert!(r.accepted, "insert_load_req rob {}", req.rob_idx);
+            self.sim.tick();
+            r
+        }
+        fn insert_store_req(&mut self, req: ParentInsertStoreReq) -> ParentInsertStoreResp {
+            let mut r = ParentInsertStoreResp::default();
+            let (sim, ins_st, id) = (&mut self.sim, &mut self.ins_st, self.id_is);
+            sim.tick_parts(&mut [(id, &mut || r = ins_st.call(req))]);
+            assert!(r.accepted, "insert_store_req rob {}", req.rob_idx);
+            self.sim.tick();
+            r
+        }
+        fn exec_load_req(&mut self, req: ScalarExecLoadReq) {
+            let (sim, ex_ld, id) = (&mut self.sim, &mut self.ex_ld, self.id_el);
+            sim.tick_parts(&mut [(id, &mut || ex_ld.call(req))]);
+        }
+        fn exec_sta_req(&mut self, req: ScalarExecStoreAddrReq) {
+            let (sim, ex_sta, id) = (&mut self.sim, &mut self.ex_sta, self.id_es);
+            sim.tick_parts(&mut [(id, &mut || ex_sta.call(req))]);
+        }
+        fn exec_std_req(&mut self, req: ExecStoreDataReq) {
+            let (sim, std_, id) = (&mut self.sim, &mut self.std_, self.id_std);
+            sim.tick_parts(&mut [(id, &mut || std_.call(req))]);
+        }
+        fn answer_type(&mut self, req: DtlbTranslateReq, memory_type: u8, paddr: u64) {
+            let (sim, dtlb_r, id) = (&mut self.sim, &mut self.dtlb_r, self.id_mr);
+            sim.tick_parts(&mut [(id, &mut || {
+                dtlb_r.call(DtlbTranslateResult {
+                    tag: req.tag,
+                    is_sq: req.is_sq,
+                    tlb_hint: req.tlb_hint,
+                    paddr,
+                    fault: FAULT_NONE,
+                    l1_hit: false,
+                    l1_data: 0,
+                    memory_type,
+                })
+            })]);
+            self.sim.tick();
+        }
+        fn answer_dc(&mut self, req: LoadPaReq, data: [u8; 16]) {
+            let (sim, dc_r, id) = (&mut self.sim, &mut self.dc_r, self.id_dc);
+            sim.tick_parts(&mut [(id, &mut || {
+                let mut beat = CFLOW_BEAT_EMPTY;
+                beat.data = data;
+                dc_r.call(LoadPaResp {
+                    valid: true,
+                    idx: req.idx,
+                    is_frag1: req.is_frag1,
+                    beat,
+                    fault: 0,
+                    cflow_hint: req.cflow_hint,
+                    exok: false,
+                })
+            })]);
+            self.sim.tick();
+        }
+        fn scalar_resps(&self) -> Vec<ParentScalarRespOut> {
+            let s = self.sink.borrow();
+            (0..s.scalar_cnt).map(|i| s.scalar_resps[i]).collect()
+        }
+        fn load_pa_reqs(&self) -> Vec<LoadPaReq> {
+            let s = self.sink.borrow();
+            (0..s.load_pa_cnt).map(|i| s.load_pa_reqs[i]).collect()
+        }
+        fn wait_mmu(&mut self, n: usize) -> Vec<DtlbTranslateReq> {
+            for _ in 0..40 {
+                if self.mmu_reqs().len() >= n {
+                    break;
+                }
+                self.sim.tick();
+            }
+            self.mmu_reqs()
+        }
+        fn wait_scalar(&mut self, rob: u32) -> Option<ParentScalarRespOut> {
+            for _ in 0..80 {
+                if let Some(r) = self.scalar_resps().into_iter().find(|r| r.rob_idx == rob) {
+                    return Some(r);
+                }
+                self.sim.tick();
+            }
+            self.scalar_resps().into_iter().find(|r| r.rob_idx == rob)
+        }
         fn walk_done(&mut self) -> bool {
             let mut out = false;
             let (sim, walk_done, id) = (&mut self.sim, &mut self.walk_done, self.id_wd);
@@ -9715,6 +10442,9 @@ mod dev2 {
         let st = out.get();
         assert!(st.accepted, "AMO store insert rejected");
         env.service(2);
+        // STD capture first: the load half waits C_ST for
+        // amo_std_done (DEV2-S6).
+        env.sta_std(5, st);
         // Execute the load half as AMO half.
         let caller = env.ex_ld.1.clone();
         env.tick(vec![(
@@ -9755,8 +10485,7 @@ mod dev2 {
             0,
             "VLQ dequeued AMO load half before W38"
         );
-        // Store half executes, commits, drains, frees.
-        env.sta_std(5, st);
+        // Store half commits, drains, frees.
         env.non_spec(5);
         env.commit_store(5);
         let mut freed = false;
@@ -9956,7 +10685,11 @@ mod dev2 {
             positions[0] = 2;
             let (sim, can_wb, id) = (&mut env.sim, &mut env.can_wb, env.id_can_wb);
             sim.tick_parts(&mut [(id, &mut || {
-                can_wb.call(PsqSetCanWbReq { tid: 0, len: 1, positions })
+                can_wb.call(PsqSetCanWbReq {
+                    tid: 0,
+                    len: 1,
+                    positions,
+                })
             })]);
         }
         for _ in 0..4 {
@@ -9997,10 +10730,26 @@ mod dev2 {
         let sink = sim.add_named("dev2_s4_vsq_sink", Dev2VsqSinkCL::construct());
         {
             let mut v = vsq.borrow_mut();
-            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
-            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
-            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
-            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
+            bind(
+                &mut v.out_set_can_wb,
+                &sink,
+                Dev2VsqSinkCL::recv_can_wb_ref(),
+            );
+            bind(
+                &mut v.out_redirect_clean,
+                &sink,
+                Dev2VsqSinkCL::recv_redirect_ref(),
+            );
+            bind(
+                &mut v.out_free_notify,
+                &sink,
+                Dev2VsqSinkCL::recv_free_ref(),
+            );
+            bind(
+                &mut v.out_consumed_heads,
+                &sink,
+                Dev2VsqSinkCL::recv_consumed_ref(),
+            );
         }
         let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
         let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -10025,7 +10774,11 @@ mod dev2 {
         items[1].rob_idx = 10;
         items[1].ns_ls_elem = 1;
         sim.tick_parts(&mut [(id_enq, &mut || {
-            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 2, items });
+            let _ = enq.call(VsqEnqAllocReq {
+                tid: 0,
+                len: 2,
+                items,
+            });
         })]);
         sim.tick();
         // Same cycle: set_executed pos0 + retire walk head
@@ -10049,7 +10802,11 @@ mod dev2 {
         };
         sim.tick_parts(&mut [
             (id_exec, &mut || {
-                exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: exec_items })
+                exec.call(VsqSetExecutedReq {
+                    tid: 0,
+                    len: 1,
+                    items: exec_items,
+                })
             }),
             (id_retire, &mut || retire.call(walk)),
         ]);
@@ -10080,7 +10837,11 @@ mod dev2 {
         exec_items[0].tid = 0;
         exec_items[0].pos = 1;
         sim.tick_parts(&mut [(id_exec, &mut || {
-            exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: exec_items })
+            exec.call(VsqSetExecutedReq {
+                tid: 0,
+                len: 1,
+                items: exec_items,
+            })
         })]);
         sim.tick();
         assert!(
@@ -10100,17 +10861,45 @@ mod dev2 {
         let sink = sim.add_named("dev2_s4_2t_sink", LsqV2UvmSinkCL::construct());
         {
             let mut p = sub.parent.borrow_mut();
-            bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(
+                &mut p.ext_scalar_resp,
+                &sink,
+                LsqV2UvmSinkCL::recv_scalar_ref(),
+            );
             bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
             bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
             bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
-            bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
-            bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
-            bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
-            bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
-            bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(
+                &mut p.ext_dcache_load_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_load_pa_ref(),
+            );
+            bind(
+                &mut p.ext_dcache_store_pa,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_pa_ref(),
+            );
+            bind(
+                &mut p.ext_async_fault,
+                &sink,
+                LsqV2UvmSinkCL::recv_afault_ref(),
+            );
+            bind(
+                &mut p.ext_kill_rc,
+                &sink,
+                LsqV2UvmSinkCL::recv_kill_rc_ref(),
+            );
+            bind(
+                &mut p.ext_store_replay,
+                &sink,
+                LsqV2UvmSinkCL::recv_store_replay_ref(),
+            );
             bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
-            bind(&mut p.ext_sbuf_empty, &sink, LsqV2UvmSinkCL::sbuf_empty_query_ref());
+            bind(
+                &mut p.ext_sbuf_empty,
+                &sink,
+                LsqV2UvmSinkCL::sbuf_empty_query_ref(),
+            );
         }
         let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
         let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
@@ -10181,5 +10970,850 @@ mod dev2 {
         assert!(sub.vlq.borrow().entries[60].allocated, "tid1 VLQ entry");
         assert!(sub.vsq.borrow().entries[0].allocated, "tid0 VSQ entry");
         assert!(sub.vsq.borrow().entries[64].allocated, "tid1 VSQ entry");
+    }
+
+    // ---- DEV2-S6 load ordering / page-cross / aq-rl load
+    // half / carry-out (Grill 2 + Grill 3 human-ruled;
+    // LU-3/5/9/10/15/16/18, SS-2 semi-auto). Bins:
+    // page-cross arms {device-head fault, NC split,
+    // cacheable split, tail-type mismatch, NC/device
+    // in-page no-split}, C_AQ park/wake, C_ST drain+STD,
+    // C_SO park, C_MA strict frontier, carry-out hi fault,
+    // NC-AMO cause paths, AMO.W sign-extension, park
+    // refresh {FWD requery, PA retry}, amo capture park.
+    // Illegal bins: tail request after device head fault,
+    // younger PA before aq wake, wrapped hi completion.
+
+    fn s6_insert_load(env: &mut S5Env, rob: u32, size: u8) -> ParentInsertLoadResp {
+        env.insert_load_req(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(1000 + rob as u64),
+            pc: 0x8000_1000 + 4 * rob as u64,
+            rob_idx: rob,
+            sre_id: rob,
+            mem_size: size,
+            dest_phys_reg: 20 + rob as usize,
+            ..ParentInsertLoadReq::default()
+        })
+    }
+
+    fn s6_exec(env: &mut S5Env, rob: u32, ins: ParentInsertLoadResp, vaddr: u64, size: u8) {
+        env.exec_load_req(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: rob,
+            sre_id: rob,
+            pc: 0x8000_1000 + 4 * rob as u64,
+            lq_idx: ins.lq_idx,
+            lq_pos: ins.lq_pos,
+            vaddr,
+            size,
+            dest_phys_reg: 20 + rob as usize,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+    }
+
+    #[test]
+    fn dev2_s6_device_head_page_cross_faults_no_tail() {
+        use super::*;
+        // LoadUnit section 3.2 #6: a page-crossing scalar
+        // load whose head type is device faults at s1; no
+        // tail request, no PA read, never diverts.
+        let mut env = S5Env::new("dev2_s6_dev_head");
+        let ins = s6_insert_load(&mut env, 1, 8);
+        s6_exec(&mut env, 1, ins, 0x1FFC, 8);
+        let reqs = env.wait_mmu(1);
+        assert_eq!(reqs.len(), 1, "head translate request: {reqs:?}");
+        env.answer_type(reqs[0], MEM_TYPE_DEVICE_IO, 0x8000_1FFC);
+        let resp = env.wait_scalar(1).expect("device head fault response");
+        assert!(
+            resp.fault.fault_valid,
+            "device page-cross must fault: {resp:?}"
+        );
+        assert_eq!(resp.fault.fault_code, 5, "load access fault cause");
+        for _ in 0..6 {
+            env.sim.tick();
+        }
+        assert_eq!(
+            env.mmu_reqs().len(),
+            1,
+            "tail request after device head fault"
+        );
+        assert!(
+            env.load_pa_reqs().is_empty(),
+            "PA read on faulted device head"
+        );
+    }
+
+    #[test]
+    fn dev2_s6_nc_in_page_line_cross_no_split_and_page_cross_tail_type() {
+        use super::*;
+        // Section 3.1 #1(c): NC line-crossing inside one
+        // page stays one cflow. Section 3.2 #6: NC head
+        // page-crossing splits; a cacheable tail faults.
+        let mut env = S5Env::new("dev2_s6_nc_arms");
+        let ins = s6_insert_load(&mut env, 1, 8);
+        s6_exec(&mut env, 1, ins, 0x103C, 8);
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], nova::cl::types::MEM_TYPE_NC, 0x8000_103C);
+        for _ in 0..10 {
+            env.sim.tick();
+            if !env.load_pa_reqs().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            env.mmu_reqs().len(),
+            1,
+            "NC in-page crossing split into a tail"
+        );
+        let pa = env.load_pa_reqs();
+        assert_eq!(pa.len(), 1, "NC in-page PA reads: {pa:?}");
+        assert_eq!(pa[0].size, 8, "NC in-page cflow carries the full size");
+        let mut data = [0u8; 16];
+        data[12] = 0x11;
+        env.answer_dc(pa[0], data);
+        let resp = env.wait_scalar(1).expect("NC in-page completion");
+        assert!(!resp.fault.fault_valid, "NC in-page faulted: {resp:?}");
+
+        // NC head page-cross, cacheable tail: tail-type
+        // compare against state_split_head_type faults.
+        let mut env = S5Env::new("dev2_s6_nc_tail");
+        let ins = s6_insert_load(&mut env, 1, 8);
+        s6_exec(&mut env, 1, ins, 0x1FFC, 8);
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], nova::cl::types::MEM_TYPE_NC, 0x8000_1FFC);
+        let reqs = env.wait_mmu(2);
+        assert_eq!(reqs.len(), 2, "NC page-cross tail not injected: {reqs:?}");
+        let tail = *reqs.iter().find(|r| r.vaddr == 0x2000).expect("tail vaddr");
+        // Head half PA answer frees the lane for the tail.
+        for _ in 0..12 {
+            let pa = env.load_pa_reqs();
+            if !pa.is_empty() {
+                env.answer_dc(pa[0], [0x21; 16]);
+                break;
+            }
+            env.sim.tick();
+        }
+        env.answer_type(tail, MEM_TYPE_CACHEABLE, 0x8000_2000);
+        let resp = env.wait_scalar(1).expect("tail-type mismatch response");
+        assert!(
+            resp.fault.fault_valid,
+            "NC head + cacheable tail must fault"
+        );
+        assert_eq!(resp.fault.fault_code, 5);
+    }
+
+    #[test]
+    fn dev2_s6_top_of_space_split_hi_carry_out_fault_wrapped_mapped() {
+        use super::*;
+        // Grill 2: hi VA derives modulo 2^64; the carry-out
+        // latch forces a hi fault even when the wrapped page
+        // is mapped (answered cacheable here if asked).
+        let mut env = S5Env::new("dev2_s6_carry");
+        let ins = s6_insert_load(&mut env, 1, 8);
+        s6_exec(&mut env, 1, ins, 0xFFFF_FFFF_FFFF_FFFC, 8);
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], MEM_TYPE_CACHEABLE, 0x8000_0FFC);
+        // Answer a wrapped tail request if one is issued:
+        // mapped, so only the carry-out latch can fault it.
+        for _ in 0..12 {
+            let reqs = env.mmu_reqs();
+            if reqs.len() >= 2 {
+                env.answer_type(reqs[1], MEM_TYPE_CACHEABLE, 0x8000_1000);
+                break;
+            }
+            env.sim.tick();
+        }
+        // Head PA read may issue; answer it so the pair can
+        // settle on the hi fault.
+        for _ in 0..12 {
+            let pa = env.load_pa_reqs();
+            if !pa.is_empty() {
+                env.answer_dc(pa[0], [0x77; 16]);
+                break;
+            }
+            env.sim.tick();
+        }
+        let resp = env.wait_scalar(1).expect("carry-out hi fault response");
+        assert!(
+            resp.fault.fault_valid,
+            "wrapped hi fragment completed instead of carry-out fault: {resp:?}"
+        );
+        assert_eq!(resp.fault.fault_code, 5, "hi load access fault cause");
+    }
+
+    #[test]
+    fn dev2_s6_aq_younger_load_parks_c_aq_and_wakes() {
+        use super::*;
+        // Grill 3 load half: a younger load after an aq
+        // atomic parks in the LRQ with C_AQ (cause 11,
+        // LRQ section 3.2), block_ref = aq load-half
+        // lq_idx; no completion before ld_wb_ptr passes
+        // the ref (AMO completion + drain-free).
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let out = Rc::new(Cell::new(ParentInsertLoadResp::default()));
+        let o2 = out.clone();
+        let caller = env.ins_ld.1.clone();
+        env.tick(vec![(
+            env.ins_ld.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(1001),
+                    pc: 0x8000_3004,
+                    rob_idx: 1,
+                    sre_id: 1,
+                    mem_size: 8,
+                    dest_phys_reg: 21,
+                    is_atomic: true,
+                    is_acquire: true,
+                    ..ParentInsertLoadReq::default()
+                }));
+            }),
+        )]);
+        let amo_ld = out.get();
+        assert!(amo_ld.accepted);
+        let out = Rc::new(Cell::new(ParentInsertStoreResp::default()));
+        let o2 = out.clone();
+        let caller = env.ins_st.1.clone();
+        let pair = amo_ld.lq_idx;
+        env.tick(vec![(
+            env.ins_st.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(2001),
+                    pc: 0x8000_2004,
+                    rob_idx: 1,
+                    mem_size: 8,
+                    is_atomic: true,
+                    amo_op: 1,
+                    amo_pair_lq_idx: pair,
+                    ..ParentInsertStoreReq::default()
+                }));
+            }),
+        )]);
+        let amo_st = out.get();
+        assert!(amo_st.accepted);
+        let young = env.insert_load(2, false);
+        env.service(2);
+        // Younger load executes first: parks C_AQ.
+        env.exec_load(2, young, false, None);
+        env.service(16);
+        assert!(
+            !env.scalar_resp_seen(2),
+            "younger load completed before aq wake"
+        );
+        {
+            let lrq = env.sub.lrq.borrow();
+            let e = lrq
+                .entries
+                .iter()
+                .find(|e| e.allocated && e.uop.rob_idx == 2)
+                .expect("younger load not parked in LRQ");
+            assert_eq!(e.cause, 11, "C_AQ cause code (LRQ section 3.2)");
+            assert_eq!(e.block_ref, amo_ld.lq_idx, "C_AQ block_ref is aq lq_idx");
+        }
+        // AMO half: STD capture, execute, complete, drain.
+        env.sta_std(1, amo_st);
+        let caller = env.ex_ld.1.clone();
+        env.tick(vec![(
+            env.ex_ld.0,
+            Box::new(move || {
+                caller.call(ScalarExecLoadReq {
+                    valid: true,
+                    tid: 0,
+                    rob_idx: 1,
+                    sre_id: 1,
+                    pc: 0x8000_3004,
+                    lq_idx: amo_ld.lq_idx,
+                    lq_pos: amo_ld.lq_pos,
+                    vaddr: 0x6000,
+                    size: 8,
+                    dest_phys_reg: 21,
+                    is_amo_half: true,
+                    aq_class: true,
+                    ..SCALAR_EXEC_LOAD_EMPTY
+                });
+            }),
+        )]);
+        let mut amo_done = false;
+        for _ in 0..120 {
+            env.service_tick();
+            if env.scalar_resp_seen(1) {
+                amo_done = true;
+                break;
+            }
+        }
+        assert!(amo_done, "AMO half never completed");
+        env.non_spec(1);
+        env.commit_store(1);
+        let mut woke = false;
+        for _ in 0..240 {
+            env.service_tick();
+            if env.scalar_resp_seen(2) {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "younger load never woke from C_AQ after AMO drain");
+    }
+
+    #[test]
+    fn dev2_s6_aq_class_c_st_drain_and_amo_std_gate() {
+        use super::*;
+        // Section 3.3 #1: aq_class waits C_ST until the
+        // drain frontier passes sq_snap (strictly older
+        // stores drained).
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let st = env.insert_store(1);
+        let out = Rc::new(Cell::new(ParentInsertLoadResp::default()));
+        let o2 = out.clone();
+        let caller = env.ins_ld.1.clone();
+        env.tick(vec![(
+            env.ins_ld.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(1002),
+                    pc: 0x8000_3008,
+                    rob_idx: 2,
+                    sre_id: 2,
+                    mem_size: 8,
+                    dest_phys_reg: 22,
+                    is_acquire: true,
+                    ..ParentInsertLoadReq::default()
+                }));
+            }),
+        )]);
+        let aq = out.get();
+        assert!(aq.accepted);
+        env.service(2);
+        let caller = env.ex_ld.1.clone();
+        let snap = st.vsq_id + 1;
+        env.tick(vec![(
+            env.ex_ld.0,
+            Box::new(move || {
+                caller.call(ScalarExecLoadReq {
+                    valid: true,
+                    tid: 0,
+                    rob_idx: 2,
+                    sre_id: 2,
+                    pc: 0x8000_3008,
+                    lq_idx: aq.lq_idx,
+                    lq_pos: aq.lq_pos,
+                    sq_snap: snap,
+                    vaddr: 0x6200,
+                    size: 8,
+                    dest_phys_reg: 22,
+                    aq_class: true,
+                    ..SCALAR_EXEC_LOAD_EMPTY
+                });
+            }),
+        )]);
+        env.service(16);
+        assert!(!env.scalar_resp_seen(2), "aq load completed before drain");
+        {
+            let lrq = env.sub.lrq.borrow();
+            let e = lrq
+                .entries
+                .iter()
+                .find(|e| e.allocated && e.uop.rob_idx == 2)
+                .expect("aq load not parked in LRQ");
+            assert_eq!(e.cause, nova::cl::lsq_v2::lrq::C_ST, "C_ST park cause");
+        }
+        env.sta_std(1, st);
+        env.non_spec(1);
+        env.commit_store(1);
+        let mut woke = false;
+        for _ in 0..240 {
+            env.service_tick();
+            if env.scalar_resp_seen(2) {
+                woke = true;
+                break;
+            }
+        }
+        assert!(woke, "aq load never woke from C_ST after drain");
+    }
+
+    #[test]
+    fn dev2_s6_nc_amo_cause_7_both_tlb_paths_and_amo_w_sext() {
+        use super::*;
+        // NC AMO faults Store/AMO Access Fault cause 7
+        // (section 3.9) whether the translate result lands
+        // in s1 or while the pass is held in s0.
+        for held_s0 in [false, true] {
+            let mut env = S5Env::new(if held_s0 {
+                "dev2_s6_ncamo_s0"
+            } else {
+                "dev2_s6_ncamo_s1"
+            });
+            let ins = env.insert_load_req(ParentInsertLoadReq {
+                tid: 0,
+                seqnum: ProbeVal::new(1001),
+                pc: 0x8000_1004,
+                rob_idx: 1,
+                sre_id: 1,
+                mem_size: 8,
+                dest_phys_reg: 21,
+                is_atomic: true,
+                ..ParentInsertLoadReq::default()
+            });
+            env.exec_load_req(ScalarExecLoadReq {
+                valid: true,
+                tid: 0,
+                rob_idx: 1,
+                sre_id: 1,
+                pc: 0x8000_1004,
+                lq_idx: ins.lq_idx,
+                lq_pos: ins.lq_pos,
+                vaddr: 0x3000,
+                size: 8,
+                dest_phys_reg: 21,
+                is_amo_half: true,
+                aq_class: true,
+                ..SCALAR_EXEC_LOAD_EMPTY
+            });
+            let reqs = env.wait_mmu(1);
+            if !held_s0 {
+                for _ in 0..3 {
+                    env.sim.tick();
+                }
+            }
+            env.answer_type(reqs[0], nova::cl::types::MEM_TYPE_NC, 0x8000_3000);
+            let resp = env.wait_scalar(1).expect("NC AMO fault response");
+            assert!(
+                resp.fault.fault_valid,
+                "NC AMO must fault (held_s0={held_s0})"
+            );
+            assert_eq!(resp.fault.fault_code, 7, "NC AMO cause (held_s0={held_s0})");
+        }
+        // AMO.W rd sign-extension (SS-2): old word
+        // 0x8000_0001 returns sign-extended.
+        let mut env = S5Env::new("dev2_s6_amo_w");
+        let amo_ld = env.insert_load_req(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(1001),
+            pc: 0x8000_1004,
+            rob_idx: 1,
+            sre_id: 1,
+            mem_size: 4,
+            dest_phys_reg: 21,
+            is_atomic: true,
+            ..ParentInsertLoadReq::default()
+        });
+        let amo_st = env.insert_store_req(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(2001),
+            pc: 0x8000_1004,
+            rob_idx: 1,
+            mem_size: 4,
+            is_atomic: true,
+            amo_op: 1,
+            amo_pair_lq_idx: amo_ld.lq_idx,
+            ..ParentInsertStoreReq::default()
+        });
+        env.exec_sta_req(ScalarExecStoreAddrReq {
+            valid: true,
+            tid: 0,
+            vsq_id: amo_st.vsq_id,
+            vsq_pos: amo_st.vsq_pos,
+            vaddr: 0x3000,
+            size: 4,
+            rob_idx: 1,
+            pc: 0x8000_1004,
+            ..SCALAR_EXEC_STORE_ADDR_EMPTY
+        });
+        env.exec_std_req(ExecStoreDataReq {
+            valid: true,
+            tid: 0,
+            vsq_id: amo_st.vsq_id,
+            vsq_pos: amo_st.vsq_pos,
+            scalar_data: 1,
+            ..EXEC_STORE_DATA_EMPTY
+        });
+        env.exec_load_req(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 1,
+            sre_id: 1,
+            pc: 0x8000_1004,
+            lq_idx: amo_ld.lq_idx,
+            lq_pos: amo_ld.lq_pos,
+            vaddr: 0x3000,
+            size: 4,
+            dest_phys_reg: 21,
+            is_amo_half: true,
+            aq_class: true,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+        let reqs = env.wait_mmu(2);
+        let ld_req = *reqs.iter().find(|r| !r.is_sq).expect("AMO load translate");
+        env.answer_type(ld_req, MEM_TYPE_CACHEABLE, 0x8000_3000);
+        let mut pa = Vec::new();
+        for _ in 0..20 {
+            pa = env.load_pa_reqs();
+            if !pa.is_empty() {
+                break;
+            }
+            env.sim.tick();
+        }
+        assert_eq!(pa.len(), 1, "AMO.W PA read: {pa:?}");
+        let mut data = [0u8; 16];
+        data[0] = 0x01;
+        data[3] = 0x80;
+        env.answer_dc(pa[0], data);
+        let resp = env.wait_scalar(1).expect("AMO.W completion");
+        assert_eq!(resp.data, 0xFFFF_FFFF_8000_0001, "AMO.W rd sign-extension");
+    }
+
+    #[test]
+    fn dev2_s6_park_refresh_fwd_requery_and_pa_retry() {
+        use super::*;
+        // Section 3.5: a parked cacheable pass re-executes
+        // s2 each cycle: fresh forward_query, RAR requery,
+        // PA-read attempt until accepted. PA sink not ready
+        // first; the request must re-present, not vanish.
+        let mut env = S5Env::new("dev2_s6_park");
+        env.sink.borrow_mut().load_pa_ready = false;
+        let ins = s6_insert_load(&mut env, 1, 8);
+        s6_exec(&mut env, 1, ins, 0x4000, 8);
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], MEM_TYPE_CACHEABLE, 0x8000_4000);
+        for _ in 0..20 {
+            env.sim.tick();
+        }
+        assert!(
+            env.scalar_resps().is_empty(),
+            "parked load completed without PA acceptance"
+        );
+        let fwd_q = env.sub.parent.borrow().paired_acct.fwd_queries;
+        assert!(
+            fwd_q >= 2,
+            "parked pass issued no fresh forward_query (count {fwd_q})"
+        );
+        env.sink.borrow_mut().load_pa_ready = true;
+        let mut pa = Vec::new();
+        for _ in 0..20 {
+            pa = env.load_pa_reqs();
+            if !pa.is_empty() {
+                break;
+            }
+            env.sim.tick();
+        }
+        assert_eq!(pa.len(), 1, "PA read not retried after park wake: {pa:?}");
+        env.answer_dc(pa[0], [0x44; 16]);
+        let resp = env
+            .wait_scalar(1)
+            .expect("parked load completion after PA retry");
+        assert!(!resp.fault.fault_valid);
+    }
+
+    #[test]
+    fn dev2_s6_c_so_parks_lr_q_and_ss_dep_strict_frontier() {
+        use super::*;
+        // C_SO waits park in the LRQ (no pipeline stall);
+        // strict ss_dep block_ref is sq_snap (section 3.3).
+        let mut env = S5Env::new("dev2_s6_c_so");
+        let so = env.insert_load_req(ParentInsertLoadReq {
+            tid: 0,
+            seqnum: ProbeVal::new(1005),
+            pc: 0x8000_1014,
+            rob_idx: 5,
+            sre_id: 5,
+            mem_size: 8,
+            dest_phys_reg: 25,
+            strictly_ordered: true,
+            ..ParentInsertLoadReq::default()
+        });
+        env.exec_load_req(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 5,
+            sre_id: 5,
+            pc: 0x8000_1014,
+            lq_idx: so.lq_idx,
+            lq_pos: so.lq_pos,
+            vaddr: 0x4000,
+            size: 8,
+            dest_phys_reg: 25,
+            strictly_ordered: true,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], MEM_TYPE_CACHEABLE, 0x8000_4000);
+        for _ in 0..16 {
+            env.sim.tick();
+        }
+        assert!(
+            env.load_pa_reqs().is_empty(),
+            "C_SO load PA before ROB head"
+        );
+        {
+            let lrq = env.sub.lrq.borrow();
+            let e = lrq
+                .entries
+                .iter()
+                .find(|e| e.allocated && e.uop.rob_idx == 5)
+                .expect("C_SO load not parked in LRQ (pipeline stall form)");
+            assert_eq!(e.cause, nova::cl::lsq_v2::lrq::C_SO, "C_SO park cause");
+        }
+        let (sim, ns, id) = (&mut env.sim, &mut env.non_spec, env.id_ns);
+        sim.tick_parts(&mut [(id, &mut || ns.call((0usize, 5u32)))]);
+        let mut mmu_done = env.mmu_reqs().len();
+        let mut pa_done = 0usize;
+        for _ in 0..160 {
+            if env.scalar_resps().iter().any(|r| r.rob_idx == 5) {
+                break;
+            }
+            let reqs = env.mmu_reqs();
+            if mmu_done < reqs.len() {
+                let r = reqs[mmu_done];
+                mmu_done += 1;
+                env.answer_type(r, MEM_TYPE_CACHEABLE, 0x8000_0000 | (r.vaddr & 0xFFFF));
+                continue;
+            }
+            let pa = env.load_pa_reqs();
+            if pa_done < pa.len() {
+                let r = pa[pa_done];
+                pa_done += 1;
+                env.answer_dc(r, [0x55; 16]);
+                continue;
+            }
+            env.sim.tick();
+        }
+        assert!(
+            env.scalar_resps().iter().any(|r| r.rob_idx == 5),
+            "C_SO load never woke at ROB head"
+        );
+
+        // Strict ss_dep: block_ref = sq_snap, not the
+        // predicted store id.
+        let mut env = S5Env::new("dev2_s6_ss_strict");
+        let _st = env.insert_store_req(ParentInsertStoreReq {
+            tid: 0,
+            seqnum: ProbeVal::new(2001),
+            pc: 0x8000_2004,
+            rob_idx: 1,
+            mem_size: 8,
+            ..ParentInsertStoreReq::default()
+        });
+        let ins = s6_insert_load(&mut env, 1, 8);
+        env.exec_load_req(ScalarExecLoadReq {
+            valid: true,
+            tid: 0,
+            rob_idx: 1,
+            sre_id: 1,
+            pc: 0x8000_1004,
+            lq_idx: ins.lq_idx,
+            lq_pos: ins.lq_pos,
+            sq_snap: 1,
+            vaddr: 0x4000,
+            size: 8,
+            dest_phys_reg: 21,
+            ss_dep_valid: true,
+            ss_dep_sq_idx: 0,
+            ss_dep_strict: true,
+            ..SCALAR_EXEC_LOAD_EMPTY
+        });
+        let reqs = env.wait_mmu(1);
+        env.answer_type(reqs[0], MEM_TYPE_CACHEABLE, 0x8000_4000);
+        for _ in 0..16 {
+            env.sim.tick();
+        }
+        let lrq = env.sub.lrq.borrow();
+        let e = lrq
+            .entries
+            .iter()
+            .find(|e| e.allocated && e.uop.rob_idx == 1)
+            .expect("strict ss_dep load not parked");
+        assert_eq!(e.cause, nova::cl::lsq_v2::lrq::C_MA, "C_MA park cause");
+        assert_eq!(e.block_ref, 1, "strict block_ref is sq_snap");
+    }
+
+    #[test]
+    fn dev2_s6_nc_amo_cause_7_s0_held_result_path() {
+        use super::*;
+        // Direct LoadUnit seam: translate result lands
+        // while the pass is held in s0 (no ack yet). Cause
+        // must still be 7, not the load-access 5.
+        let mut sim = Sim::new();
+        let lu = sim.add_named("dev2_s6_lu", LoadUnitCL::<1>::construct(7));
+        let mut ex: Caller<ScalarExecLoadReq, ()> = Caller::unbound();
+        let mut tlb: Caller<DtlbTranslateResult, ()> = Caller::unbound();
+        let mut ack: Caller<usize, ()> = Caller::unbound();
+        let mut s3r: Caller<usize, nova::cl::lsq_v2::load_unit::LoadLaneS3Out> = Caller::unbound();
+        bind(&mut ex, &lu, LoadUnitCL::<1>::execute_load_ref());
+        bind(&mut tlb, &lu, LoadUnitCL::<1>::deliver_tlb_result_ref());
+        bind(&mut ack, &lu, LoadUnitCL::<1>::ack_s0_translate_ref());
+        bind(&mut s3r, &lu, LoadUnitCL::<1>::read_s3_out_ref());
+        let id_ex = sim.declare_external(&ex);
+        let id_tlb = sim.declare_external(&tlb);
+        let id_ack = sim.declare_external(&ack);
+        let id_s3 = sim.declare_external(&s3r);
+        sim.elaborate().expect("elaborate s6 lu");
+        sim.tick_parts(&mut [(id_ex, &mut || {
+            ex.call(ScalarExecLoadReq {
+                valid: true,
+                tid: 0,
+                rob_idx: 1,
+                lq_idx: 0,
+                vaddr: 0x3000,
+                size: 8,
+                is_amo_half: true,
+                aq_class: true,
+                ..SCALAR_EXEC_LOAD_EMPTY
+            })
+        })]);
+        sim.tick();
+        // Ack and result land in the same commit: the s0
+        // advance arm consumes the result while held in s0.
+        sim.tick_parts(&mut [
+            (id_ack, &mut || ack.call(0usize)),
+            (id_tlb, &mut || {
+                tlb.call(DtlbTranslateResult {
+                    tag: 0,
+                    is_sq: false,
+                    tlb_hint: 0,
+                    paddr: 0x8000_3000,
+                    fault: FAULT_NONE,
+                    l1_hit: false,
+                    l1_data: 0,
+                    memory_type: nova::cl::types::MEM_TYPE_NC,
+                })
+            }),
+        ]);
+        let mut fault_code = None;
+        for _ in 0..16 {
+            sim.tick();
+            let out = lu.borrow().s3_out[0];
+            if out.valid && out.completed && out.fault.fault_valid {
+                fault_code = Some(out.fault.fault_code);
+                break;
+            }
+        }
+        let _ = (s3r, id_s3);
+        assert_eq!(fault_code, Some(7), "NC AMO s0-held cause must be 7");
+    }
+
+    #[test]
+    fn dev2_s6_amo_capture_park_form_holds_data_valid() {
+        use super::*;
+        // PSQ section 3.2 two-write discipline: STD capture
+        // (amo_is_capture) on the park form records the
+        // capture state; dataValid stays held off.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0)]);
+        let nacked = env.tick_wd(&[PsqWriteDataReq {
+            tid: 0,
+            form: WD_FORM_PARK,
+            entry_or_vsq: 0,
+            vsq_id: 0,
+            vsq_pos: 0,
+            alloc_gen: 0,
+            byte_lanes: 0x00FF,
+            data: [0x5A; 16],
+            sc_outcome: 0,
+            amo_is_capture: true,
+            cbo_zero: false,
+        }])[0];
+        assert!(!nacked, "capture park nacked");
+        env.sim.tick();
+        let psq = env.psq.borrow();
+        let e = psq
+            .entries
+            .iter()
+            .find(|e| e.allocated && e.data_only)
+            .expect("capture park entry");
+        assert_ne!(
+            e.amo_state,
+            nova::cl::lsq_v2::psq::AMO_STATE_NONE,
+            "amo_is_capture park did not record capture state"
+        );
+        assert!(!e.data_valid, "capture park raised data_valid");
+    }
+
+    #[test]
+    fn dev2_s6_generation_gate_registered_ready_holds_vec_cflows() {
+        use super::*;
+        use nova::cl::lsq_v2::load_unit::{LoadGateTick, VecExecLoadReq, VEC_EXEC_LOAD_EMPTY};
+        // Section 3.1a #3: the per-uop ordering gate holds
+        // the whole cflow generation; the ready bit is
+        // registered, so generation starts the cycle after
+        // the verdict registers, not combinationally.
+        let mut sim = Sim::new();
+        let lu = sim.add_named("dev2_s6_gen", LoadUnitCL::<1>::construct(7));
+        let mut exv: Caller<VecExecLoadReq, ()> = Caller::unbound();
+        let mut tick_c: Caller<LoadGateTick<1>, ()> = Caller::unbound();
+        bind(&mut exv, &lu, LoadUnitCL::<1>::execute_vec_load_ref());
+        bind(&mut tick_c, &lu, LoadUnitCL::<1>::deliver_gate_tick_ref());
+        let id_exv = sim.declare_external(&exv);
+        let id_tick = sim.declare_external(&tick_c);
+        sim.elaborate().expect("elaborate s6 gen");
+        // aq_ref 5, ld_wb_ptr 0: gate blocked.
+        sim.tick_parts(&mut [(id_tick, &mut || {
+            tick_c.call(LoadGateTick {
+                drain: [0],
+                st_addr_ready: [0],
+                ld_wb_ptr: [0],
+                rob_head: [0],
+                rob_head_valid: [false],
+                vsq_id_w: 9,
+                lq_id_w: 9,
+            })
+        })]);
+        sim.tick_parts(&mut [(id_exv, &mut || {
+            exv.call(VecExecLoadReq {
+                valid: true,
+                tid: 0,
+                rob_idx: 2,
+                base_vaddr: 0x4000,
+                vma_mask: 0xFFFF,
+                lq_idx: 6,
+                lq_pos: 6,
+                pc: 0x8000_1008,
+                vec_mode: 0,
+                sew: 3,
+                eew: 64,
+                nf: 1,
+                vl: 2,
+                aq_ref_valid: true,
+                aq_ref_lq_idx: 5,
+                ..VEC_EXEC_LOAD_EMPTY
+            })
+        })]);
+        for _ in 0..6 {
+            sim.tick();
+            assert!(
+                !lu.borrow().s0_l[0].valid,
+                "vec cflow generated while ordering gate blocked"
+            );
+            assert!(!lu.borrow().vec_gate_ready, "ready bit set while blocked");
+        }
+        // ld_wb passes the ref: verdict registers first,
+        // generation follows.
+        sim.tick_parts(&mut [(id_tick, &mut || {
+            tick_c.call(LoadGateTick {
+                drain: [0],
+                st_addr_ready: [0],
+                ld_wb_ptr: [6],
+                rob_head: [0],
+                rob_head_valid: [false],
+                vsq_id_w: 9,
+                lq_id_w: 9,
+            })
+        })]);
+        let mut generated = false;
+        for _ in 0..6 {
+            sim.tick();
+            if lu.borrow().s0_l[0].valid {
+                generated = true;
+                break;
+            }
+        }
+        assert!(generated, "vec cflow never generated after gate cleared");
     }
 }

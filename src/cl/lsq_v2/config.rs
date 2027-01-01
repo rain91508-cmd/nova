@@ -36,12 +36,22 @@ pub const P0_SLOTS: usize = STORE_ADDR_PORTS + VSTORE_ADDR_PORTS + DEFERRED_FIRE
 pub const DEPENDENT_BROADCAST_WIDTH: usize = P0_SLOTS; // 4
 pub const DTLB_PORTS: usize = LOAD_PORTS + STORE_ADDR_PORTS + VSTORE_ADDR_PORTS + 1; // 7
 /// Block §2 `ROBIdxW`: not owned by the LSQ spec set; the core
-/// configuration states it. The ROB publishes the extended
-/// `ROBIdxW + 2` key (2-bit `rob_gen` over the `rob_idx` field,
-/// the core `RobTag` pack), and every LSQ `rob_idx` compare
-/// runs sign-of-subtraction at `ROB_ID_W`.
-pub const ROB_IDX_W: usize = 10;
+/// configuration states it. It is the ROB slot-ring index
+/// width, so the extended `ROBIdxW + 2` key (2-bit `rob_gen`
+/// over the `rob_idx` field) is a contiguous age key:
+/// consecutive ROB allocations carry consecutive keys, also
+/// across the slot-ring wrap where `rob_gen` increments
+/// (Block §0 age-key law, VectorLSQ §2 sibling range
+/// identity `rob_idx == base + uop_idx`). A wider field
+/// makes the pack sparse at the wrap and breaks that
+/// identity. Every LSQ `rob_idx` compare runs
+/// sign-of-subtraction at `ROB_ID_W`.
+pub const ROB_IDX_W: usize = ceil_log2(crate::cl::params::ROB_ENTRIES_INTEGRATED);
 pub const ROB_ID_W: u32 = (ROB_IDX_W + 2) as u32;
+const _: () = assert!(
+    crate::cl::params::ROB_ENTRIES_INTEGRATED.is_power_of_two(),
+    "ROB slot ring must be a power of two for the extended age key"
+);
 pub const REISSUE_PREEMPT_BOUND: usize = 4;
 pub const FREE_WIDTH: usize = 4;
 pub const TLB_TXN_N: usize = 4;
