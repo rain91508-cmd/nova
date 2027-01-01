@@ -5,12 +5,11 @@
 //! coalesce stage, `s0_loss_streak` preemption bound, persistent `state_early_fired`
 //! dedupe records, split-load partial RF write state, and LR/AMO completion hooks.
 
-use crate::cl::lsq_v2::config::{
-    LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB,
-};
+use crate::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB};
 use crate::cl::lsq_v2::lrq::{
-    LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_DM, C_FF, C_MA, C_RAR, C_RAW,
-    C_SMF, C_TM, LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
+    LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_AQ, C_DM, C_FF, C_MA, C_RAR,
+    C_RAW, C_SMF, C_SO, C_ST, C_TM, LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY,
+    LRQ_UOP_INFO_EMPTY,
 };
 
 const LRQ_HINT_BIT: usize = 1usize << 12;
@@ -18,8 +17,12 @@ use crate::cl::lsq_v2::psq::{
     PsqForwardResp, PsqFwdQueryItem, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT,
     FWD_OUT_INCOMPLETE, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_FWD_RESP_EMPTY,
 };
-use crate::cl::lsq_v2::rar::{RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_QUERY_ITEM_EMPTY, RAR_RESP_EMPTY};
-use crate::cl::lsq_v2::raw::{RawRegItem, RawResp, RAW_ALLOC_NONE, RAW_REG_ITEM_EMPTY, RAW_RESP_EMPTY};
+use crate::cl::lsq_v2::rar::{
+    RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_QUERY_ITEM_EMPTY, RAR_RESP_EMPTY,
+};
+use crate::cl::lsq_v2::raw::{
+    RawRegItem, RawResp, RAW_ALLOC_NONE, RAW_REG_ITEM_EMPTY, RAW_RESP_EMPTY,
+};
 use crate::cl::lsq_v2::types::{
     self, BankByteEntry, CflowBeat, DtlbTranslateReq, DtlbTranslateResult,
     ASYNC_FAULT_DEVICE_LOAD, ASYNC_FAULT_NC_LR_UNSUPPORTED, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
@@ -94,11 +97,21 @@ pub struct ScalarExecLoadReq {
     pub is_amo_half: bool,
     pub strictly_ordered: bool,
     pub aq_class: bool,
+    /// Youngest older aq load-half lq_idx (Grill 3):
+    /// dispatch-latched by Parent, C_AQ park reference.
+    pub aq_ref_valid: bool,
+    pub aq_ref_lq_idx: u32,
     pub force_virt: bool,
     pub load_execute: bool,
     pub ss_dep_valid: bool,
     pub ss_dep_sq_idx: u32,
     pub ss_dep_strict: bool,
+    /// VSQ liveness of the ss_dep target at dispatch
+    /// stamp; a stale non-strict target clears C_MA.
+    pub ss_dep_live: bool,
+    /// AMO pair identity + STD mark for the C_ST gate.
+    pub amo_sq_phys_idx: u32,
+    pub amo_std_done: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
 }
@@ -120,11 +133,16 @@ pub const SCALAR_EXEC_LOAD_EMPTY: ScalarExecLoadReq = ScalarExecLoadReq {
     is_amo_half: false,
     strictly_ordered: false,
     aq_class: false,
+    aq_ref_valid: false,
+    aq_ref_lq_idx: 0,
     force_virt: false,
     load_execute: false,
     ss_dep_valid: false,
     ss_dep_sq_idx: 0,
     ss_dep_strict: false,
+    ss_dep_live: true,
+    amo_sq_phys_idx: 0,
+    amo_std_done: false,
     cluster_id: 0,
     iq_local_id: 0,
 };
@@ -158,6 +176,16 @@ pub struct VecExecLoadReq {
     pub chunk_idx: u8,
     pub ordered: bool,
     pub idx_eew: u8,
+    /// Per-uop ordering marks from the Parent pending
+    /// table (Block section 3.6): generation gate input.
+    pub strictly_ordered: bool,
+    pub aq_class: bool,
+    pub aq_ref_valid: bool,
+    pub aq_ref_lq_idx: u32,
+    pub ss_dep_valid: bool,
+    pub ss_dep_sq_idx: u32,
+    pub ss_dep_strict: bool,
+    pub ss_dep_live: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
 }
@@ -189,9 +217,47 @@ pub const VEC_EXEC_LOAD_EMPTY: VecExecLoadReq = VecExecLoadReq {
     chunk_idx: 0,
     ordered: false,
     idx_eew: 8,
+    strictly_ordered: false,
+    aq_class: false,
+    aq_ref_valid: false,
+    aq_ref_lq_idx: 0,
+    ss_dep_valid: false,
+    ss_dep_sq_idx: 0,
+    ss_dep_strict: false,
+    ss_dep_live: true,
     cluster_id: 0,
     iq_local_id: 0,
 };
+
+/// Registered ordering-gate frontier snapshot pushed by
+/// Parent every cycle (LoadUnit section 1.3 reads, section
+/// 3.3 gate). The gate evaluates on this registered
+/// snapshot, never a combinational frontier chain
+/// (FO4 high tier).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LoadGateTick<const NT: usize = 1> {
+    pub drain: [u32; NT],
+    pub st_addr_ready: [u32; NT],
+    pub ld_wb_ptr: [u32; NT],
+    pub rob_head: [u32; NT],
+    pub rob_head_valid: [bool; NT],
+    pub vsq_id_w: u32,
+    pub lq_id_w: u32,
+}
+
+impl<const NT: usize> Default for LoadGateTick<NT> {
+    fn default() -> Self {
+        Self {
+            drain: [0; NT],
+            st_addr_ready: [0; NT],
+            ld_wb_ptr: [0; NT],
+            rob_head: [0; NT],
+            rob_head_valid: [false; NT],
+            vsq_id_w: 9,
+            lq_id_w: 9,
+        }
+    }
+}
 
 /// E3 D-Cache load PA request (`LoadToDCacheReq`, Block §3.1, LoadUnit §1.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -505,7 +571,7 @@ pub const PAIRED_RESP_BUF_EMPTY: PairedRespBuf = PairedRespBuf {
 pub mod pure {
     use super::{CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY};
     use crate::cl::lsq_v2::config::{MAX_FLOW_NUM, VLEN, VLENB};
-    use crate::cl::lsq_v2::lrq::{C_DM, C_FF, C_MA, C_RAR, C_RAW, C_SMF, C_SO, C_ST, C_TM};
+    use crate::cl::lsq_v2::lrq::{C_AQ, C_DM, C_FF, C_MA, C_RAR, C_RAW, C_SMF, C_SO, C_ST, C_TM};
     use crate::cl::lsq_v2::types::BankByteEntry;
 
     /// Build a `bank_map` for a scalar access within one 64 B cache line.
@@ -714,19 +780,20 @@ pub mod pure {
     }
 
     /// LoadUnit §3.4 cause priority rank (smaller = higher priority):
-    /// `C_TM > C_SO > C_ST > C_MA > C_RAW > C_RAR > C_FF > C_SMF > C_DM`.
+    /// `C_TM > C_SO > C_ST > C_AQ > C_MA > C_RAW > C_RAR > C_FF > C_SMF > C_DM`.
     pub fn cause_priority(cause: u8) -> u8 {
         match cause {
             C_TM => 0,
             C_SO => 1,
             C_ST => 2,
-            C_MA => 3,
-            C_RAW => 4,
-            C_RAR => 5,
-            C_FF => 6,
-            C_SMF => 7,
-            C_DM => 8,
-            _ => 9,
+            C_AQ => 3,
+            C_MA => 4,
+            C_RAW => 5,
+            C_RAR => 6,
+            C_FF => 7,
+            C_SMF => 8,
+            C_DM => 9,
+            _ => 10,
         }
     }
 
@@ -800,9 +867,27 @@ pub struct LoadPassLatch {
     pub split_pair: bool,
     pub split_orig_size: u8,
     pub split_lo_bytes: u8,
+    /// Line-crossing scalar whose split class is not yet
+    /// decided: the s1 memory_type decides (section 3.2
+    /// #6). Until then uop.size is the full size.
+    pub split_candidate: bool,
+    pub page_cross: bool,
+    /// Hi-fragment VA derivation carried out of the
+    /// address space (Grill 2): forces the hi fault.
+    pub carry_out: bool,
     pub from_lrq: bool,
     pub ss_dep_valid: bool,
     pub ss_dep_sq_idx: u32,
+    pub ss_dep_strict: bool,
+    pub ss_dep_live: bool,
+    pub aq_class: bool,
+    pub aq_ref_valid: bool,
+    pub aq_ref_lq_idx: u32,
+    pub amo_sq_phys_idx: u32,
+    pub amo_std_done: bool,
+    /// Parent accepted this pass's PA read at the
+    /// external port; park refresh retries until set.
+    pub pa_accepted: bool,
 }
 
 pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
@@ -847,9 +932,20 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     split_pair: false,
     split_orig_size: 0,
     split_lo_bytes: 0,
+    split_candidate: false,
+    page_cross: false,
+    carry_out: false,
     from_lrq: false,
     ss_dep_valid: false,
     ss_dep_sq_idx: 0,
+    ss_dep_strict: false,
+    ss_dep_live: true,
+    aq_class: false,
+    aq_ref_valid: false,
+    aq_ref_lq_idx: 0,
+    amo_sq_phys_idx: 0,
+    amo_std_done: false,
+    pa_accepted: false,
 };
 
 /// Persistent split-load merge record keyed by `(tid, lq_idx)` (LoadUnit §3.6, B-3).
@@ -866,6 +962,13 @@ pub struct SplitLoadRecord {
     pub orig_size: u8,
     pub lo_bytes: u8,
     pub is_signed: bool,
+    /// state_split_head_type (section 2): head memory
+    /// type latched at tail injection for the tail-type
+    /// compare; page_cross / carry_out latch beside it.
+    pub head_type: u8,
+    pub head_type_valid: bool,
+    pub page_cross: bool,
+    pub carry_out: bool,
 }
 
 pub const SPLIT_LOAD_REC_EMPTY: SplitLoadRecord = SplitLoadRecord {
@@ -880,6 +983,10 @@ pub const SPLIT_LOAD_REC_EMPTY: SplitLoadRecord = SplitLoadRecord {
     orig_size: 0,
     lo_bytes: 0,
     is_signed: false,
+    head_type: 0,
+    head_type_valid: false,
+    page_cross: false,
+    carry_out: false,
 };
 
 pub const SPLIT_LOAD_CAP: usize = 8;
@@ -908,6 +1015,23 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub hold_park: [LoadPassLatch; LOAD_PORTS],
     #[state(default = [false; LOAD_PORTS])]
     pub s3_parked: [bool; LOAD_PORTS],
+    #[state(default = [0; LOAD_PORTS])]
+    pub park_age: [u8; LOAD_PORTS],
+    #[state(default = LoadGateTick {
+        drain: [0; NT],
+        st_addr_ready: [0; NT],
+        ld_wb_ptr: [0; NT],
+        rob_head: [0; NT],
+        rob_head_valid: [false; NT],
+        vsq_id_w: 9,
+        lq_id_w: 9,
+    })]
+    pub gate_tick: LoadGateTick<NT>,
+    /// Registered generation-gate ready bit (section
+    /// 3.1a #3): vector cflow generation emits only
+    /// while set; it registers the gate verdict.
+    #[state(default = false)]
+    pub vec_gate_ready: bool,
     #[state(default = 0)]
     pub lrq_pass_gen: u8,
     #[state(default = [0; LOAD_PORTS])]
@@ -1002,6 +1126,12 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_non_spec: PendingBatch<(usize, u32), 4>,
     #[pending]
     pending_excl_clear: PendingBatch<usize, 4>,
+    #[pending]
+    pending_gate_tick: Pending<LoadGateTick<NT>>,
+    #[pending]
+    pending_amo_std: PendingBatch<(usize, u32), 4>,
+    #[pending]
+    pending_pa_accepted: PendingBatch<usize, LOAD_PORTS>,
 
     pub rob_id_w: u32,
 }
@@ -1058,7 +1188,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
         self.pending_fwd_resp.push(pair);
     }
 
-    /// Parent issued this lane's s2 PSQ forward query; the s3
+    /// Parent issued this lane's s2 PSQ forwardquery; the s3
     /// fate is gated on the response (see `fwd_query_owed`).
     #[callee]
     pub fn deliver_fwd_query_issued(&mut self, lane: usize) {
@@ -1073,6 +1203,38 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
         assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
+        // Park refresh (section 3.5): a parked cacheable
+        // pass whose PA read is still unaccepted re-issues
+        // a fresh forward_query each cycle. Age >= 1 keeps
+        // the refresh response clear of the held s2 pass's
+        // response slot.
+        if self.s3_parked[lane] && self.park_age[lane] >= 1 {
+            let p = self.s3_l[lane];
+            if p.valid
+                && !p.fault.fault_valid
+                && !p.replay_valid
+                && !p.paired_demand
+                && !p.pa_accepted
+                && !p.uop.is_lr
+                && !p.uop.is_amo_half
+                && types::pure::is_cacheable(p.memory_type)
+                && p.byte_present != 0
+            {
+                return PsqFwdQueryItem {
+                    valid: true,
+                    tid: p.uop.tid,
+                    slot: lane,
+                    line_paddr: p.line_paddr & !0x3F,
+                    byte_set: p.byte_present,
+                    sq_snap: p.uop.sq_snap,
+                    visibility: 0,
+                    memory_type: p.memory_type,
+                    pair_vsq_ref_valid: false,
+                    pair_vsq_ref: 0,
+                };
+            }
+            return PSQ_FWD_QUERY_ITEM_EMPTY;
+        }
         let p = self.s2_l[lane];
         let eligible = p.valid
             && p.tlb_done
@@ -1157,6 +1319,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
             && !p.uop.is_lr
             && !p.uop.is_amo_half
             && !p.uop.strictly_ordered
+            // Ordering-gated passes never create a paired
+            // demand ahead of the s2 gate verdict.
+            && !p.aq_class
+            && !p.aq_ref_valid
+            && !p.ss_dep_valid
+            && !p.split_candidate
             && p.uop.size >= 1
             && p.uop.size <= 8
             && (p.vaddr & 0x3F) + (p.uop.size as u64) <= 64;
@@ -1215,6 +1383,21 @@ impl<const NT: usize> LoadUnitCL<NT> {
     }
 
     #[callee]
+    pub fn deliver_gate_tick(&mut self, tick: LoadGateTick<NT>) {
+        self.pending_gate_tick.set(tick);
+    }
+
+    #[callee]
+    pub fn deliver_amo_std_done(&mut self, req: (usize, u32)) {
+        self.pending_amo_std.push(req);
+    }
+
+    #[callee]
+    pub fn deliver_pa_accepted(&mut self, lane: usize) {
+        self.pending_pa_accepted.push(lane);
+    }
+
+    #[callee]
     pub fn scalar_ld_free(&self) -> usize {
         16usize.saturating_sub(self.scalar_ld_q_len)
     }
@@ -1237,6 +1420,33 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn peek_s2_rar_query(&self, lane: usize) -> RarQueryItem {
         assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_rar_query lane OOB");
+        // Park refresh RAR requery (section 3.5,
+        // query-only against the live registration).
+        if self.s3_parked[lane] && self.park_age[lane] >= 1 {
+            let p = self.s3_l[lane];
+            if p.valid
+                && !p.fault.fault_valid
+                && !p.replay_valid
+                && !p.paired_demand
+                && !p.pa_accepted
+                && types::pure::is_cacheable(p.memory_type)
+            {
+                return RarQueryItem {
+                    valid: true,
+                    tid: p.uop.tid,
+                    slot: lane,
+                    lq_idx: p.uop.lq_idx,
+                    rob_idx: p.uop.rob_idx,
+                    uop_idx: p.uop.uop_idx,
+                    paddr: p.line_paddr,
+                    is_nc_or_device: false,
+                    data_valid: false,
+                    requery: true,
+                    alloc_id: p.rar_alloc_id,
+                };
+            }
+            return RAR_QUERY_ITEM_EMPTY;
+        }
         let p = self.s2_l[lane];
         if !p.valid || self.s3_parked[lane] || p.fault.fault_valid || p.replay_valid {
             return RAR_QUERY_ITEM_EMPTY;
@@ -1326,6 +1536,311 @@ impl<const NT: usize> LoadUnitCL<NT> {
         )
     }
 
+    /// Per-uop ordering gate (section 3.3 #1) on the
+    /// registered frontier snapshot. Returns
+    /// (blocked, cause, block_ref) in spec else-chain
+    /// order C_SO, C_ST, C_AQ, C_MA.
+    fn ordering_gate(
+        &self,
+        tid: usize,
+        rob_idx: u32,
+        sq_snap: u32,
+        strictly_ordered: bool,
+        aq_class: bool,
+        is_amo_half: bool,
+        amo_std_done: bool,
+        aq_ref_valid: bool,
+        aq_ref_lq_idx: u32,
+        ss_dep_valid: bool,
+        ss_dep_sq_idx: u32,
+        ss_dep_strict: bool,
+        ss_dep_live: bool,
+    ) -> (bool, u8, u32) {
+        if tid >= NT {
+            return (false, 0, 0);
+        }
+        let t = self.gate_tick;
+        let at_head = (t.rob_head_valid[tid] && t.rob_head[tid] == rob_idx)
+            || (self.non_spec_head_valid[tid] && self.non_spec_head_rob[tid] == rob_idx);
+        if strictly_ordered && !at_head {
+            return (true, C_SO, rob_idx);
+        }
+        if aq_class {
+            // Published drain is min-1 form: reaching
+            // sq_snap-1 means every strictly older store
+            // drained; the own AMO half at sq_snap may
+            // still hold the fold (Block section 3.6).
+            let bound = sq_snap.wrapping_sub(1) & ((1u32 << t.vsq_id_w) - 1);
+            if types::pure::is_before(t.drain[tid], bound, t.vsq_id_w)
+                || (is_amo_half && !amo_std_done)
+            {
+                return (true, C_ST, sq_snap);
+            }
+        }
+        if aq_ref_valid {
+            let past = types::pure::age_key(aq_ref_lq_idx.wrapping_add(1) as u64, t.lq_id_w);
+            if types::pure::is_before(t.ld_wb_ptr[tid], past, t.lq_id_w) {
+                return (true, C_AQ, aq_ref_lq_idx);
+            }
+        }
+        if ss_dep_valid && (ss_dep_strict || ss_dep_live) {
+            let block_ref = if ss_dep_strict {
+                sq_snap
+            } else {
+                ss_dep_sq_idx
+            };
+            // Strict bound is a frontier (min-1 compare);
+            // non-strict names a store entry id.
+            let bound = if ss_dep_strict {
+                block_ref.wrapping_sub(1) & ((1u32 << t.vsq_id_w) - 1)
+            } else {
+                block_ref
+            };
+            if types::pure::is_before(t.st_addr_ready[tid], bound, t.vsq_id_w) {
+                return (true, C_MA, block_ref);
+            }
+        }
+        (false, 0, 0)
+    }
+
+    /// s1 memory-type gate (section 3.2 #6 + NC-AMO
+    /// section 3.9): decides the split class from the
+    /// head type, latches state_split_head_type at tail
+    /// injection, faults a device page-crossing head and
+    /// a tail whose type mismatches the latched head
+    /// type on a page-crossing pair. Returns true when
+    /// the decision must defer (no split record or no
+    /// high-side hold free); the head holds in s1.
+    fn apply_s1_type_gate(
+        &self,
+        lane: usize,
+        mut p: LoadPassLatch,
+    ) -> (
+        bool,
+        LoadPassLatch,
+        usize,
+        SplitLoadRecord,
+        usize,
+        LoadPassLatch,
+    ) {
+        let none = (
+            false,
+            p,
+            SPLIT_LOAD_CAP,
+            SPLIT_LOAD_REC_EMPTY,
+            LOAD_PORTS,
+            LOAD_PASS_LATCH_EMPTY,
+        );
+        if p.fault.fault_valid || !p.tlb_done {
+            return none;
+        }
+        if p.uop.is_amo_half && !types::pure::is_cacheable(p.memory_type) {
+            p.fault = FaultInfo {
+                fault_valid: true,
+                fault_code: 7,
+                fault_addr: p.vaddr,
+                fault_addr2: 0,
+                fault_inst: 0,
+            };
+            return (
+                false,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        if p.uop.is_frag1 {
+            if p.page_cross && !p.carry_out {
+                let mut si = 0usize;
+                while si < SPLIT_LOAD_CAP {
+                    let sr = self.state_split[si];
+                    if sr.valid && sr.tid == p.uop.tid && sr.lq_idx == p.uop.lq_idx {
+                        if sr.head_type_valid {
+                            let head_cacheable = types::pure::is_cacheable(sr.head_type);
+                            let tail_ok = if head_cacheable {
+                                types::pure::is_cacheable(p.memory_type)
+                            } else {
+                                // NC head: only an NC tail proceeds.
+                                p.memory_type == crate::cl::types::MEM_TYPE_NC
+                            };
+                            if !tail_ok {
+                                p.fault = FaultInfo {
+                                    fault_valid: true,
+                                    fault_code: 5,
+                                    fault_addr: p.vaddr,
+                                    fault_addr2: 0,
+                                    fault_inst: 0,
+                                };
+                            }
+                        }
+                        break;
+                    }
+                    si = si.wrapping_add(1);
+                }
+            }
+            return (
+                false,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        if !p.split_candidate || p.split_pair {
+            return (
+                false,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        let page_cross = pure::scalar_crosses_page(p.vaddr, p.split_orig_size);
+        p.page_cross = page_cross;
+        let device = (p.memory_type & 0b110) != 0;
+        if page_cross && device {
+            p.fault = FaultInfo {
+                fault_valid: true,
+                fault_code: 5,
+                fault_addr: p.vaddr,
+                fault_addr2: 0,
+                fault_inst: 0,
+            };
+            p.split_candidate = false;
+            return (
+                false,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        if !types::pure::is_cacheable(p.memory_type) && !page_cross {
+            // NC/device line-crossing inside one page:
+            // one full-size cflow, no split (section
+            // 3.1 #1(c)).
+            p.split_candidate = false;
+            return (
+                false,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        // Split pair: cacheable line-crossing, or NC
+        // page-crossing. Find record + high-side hold.
+        let mut rec_idx = SPLIT_LOAD_CAP;
+        let mut si = 0usize;
+        while si < SPLIT_LOAD_CAP {
+            if !self.state_split[si].valid {
+                rec_idx = si;
+                break;
+            }
+            si = si.wrapping_add(1);
+        }
+        let mut hold_lane = LOAD_PORTS;
+        if !self.scalar_high_hold[lane].valid {
+            hold_lane = lane;
+        } else {
+            let mut li = 0usize;
+            while li < LOAD_PORTS {
+                if !self.scalar_high_hold[li].valid {
+                    hold_lane = li;
+                    break;
+                }
+                li = li.wrapping_add(1);
+            }
+        }
+        if rec_idx == SPLIT_LOAD_CAP || hold_lane == LOAD_PORTS {
+            return (
+                true,
+                p,
+                SPLIT_LOAD_CAP,
+                SPLIT_LOAD_REC_EMPTY,
+                LOAD_PORTS,
+                LOAD_PASS_LATCH_EMPTY,
+            );
+        }
+        let lo_bytes = p.split_lo_bytes;
+        let hi_va = (p.vaddr & !0x3F).wrapping_add(64);
+        let carry_out = (p.vaddr & !0x3F).checked_add(64).is_none();
+        let rec_out = SplitLoadRecord {
+            valid: true,
+            tid: p.uop.tid,
+            lq_idx: p.uop.lq_idx,
+            rob_idx: p.uop.rob_idx,
+            lo_done: false,
+            hi_done: false,
+            lo_val: 0,
+            hi_val: 0,
+            orig_size: p.split_orig_size,
+            lo_bytes,
+            is_signed: p.uop.is_signed,
+            head_type: p.memory_type,
+            head_type_valid: true,
+            page_cross,
+            carry_out,
+        };
+        let hi_sz = p.split_orig_size.saturating_sub(lo_bytes);
+        let (bm_hi, _) = pure::build_scalar_line_bank_map(hi_va, hi_sz);
+        let bp_hi = types::pure::expand_bank_map_to_line_mask(&bm_hi);
+        let mut hi_uop = p.uop;
+        hi_uop.size = hi_sz;
+        hi_uop.is_signed = false;
+        hi_uop.is_lr = false;
+        hi_uop.is_amo_half = false;
+        hi_uop.is_frag1 = true;
+        let hi_out = LoadPassLatch {
+            valid: true,
+            uop: hi_uop,
+            lrq_entry_id: SPLIT_FRAG1_HINT_BIT | (p.uop.lq_idx as usize),
+            vaddr: hi_va,
+            bank_map: bm_hi,
+            byte_present: bp_hi,
+            cluster_id: p.cluster_id,
+            iq_local_id: p.iq_local_id,
+            // Carry-out latch forces the hi fault; the
+            // wrapped VA never translates (Grill 2).
+            fault: if carry_out {
+                FaultInfo {
+                    fault_valid: true,
+                    fault_code: 5,
+                    fault_addr: hi_va,
+                    fault_addr2: 0,
+                    fault_inst: 0,
+                }
+            } else {
+                FAULT_NONE
+            },
+            split_pair: true,
+            split_orig_size: p.split_orig_size,
+            split_lo_bytes: lo_bytes,
+            page_cross,
+            carry_out,
+            ss_dep_valid: p.ss_dep_valid,
+            ss_dep_sq_idx: p.ss_dep_sq_idx,
+            ss_dep_strict: p.ss_dep_strict,
+            ss_dep_live: p.ss_dep_live,
+            aq_class: p.aq_class,
+            aq_ref_valid: p.aq_ref_valid,
+            aq_ref_lq_idx: p.aq_ref_lq_idx,
+            ..LOAD_PASS_LATCH_EMPTY
+        };
+        p.uop.size = lo_bytes;
+        p.uop.is_signed = false;
+        p.split_pair = true;
+        p.split_candidate = false;
+        p.carry_out = carry_out;
+        (false, p, rec_idx, rec_out, hold_lane, hi_out)
+    }
+
     fn is_killed(&self, f: LoadRedirectFilter<NT>, tid: usize, rob_idx: u32) -> bool {
         if !f.active[tid] {
             return false;
@@ -1394,6 +1909,56 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 self.non_spec_head_rob[tid] = rob_idx;
             }
         }
+        if let Some(tick) = self.pending_gate_tick.try_consume() {
+            self.gate_tick = tick;
+        }
+        for (tid, vsq_id) in self.pending_amo_std.drain() {
+            let mut li = 0usize;
+            while li < LOAD_PORTS {
+                if self.s0_l[li].valid
+                    && self.s0_l[li].uop.tid == tid
+                    && self.s0_l[li].uop.is_amo_half
+                    && self.s0_l[li].amo_sq_phys_idx == vsq_id
+                {
+                    self.s0_l[li].amo_std_done = true;
+                }
+                if self.s1_l[li].valid
+                    && self.s1_l[li].uop.tid == tid
+                    && self.s1_l[li].uop.is_amo_half
+                    && self.s1_l[li].amo_sq_phys_idx == vsq_id
+                {
+                    self.s1_l[li].amo_std_done = true;
+                }
+                if self.s2_l[li].valid
+                    && self.s2_l[li].uop.tid == tid
+                    && self.s2_l[li].uop.is_amo_half
+                    && self.s2_l[li].amo_sq_phys_idx == vsq_id
+                {
+                    self.s2_l[li].amo_std_done = true;
+                }
+                if self.hold_park[li].valid
+                    && self.hold_park[li].uop.tid == tid
+                    && self.hold_park[li].uop.is_amo_half
+                    && self.hold_park[li].amo_sq_phys_idx == vsq_id
+                {
+                    self.hold_park[li].amo_std_done = true;
+                }
+                li = li.wrapping_add(1);
+            }
+        }
+        for lane in self.pending_pa_accepted.drain() {
+            if lane < LOAD_PORTS {
+                if self.s2_l[lane].valid {
+                    self.s2_l[lane].pa_accepted = true;
+                }
+                if self.s3_l[lane].valid {
+                    self.s3_l[lane].pa_accepted = true;
+                }
+                if self.hold_park[lane].valid {
+                    self.hold_park[lane].pa_accepted = true;
+                }
+            }
+        }
         for tid in self.pending_excl_clear.drain() {
             if tid < NT {
                 self.excl_in_flight[tid] = false;
@@ -1451,6 +2016,16 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 }
                 if self.hold_park[lane].valid {
                     self.hold_park[lane].fwd_query_owed = true;
+                }
+                if self.s3_parked[lane] {
+                    // Park refresh: fresh response replaces
+                    // the held s2 query verdict.
+                    if self.s3_l[lane].valid {
+                        self.s3_l[lane].fwd_resp_seen = false;
+                    }
+                    if self.hold_park[lane].valid {
+                        self.hold_park[lane].fwd_resp_seen = false;
+                    }
                 }
             }
         }
@@ -1625,7 +2200,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 };
                 // Any RAR/RAW response arriving while s3 is already parked belongs to the held s2_l
                 // from the cycle s3 first parked -> revoke immediately to prevent slot leaks.
-                let spec_s2_rar_id = if was_parked && rar_r[lane].valid && rar_r[lane].alloc_id != RAR_ALLOC_NONE {
+                // Park refresh requery responses (age >= 2)
+                // belong to the parked pass, not held s2.
+                let refresh_rar = was_parked && self.park_age[lane] >= 2;
+                let spec_s2_rar_id = if was_parked
+                    && !refresh_rar
+                    && rar_r[lane].valid
+                    && rar_r[lane].alloc_id != RAR_ALLOC_NONE
+                {
                     rar_r[lane].alloc_id
                 } else {
                     RAR_ALLOC_NONE
@@ -1805,24 +2387,24 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         && !p.uop.is_lr
                         && !p.uop.is_amo_half
                     {
-                            if fwd_r[lane].outcome == FWD_OUT_DATA_INVALID {
-                                let new_c = pure::pick_higher_cause(rep_v, rep_c, C_FF);
-                                if !rep_v || new_c != rep_c {
-                                    rep_v = true;
-                                    rep_c = new_c;
-                                    rep_ref = fwd_r[lane].block_ref;
-                                }
-                            } else if fwd_r[lane].outcome == FWD_OUT_INCOMPLETE
-                                || fwd_r[lane].outcome == FWD_OUT_CBO_BLOCKED
-                            {
-                                let new_c = pure::pick_higher_cause(rep_v, rep_c, C_SMF);
-                                if !rep_v || new_c != rep_c {
-                                    rep_v = true;
-                                    rep_c = new_c;
-                                    rep_ref = fwd_r[lane].block_ref;
-                                }
+                        if fwd_r[lane].outcome == FWD_OUT_DATA_INVALID {
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_FF);
+                            if !rep_v || new_c != rep_c {
+                                rep_v = true;
+                                rep_c = new_c;
+                                rep_ref = fwd_r[lane].block_ref;
+                            }
+                        } else if fwd_r[lane].outcome == FWD_OUT_INCOMPLETE
+                            || fwd_r[lane].outcome == FWD_OUT_CBO_BLOCKED
+                        {
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_SMF);
+                            if !rep_v || new_c != rep_c {
+                                rep_v = true;
+                                rep_c = new_c;
+                                rep_ref = fwd_r[lane].block_ref;
                             }
                         }
+                    }
 
                     if rep_v {
                         // Row 3: Replay. A buffered echo for this
@@ -1846,7 +2428,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         self.s3_out[lane] = out;
                     } else {
                         // Row 4: Orthogonal RAR violation check (first s3 cycle only).
-                        if !was_parked && rar_r[lane].valid && rar_r[lane].violation {
+                        if (!was_parked || refresh_rar)
+                            && rar_r[lane].valid
+                            && rar_r[lane].violation
+                        {
                             out.rar_violation = true;
                         }
 
@@ -2045,6 +2630,12 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                     out.amo_size = p.uop.size;
                                 }
                             }
+                            if p.uop.is_amo_half && p.uop.size == 4 {
+                                // AMO.W rd sign-extension
+                                // (SS-2), independent of the
+                                // decode is_signed mark.
+                                out.scalar_data = (out.scalar_data as u32) as i32 as i64 as u64;
+                            }
                             self.s3_parked[lane] = false;
                             self.s3_out[lane] = out;
                         } else if p.paired_demand
@@ -2094,6 +2685,11 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     self.paired_resp_buf[lane][tail] = PAIRED_RESP_BUF_EMPTY;
                 }
             }
+            if self.s3_parked[lane] {
+                self.park_age[lane] = self.park_age[lane].saturating_add(1);
+            } else {
+                self.park_age[lane] = 0;
+            }
             lane += 1;
         }
 
@@ -2104,6 +2700,33 @@ impl<const NT: usize> LoadUnitCL<NT> {
             self.pa_req_out[l2] = LOAD_PA_REQ_EMPTY;
             if hold_s3[l2] {
                 hold_s2[l2] = self.s2_l[l2].valid;
+                // Park refresh PA retry (section 3.5): an
+                // unaccepted cacheable PA read re-presents
+                // each parked cycle until Parent accepts it.
+                let pp = self.s3_l[l2];
+                if pp.valid
+                    && !pp.fault.fault_valid
+                    && !pp.replay_valid
+                    && !pp.paired_demand
+                    && !pp.pa_accepted
+                    && types::pure::is_cacheable(pp.memory_type)
+                {
+                    self.pa_req_out[l2] = LoadPaReq {
+                        valid: true,
+                        lane: l2,
+                        paddr: pp.line_paddr,
+                        size: pp.uop.size,
+                        bank_map: pp.bank_map,
+                        idx: pp.uop.lq_idx as usize,
+                        is_frag1: pp.uop.is_frag1,
+                        memory_type: pp.memory_type,
+                        cflow_hint: pp.dcache_hint,
+                        excl: false,
+                        tid: pp.uop.tid,
+                        order: 0,
+                        lrq_allocated: pp.lrq_allocated,
+                    };
+                }
             } else if was_parked_lane[l2] {
                 // s2 RAR/RAW/FWD queries were suppressed while s3 was parked; hold s2 one cycle so it queries cleanly next cycle.
                 hold_s2[l2] = self.s2_l[l2].valid;
@@ -2113,7 +2736,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 if p.valid {
                     let is_nc_lr = p.uop.is_lr && !types::pure::is_cacheable(p.memory_type);
                     let is_side_effect = (p.memory_type & 0b110) != 0;
-                    let needs_head = p.uop.strictly_ordered || is_side_effect || is_nc_lr;
+                    // Strictly-ordered waits park in the LRQ as
+                    // C_SO (s1 gate verdict); only the
+                    // side-effect / NC-LR commit gate holds s2.
+                    let needs_head = is_side_effect || is_nc_lr;
                     let at_head = self.non_spec_head_valid[p.uop.tid]
                         && self.non_spec_head_rob[p.uop.tid] == p.uop.rob_idx;
                     let gate_blocked = !p.paired_demand
@@ -2162,6 +2788,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 lrq_allocated: p.lrq_allocated,
                             };
                             p.dcache_sent = true;
+                            p.pa_accepted = false;
                             p.queried_s2 = true;
                             if is_nc_lr {
                                 self.excl_in_flight[p.uop.tid] = true;
@@ -2230,11 +2857,6 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                         fault_addr2: 0,
                                         fault_inst: 0,
                                     };
-                                } else if !p.from_lrq && p.ss_dep_valid && !p.replay_valid {
-                                    // StoreSet MDP prediction -> C_MA replay in LRQ (LoadUnit §3.3, LRQ §3.2).
-                                    p.replay_valid = true;
-                                    p.replay_cause = C_MA;
-                                    p.replay_block_ref = p.ss_dep_sq_idx;
                                 }
                             }
                             break;
@@ -2246,7 +2868,48 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     self.s1_l[l1] = p;
                     hold_s1[l1] = true;
                 } else if p.tlb_done || p.fault.fault_valid || p.replay_valid {
-                    self.s2_l[l1] = p;
+                    // s1 memory-type gate, then the per-uop
+                    // ordering gate verdict (sections 3.2
+                    // #6, 3.3 #1): a blocked verdict latches
+                    // the LRQ replay park, never a stall.
+                    let (defer, p2, rec_idx, rec_out, hold_lane, hi_out) =
+                        self.apply_s1_type_gate(l1, p);
+                    p = p2;
+                    if rec_out.valid && rec_idx < SPLIT_LOAD_CAP {
+                        self.state_split[rec_idx] = rec_out;
+                    }
+                    if hi_out.valid && hold_lane < LOAD_PORTS {
+                        self.scalar_high_hold[hold_lane] = hi_out;
+                    }
+                    if defer {
+                        self.s1_l[l1] = p;
+                        hold_s1[l1] = true;
+                        self.s2_l[l1] = LOAD_PASS_LATCH_EMPTY;
+                    } else {
+                        if !p.fault.fault_valid && !p.replay_valid && p.tlb_done {
+                            let (blocked, cause, block_ref) = self.ordering_gate(
+                                p.uop.tid,
+                                p.uop.rob_idx,
+                                p.uop.sq_snap,
+                                p.uop.strictly_ordered,
+                                p.aq_class,
+                                p.uop.is_amo_half,
+                                p.amo_std_done,
+                                p.aq_ref_valid,
+                                p.aq_ref_lq_idx,
+                                p.ss_dep_valid,
+                                p.ss_dep_sq_idx,
+                                p.ss_dep_strict,
+                                p.ss_dep_live,
+                            );
+                            if blocked {
+                                p.replay_valid = true;
+                                p.replay_cause = cause;
+                                p.replay_block_ref = block_ref;
+                            }
+                        }
+                        self.s2_l[l1] = p;
+                    }
                 } else {
                     // Hold in s1 waiting for the direct data TLB result.
                     // A miss answers after the walk; there is no miss arm.
@@ -2307,7 +2970,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 if p.uop.is_amo_half && !types::pure::is_cacheable(tr.memory_type) {
                                     p.fault = FaultInfo {
                                         fault_valid: true,
-                                        fault_code: 5,
+                                        fault_code: 7,
                                         fault_addr: p.vaddr,
                                         fault_addr2: 0,
                                         fault_inst: 0,
@@ -2406,7 +3069,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
             }
             let has_high = self.scalar_high_hold[inst].valid;
             let has_reissue = self.reissue_hold[inst].valid;
-            let has_vec = inst == 0 && self.vec_active.valid && self.vec_cursor < self.vec_plan.count;
+            let has_vec = inst == 0
+                && self.vec_gate_ready
+                && self.vec_active.valid
+                && self.vec_cursor < self.vec_plan.count;
             let has_scalar = sc_used < self.scalar_ld_q_len;
             let has_fresh = has_vec || has_scalar;
 
@@ -2420,6 +3086,28 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 self.reissue_hold[inst] = LRQ_REISSUE_ITEM_EMPTY;
                 let bp = types::pure::expand_bank_map_to_line_mask(&ri.resolved_addr.bank_map);
                 let pa_ok = ri.resolved_addr.paddr_valid && !ri.walk_fault.fault_valid;
+                // Split identity reconstructs from the live
+                // split record (either half replays alone).
+                let mut split_pair = ri.uop.is_frag1;
+                let mut split_orig = 0u8;
+                let mut split_lo = 0u8;
+                let mut page_cross = false;
+                let mut carry_out = false;
+                {
+                    let mut si = 0usize;
+                    while si < SPLIT_LOAD_CAP {
+                        let sr = self.state_split[si];
+                        if sr.valid && sr.tid == ri.uop.tid && sr.lq_idx == ri.uop.lq_idx {
+                            split_pair = true;
+                            split_orig = sr.orig_size;
+                            split_lo = sr.lo_bytes;
+                            page_cross = sr.page_cross;
+                            carry_out = sr.carry_out;
+                            break;
+                        }
+                        si = si.wrapping_add(1);
+                    }
+                }
                 self.s0_l[inst] = LoadPassLatch {
                     valid: true,
                     uop: ri.uop,
@@ -2442,6 +3130,19 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     tlb_sent: pa_ok,
                     tlb_done: pa_ok,
                     from_lrq: true,
+                    split_pair,
+                    split_orig_size: split_orig,
+                    split_lo_bytes: split_lo,
+                    page_cross,
+                    carry_out,
+                    ss_dep_valid: ri.uop.ss_dep_valid,
+                    ss_dep_sq_idx: ri.uop.ss_dep_sq_idx,
+                    ss_dep_strict: ri.uop.block_ref_is_strict,
+                    aq_class: ri.uop.aq_class,
+                    aq_ref_valid: ri.uop.aq_ref_valid,
+                    aq_ref_lq_idx: ri.uop.aq_ref_lq_idx,
+                    amo_sq_phys_idx: ri.uop.amo_sq_phys_idx,
+                    amo_std_done: ri.uop.amo_std_done,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 if has_fresh && self.s0_loss_streak[inst] < REISSUE_PREEMPT_BOUND {
@@ -2475,6 +3176,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         pc: v.pc,
                         size: v.eew / 8,
                         isvec: true,
+                        strictly_ordered: v.strictly_ordered,
+                        aq_class: v.aq_class,
+                        aq_ref_valid: v.aq_ref_valid,
+                        aq_ref_lq_idx: v.aq_ref_lq_idx,
+                        ss_dep_valid: v.ss_dep_valid,
+                        ss_dep_sq_idx: v.ss_dep_sq_idx,
+                        block_ref_is_strict: v.ss_dep_strict,
                         ..LRQ_UOP_INFO_EMPTY
                     },
                     lrq_entry_id: ((v.mb_index as usize) << 4) | (self.vec_cursor & 0xF),
@@ -2488,6 +3196,13 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     cluster_id: v.cluster_id,
                     iq_local_id: v.iq_local_id,
                     fault: flt,
+                    ss_dep_valid: v.ss_dep_valid,
+                    ss_dep_sq_idx: v.ss_dep_sq_idx,
+                    ss_dep_strict: v.ss_dep_strict,
+                    ss_dep_live: v.ss_dep_live,
+                    aq_class: v.aq_class,
+                    aq_ref_valid: v.aq_ref_valid,
+                    aq_ref_lq_idx: v.aq_ref_lq_idx,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 self.vec_cursor += 1;
@@ -2519,69 +3234,6 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 } else {
                     FAULT_NONE
                 };
-                if crosses {
-                    let mut si = 0usize;
-                    while si < SPLIT_LOAD_CAP {
-                        if !self.state_split[si].valid {
-                            self.state_split[si] = SplitLoadRecord {
-                                valid: true,
-                                tid: sc.tid,
-                                lq_idx: sc.lq_idx,
-                                rob_idx: sc.rob_idx,
-                                lo_done: false,
-                                hi_done: false,
-                                lo_val: 0,
-                                hi_val: 0,
-                                orig_size: sc.size,
-                                lo_bytes: lo_bytes as u8,
-                                is_signed: sc.is_signed,
-                            };
-                            break;
-                        }
-                        si = si.wrapping_add(1);
-                    }
-                    let hi_va = (sc.vaddr & !0x3F).wrapping_add(64);
-                    let hi_sz = sc.size.saturating_sub(lo_bytes as u8);
-                    let (bm_hi, _) = pure::build_scalar_line_bank_map(hi_va, hi_sz);
-                    let bp_hi = types::pure::expand_bank_map_to_line_mask(&bm_hi);
-                    self.scalar_high_hold[inst] = LoadPassLatch {
-                        valid: true,
-                        uop: LrqUopInfo {
-                            tid: sc.tid,
-                            rob_idx: sc.rob_idx,
-                            uop_idx: 0,
-                            lq_idx: sc.lq_idx,
-                            lq_pos: sc.lq_pos,
-                            sq_snap: sc.sq_snap,
-                            sre_id: sc.sre_id,
-                            pc: sc.pc,
-                            size: hi_sz,
-                            is_signed: false,
-                            dest_phys_reg: sc.dest_phys_reg,
-                            isvec: false,
-                            is_lr: false,
-                            is_amo_half: false,
-                            strictly_ordered: sc.strictly_ordered,
-                            force_virt: sc.force_virt,
-                            load_execute: sc.load_execute,
-                            is_frag1: true,
-                            block_ref_is_strict: sc.ss_dep_strict,
-                        },
-                        lrq_entry_id: SPLIT_FRAG1_HINT_BIT | (sc.lq_idx as usize),
-                        vaddr: hi_va,
-                        bank_map: bm_hi,
-                        byte_present: bp_hi,
-                        cluster_id: sc.cluster_id,
-                        iq_local_id: sc.iq_local_id,
-                        fault: FAULT_NONE,
-                        split_pair: true,
-                        split_orig_size: sc.size,
-                        split_lo_bytes: lo_bytes as u8,
-                        ss_dep_valid: sc.ss_dep_valid,
-                        ss_dep_sq_idx: sc.ss_dep_sq_idx,
-                        ..LOAD_PASS_LATCH_EMPTY
-                    };
-                }
                 self.s0_l[inst] = LoadPassLatch {
                     valid: true,
                     uop: LrqUopInfo {
@@ -2593,8 +3245,8 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         sq_snap: sc.sq_snap,
                         sre_id: sc.sre_id,
                         pc: sc.pc,
-                        size: if crosses { lo_bytes as u8 } else { sc.size },
-                        is_signed: if crosses { false } else { sc.is_signed },
+                        size: sc.size,
+                        is_signed: sc.is_signed,
                         dest_phys_reg: sc.dest_phys_reg,
                         isvec: false,
                         is_lr: sc.is_lr,
@@ -2604,6 +3256,14 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             load_execute: sc.load_execute,
                         is_frag1: false,
                         block_ref_is_strict: sc.ss_dep_strict,
+                        aq_class: sc.aq_class,
+                        aq_ref_valid: sc.aq_ref_valid,
+                        aq_ref_lq_idx: sc.aq_ref_lq_idx,
+                        ss_dep_valid: sc.ss_dep_valid,
+                        ss_dep_sq_idx: sc.ss_dep_sq_idx,
+                        amo_sq_phys_idx: sc.amo_sq_phys_idx,
+                        amo_std_done: sc.amo_std_done,
+                        ..LRQ_UOP_INFO_EMPTY
                     },
                     lrq_entry_id: sc.lq_idx as usize,
                     vaddr: sc.vaddr,
@@ -2612,11 +3272,20 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     cluster_id: sc.cluster_id,
                     iq_local_id: sc.iq_local_id,
                     fault: flt,
-                    split_pair: crosses,
+                    // Split class undecided until the s1
+                    // memory_type lands (section 3.2 #6).
+                    split_candidate: crosses,
                     split_orig_size: sc.size,
                     split_lo_bytes: lo_bytes as u8,
                     ss_dep_valid: sc.ss_dep_valid,
                     ss_dep_sq_idx: sc.ss_dep_sq_idx,
+                    ss_dep_strict: sc.ss_dep_strict,
+                    ss_dep_live: sc.ss_dep_live,
+                    aq_class: sc.aq_class,
+                    aq_ref_valid: sc.aq_ref_valid,
+                    aq_ref_lq_idx: sc.aq_ref_lq_idx,
+                    amo_sq_phys_idx: sc.amo_sq_phys_idx,
+                    amo_std_done: sc.amo_std_done,
                     ..LOAD_PASS_LATCH_EMPTY
                 };
                 self.s0_loss_streak[inst] = 0;
@@ -2670,6 +3339,58 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 self.vec_cursor = 0;
             }
         }
+
+        // Generation ordering gate (section 3.1a #3):
+        // register the verdict for the active vector uop;
+        // cflow generation emits next cycle only while
+        // the registered ready bit is set.
+        self.vec_gate_ready = if self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
+            let v = self.vec_active;
+            let (blocked, _, _) = self.ordering_gate(
+                v.tid,
+                v.rob_idx,
+                v.sq_snap,
+                v.strictly_ordered,
+                v.aq_class,
+                false,
+                true,
+                v.aq_ref_valid,
+                v.aq_ref_lq_idx,
+                v.ss_dep_valid,
+                v.ss_dep_sq_idx,
+                v.ss_dep_strict,
+                v.ss_dep_live,
+            );
+            !blocked
+        } else {
+            false
+        };
+
+        // Generation ordering gate (section 3.1a #3):
+        // register the verdict for the active vector uop;
+        // cflow generation emits next cycle only while
+        // the registered ready bit is set.
+        self.vec_gate_ready = if self.vec_active.valid && self.vec_cursor < self.vec_plan.count {
+            let v = self.vec_active;
+            let (blocked, _, _) = self.ordering_gate(
+                v.tid,
+                v.rob_idx,
+                v.sq_snap,
+                v.strictly_ordered,
+                v.aq_class,
+                false,
+                true,
+                v.aq_ref_valid,
+                v.aq_ref_lq_idx,
+                v.ss_dep_valid,
+                v.ss_dep_sq_idx,
+                v.ss_dep_strict,
+                v.ss_dep_live,
+            );
+            !blocked
+        } else {
+            false
+        };
 
         let _ = (VLEN, LRQ_RESOLVED_ADDR_EMPTY);
     }

@@ -8,13 +8,9 @@
 //! with `kill_cflow` & `lq_free_edge`, and §3.9 LRQ-full squash-breaker.
 
 use crate::cl::lsq_v2::config::{DTLB_PORTS, LOAD_PORTS, MAX_FLOW_NUM, VLENB};
-use crate::cl::lsq_v2::lq_support::{
-    self, EntryMask, FreeListState, ENTRY_MASK_EMPTY,
-};
+use crate::cl::lsq_v2::lq_support::{self, EntryMask, FreeListState, ENTRY_MASK_EMPTY};
 use crate::cl::lsq_v2::store_set::MdpWakeupReq;
-use crate::cl::lsq_v2::types::{
-    self, BankByteEntry, BANK_BYTE_EMPTY,
-};
+use crate::cl::lsq_v2::types::{self, BankByteEntry, BANK_BYTE_EMPTY};
 use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
 
@@ -31,6 +27,8 @@ pub const C_RAW: u8 = 7;
 pub const C_KILLED: u8 = 8;
 pub const C_DM: u8 = 9;
 pub const C_DONE: u8 = 10;
+
+pub const C_AQ: u8 = 11;
 
 pub const LRQ_IDX_REFUSED: u32 = u32::MAX;
 pub const LRQ_HINT_NONE: u32 = u32::MAX;
@@ -56,6 +54,18 @@ pub struct LrqUopInfo {
     pub load_execute: bool,
     pub is_frag1: bool,
     pub block_ref_is_strict: bool,
+    /// DEV2-S6 ordering marks carried on the entry so a
+    /// wake re-issue re-evaluates the full s2 gate
+    /// (LoadUnit section 3.3): aq_class / aq_ref /
+    /// ss_dep, plus the AMO pair identity and STD mark
+    /// for the C_ST wake (amo_std_done).
+    pub aq_class: bool,
+    pub aq_ref_valid: bool,
+    pub aq_ref_lq_idx: u32,
+    pub ss_dep_valid: bool,
+    pub ss_dep_sq_idx: u32,
+    pub amo_sq_phys_idx: u32,
+    pub amo_std_done: bool,
 }
 
 pub const LRQ_UOP_INFO_EMPTY: LrqUopInfo = LrqUopInfo {
@@ -78,6 +88,13 @@ pub const LRQ_UOP_INFO_EMPTY: LrqUopInfo = LrqUopInfo {
     load_execute: false,
     is_frag1: false,
     block_ref_is_strict: false,
+    aq_class: false,
+    aq_ref_valid: false,
+    aq_ref_lq_idx: 0,
+    ss_dep_valid: false,
+    ss_dep_sq_idx: 0,
+    amo_sq_phys_idx: 0,
+    amo_std_done: false,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -556,6 +573,8 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     pending_commit_retire: PendingBatch<LrqCommitRetireReq, 4>,
     #[pending]
     pending_status: Pending<LrqStatusTick<NT>>,
+    #[pending]
+    pending_amo_std: PendingBatch<(usize, u32), 4>,
 
     #[caller]
     pub out_reissue: Caller<LrqReissueOut, ()>,
@@ -615,15 +634,34 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 if (!e.uop.block_ref_is_strict && stale) || st.sq_empty[tid] {
                     false
                 } else {
-                    types::pure::is_before(st.st_addr_ready[tid], e.block_ref, self.vsq_id_w)
+                    // Strict block_ref is the sq_snap
+                    // frontier bound (min-1 compare);
+                    // non-strict names a store entry.
+                    let bound = if e.uop.block_ref_is_strict {
+                        e.block_ref.wrapping_sub(1) & ((1u32 << self.vsq_id_w) - 1)
+                    } else {
+                        e.block_ref
+                    };
+                    types::pure::is_before(st.st_addr_ready[tid], bound, self.vsq_id_w)
                 }
             }
             C_ST => {
-                if st.sq_empty[tid] {
-                    false
-                } else {
-                    types::pure::is_before(st.drain[tid], e.uop.sq_snap, self.vsq_id_w)
-                }
+                // AMO-DRAIN plus STD gate (LoadUnit
+                // section 3.3 #1): both must clear.
+                // Published drain is min-1 form, so the
+                // sq_snap frontier bound compares at
+                // sq_snap-1; sq_empty is the LRQ wake
+                // disjunct for the drain arm.
+                let bound = e.uop.sq_snap.wrapping_sub(1) & ((1u32 << self.vsq_id_w) - 1);
+                (!st.sq_empty[tid] && types::pure::is_before(st.drain[tid], bound, self.vsq_id_w))
+                    || (e.uop.is_amo_half && !e.uop.amo_std_done)
+            }
+            C_AQ => {
+                // Wake when ld_wb_ptr passes the aq
+                // reference (LRQ section 3.2); block_ref is
+                // in LQIdW space, exempt from liveness.
+                let past = types::pure::age_key(e.block_ref.wrapping_add(1) as u64, self.lq_id_w);
+                types::pure::is_before(st.ld_wb_ptr[tid], past, self.lq_id_w)
             }
             C_SMF => {
                 if stale {
@@ -793,6 +831,14 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         self.pending_status.set(req);
     }
 
+    /// AMO STD accept mark (Parent section 3.7): the
+    /// entry whose pair identity matches takes
+    /// amo_std_done, clearing its C_ST STD arm.
+    #[callee]
+    pub fn mark_amo_std_done(&mut self, req: (usize, u32)) {
+        self.pending_amo_std.push(req);
+    }
+
     // ---- Combinational reads (LRQ §1.2) ----
 
     #[callee]
@@ -872,6 +918,21 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         while i < LRQ_SZ {
             self.entries[i].newly_ready_this_pass = false;
             i += 1;
+        }
+
+        for (tid, vsq_id) in self.pending_amo_std.drain() {
+            let mut i = 0;
+            while i < LRQ_SZ {
+                let e = self.entries[i];
+                if e.allocated
+                    && e.uop.tid == tid
+                    && e.uop.is_amo_half
+                    && e.uop.amo_sq_phys_idx == vsq_id
+                {
+                    self.entries[i].uop.amo_std_done = true;
+                }
+                i += 1;
+            }
         }
 
         // ---- Step (0): Head-of-pass events ----
@@ -1023,11 +1084,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             // Clear covering breaker_pending (LRQ §3.5).
             if self.breaker_pending_valid
                 && self.breaker_pending_tid == sq.tid
-                && types::pure::is_not_before(
-                    self.breaker_pending_lq_idx,
-                    sq.lq_snap,
-                    self.lq_id_w,
-                )
+                && types::pure::is_not_before(self.breaker_pending_lq_idx, sq.lq_snap, self.lq_id_w)
             {
                 self.breaker_pending_valid = false;
             }
@@ -1309,11 +1366,8 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             while g_i < gen.len {
                 let it = gen.items[g_i];
                 if it.valid {
-                    let slot = lq_support::pure::fl_allocate_slot(
-                        &self.free_list,
-                        0,
-                        alloc_confirmed,
-                    );
+                    let slot =
+                        lq_support::pure::fl_allocate_slot(&self.free_list, 0, alloc_confirmed);
                     alloc_confirmed += 1;
                     assert!(
                         !self.entries[slot].allocated,

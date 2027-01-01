@@ -8,9 +8,7 @@ use crate::cl::lsq_v2::config::{
     STORE_DATA_PORTS, STORE_INSERT_PORTS, TLB_TXN_SLOTS, VLENB, VSTORE_ADDR_PORTS,
     VSTORE_DATA_PORTS,
 };
-use crate::cl::lsq_v2::lq_support::{
-    self, FreeListState, ENTRY_MASK_EMPTY,
-};
+use crate::cl::lsq_v2::lq_support::{self, FreeListState, ENTRY_MASK_EMPTY};
 use crate::cl::lsq_v2::types::{
     self, BankByteEntry, CflowBeat, ASYNC_FAULT_NC_STORE_COMP, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
     CMD_ATOM_W, CMD_CBO_M, CMD_ST,
@@ -3013,6 +3011,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     if existing < PSQ_SZ {
                         self.entries[existing].data = wd.data;
                         self.entries[existing].data_arrived = true;
+                        if wd.amo_is_capture {
+                            // Capture park: rs2 held,
+                            // data_valid stays off (PSQ 3.2).
+                            self.entries[existing].amo_state = AMO_STATE_PENDING;
+                            self.entries[existing].data_valid = false;
+                        }
                         if reserved < PSQ_SZ {
                             free_mask = lq_support::pure::mask_set(free_mask, reserved);
                         }
@@ -3032,6 +3036,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             vsq_pos: vsq_pos_u64,
                             data: wd.data,
                             data_arrived: true,
+                            amo_state: if wd.amo_is_capture {
+                                AMO_STATE_PENDING
+                            } else {
+                                AMO_STATE_NONE
+                            },
                             ..PSQ_ENTRY_EMPTY
                         };
                     }
