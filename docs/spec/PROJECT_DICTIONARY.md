@@ -11,6 +11,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | absorb | verb | For a store responder to accept a drained data beat into its store buffer, which completes the beat at the absorption edge. |
 | admission | noun | The all-or-nothing dispatch reservation of every structure a load uop needs, taken as one decision. |
 | admission conjunction | noun | The full set of conditions a dispatch request must meet in one evaluation to take its entries and credits |
+| admission order | noun | The order of one `generation_alloc` bundle: age order in each thread by rank from `ld_wb_ptr[tid]`, interleaved round-robin across threads. The LRQ accepts a prefix of the bundle, so the order decides which cflows take scarce LRQ slots (LoadUnit §3.1a #3). |
 | age key | noun | The extended monotone form of a ring index, used for wrap-aware ordering tests. |
 | allocation generation | noun | One slot's allocation count, held in the slot's `alloc_gen` counter, that identifies the slot's current allocation for a delayed match. |
 | annul | verb | To kill an in-flight pass or selection in place, so it issues nothing further. |
@@ -72,7 +73,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | early-fired record | noun | The persistent record, per cflow on the scalar path and per uop on the vector path, that an early completion has fired and its compensating real is still owed. |
 | echo | noun | A response to an earlier request, tracked from the request until the response is matched or dropped. |
 | endpoint | noun | One bit position of one table entry presented to one consumer in one cycle. The array-read budgets price a read in endpoints (Block §0). |
-| echo hold | noun | The hold on an entry's free until every echo issued under the entry's uop has landed and been matched or dropped. |
+| echo hold | noun | The hold on an entry's free until its pass is settled and every echo issued under the entry's index has landed and been matched or dropped. The pass bits cover the window before an echo issues. The echo bits cover each echo after it issues. |
 | exec context | noun | The slot's mask, latched by one call behind one flag. |
 | fan-out | noun | The broadcast of one squash signal to every subscribing block. |
 | fate edge | noun | The s3 `enqueue` edge at which a pass ends: a complete fate frees the entry and a replay fate reuses the entry. |
@@ -100,6 +101,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | index-last sibling | noun | The sibling uop whose `uop_idx` equals `uopNum − 1`. |
 | initialising write | noun | A write in the policy-fill form: its byte-key set is an expanded fill range and its data is the policy value. |
 | injector | noun | A testbench surface that drives one frozen port or boundary input with scripted, deterministic events. |
+| kill settlement | noun | The LoadUnit presentation that a killed pass is discarded and issues no further echo. The presentation clears the LRQ entry's pass bit. The entry free then waits on its echo bits only. |
 | knob | noun | A test-only control on an injector, stub, or responder that selects an emitted value, a placement, or a watermark without adding a port or a functional path. |
 | L1DCache | noun | The neighbouring level-1 data cache block. It owns the Sbuffer and the `sbuf_empty` signal. |
 | latch | verb | To record a value in state at an edge, where it stays until a stated clear. |

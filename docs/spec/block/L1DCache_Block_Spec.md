@@ -182,6 +182,8 @@ L1DCache returns the command tag once after the local operation in §3.6.
 CacheCtrl routes each physical departure to the LSQ release path. The event follows §3.7.
 The `snoop_id` field identifies a departure that a snoop caused. A plain departure carries the no-acknowledgment identity.
 CacheCtrl uses the identity to return the LSQ acceptance acknowledgment to PL2 for a snoop departure.
+The port transfers at most one notice in each cycle. CacheCtrl backpressures the port when its release queue has no room.
+A refused notice stays at the head of the notice queue in §2.6. Its payload does not change. No notice drops.
 
 ### 1.16 Observation method `peek_line`
 
@@ -263,7 +265,9 @@ Store results have independent storage. No status waits for space in either resu
 
 A command slot and a snoop slot each retain the physical address and the request identity until completion.
 Separate queues hold departure notices and command acknowledgments.
-An operation reserves space for its notices before it removes a line.
+The departure notice queue holds `EvictNotifyQueueDepth` notices, default 4. It is a first-in first-out queue.
+One cycle stages at most `EvictStageCap` coincident departures, default 3. The three sources are the staged fill, the command slot and the snoop slot.
+An operation reserves space for its notices before it removes a line. A removal without reserved space does not occur.
 
 ### 2.7 Intake and arbitration
 
@@ -416,6 +420,14 @@ Each valid line that leaves by replacement, invalidation or flush generates one 
 A refresh of the same line causes no departure. An absent line causes no departure.
 Two causes for the same removal share one notice. An eviction sends no writeback.
 The first opportunity for delivery is the cycle after removal.
+
+The notice queue serializes coincident departures. It presents the oldest notice first, at most one notice in each cycle on `evict_notify` (§1.15).
+CacheCtrl accepts a notice only when its release queue has room (§3.10, PL2 §5.4). A notice that CacheCtrl refuses stays queued. It presents again in a later cycle.
+Queue space decides the full behavior for each source. No source drops a notice.
+A fill that would evict a line without notice space suppresses. The fill installs nothing and evicts nothing.
+A snoop that would remove a line without notice space defers. The line stays resident until space stands free.
+A command that would remove a line without notice space waits. The command acknowledgment follows the removal.
+The queue depth is a throughput value. A deeper queue absorbs a longer departure burst. It does not change the one-notice-per-cycle rate.
 
 ### 3.8 Backpressure and progress
 
@@ -572,6 +584,7 @@ The system resets the peers with the cache or quiesces outstanding traffic befor
 | Tag replicas and RAM shape | `R + 1 = 4`, each `2 × (NumSets / 2) × (Assoc × TagWidth) = 2 × 32 × 304 bits` |
 | `MicrotagWidth`, microtag replicas | `8` bits, `R = 3` |
 | `NumSbufLines`, `ResponseBufferDepth` | `16`, `16` |
+| `EvictNotifyQueueDepth`, `EvictStageCap` | `4`, `3` |
 | `MaxDeferrals` | `8` eligible losses |
 
 ### 7.1 Configuration constraints

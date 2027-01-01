@@ -651,6 +651,18 @@ Exactly one event reaches the LSQ for each external invalidation, including an a
 PL2 waits for its acceptance and all required local acknowledgments before the final response.
 The event path has independent capacity. It cannot wait for a demand response behind the snoop.
 
+CacheCtrl consolidates the two event sources into one release queue. The queue holds `ReleaseQueueDepth` events, default 8, a power of two of at least 2.
+The first source is the L1DCache departure notice on `evict_notify` (L1DCache §1.15, §3.7). It covers a resident line departure, plain or snoop-caused.
+The second source is the PL2 `release_event` for an absent line. It always carries a snoop identity.
+Each source transfers at most one event in each cycle. CacheCtrl backpressures a source when the queue has no room for its event.
+A backpressured event stays at its source. No event drops. A plain departure and an absent-line event never both occur for one external invalidation.
+The queue presents events to the LSQ in queue order, at most one event in each cycle. The LSQ boundary accepts one event in each cycle and acknowledges acceptance in that cycle.
+When both sources present in one cycle, the departure notice enters the queue before the absent-line event. Queue order is the only order between the two sources.
+A snoop event returns `release_ack` with its `snoop_id` only after the LSQ accepts the event. CacheCtrl holds the acknowledgment until PL2 accepts it.
+A plain departure carries the no-acknowledgment identity. It returns no `release_ack`.
+The acknowledgment means LSQ acceptance. It does not mean the LSQ order mark is visible. The mark registers at acceptance and is visible to queries in the next cycle. A registration born in the acceptance cycle takes the born-released fold (RAR §3.1).
+The queue depth is a throughput value. Sustained departures above one in each cycle fill the queue and backpressure fills, snoops and commands. No event is lost.
+
 On a local replacement PL2 also waits for each required L1 withdrawal.
 A D-cache departure supplies its own release event. An absent D-cache copy creates no synthetic external event for local replacement.
 
