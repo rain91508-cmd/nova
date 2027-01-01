@@ -30,22 +30,30 @@ total CAM request ports stay unchanged. Default
   allocates in its own bank only. A full bank
   Nacks with `C_RAW`. The wake reads the own
   bank only (`raw_bank_full[bank]`).
-- Each bank accepts at most `RawBankPorts`
-  queries into P0 in each cycle. Excess queries
-  wait in the bank FIFO queue, depth `P0Slots`.
-  A slot that finds its queue full stalls at its
-  presenter. The accept mask reports queue entry.
-  The STA lane holds, or the deferred fire stays
-  pending. No query drops.
+- Three events are distinct. Presentation is a
+  slot arriving at its bank in one cycle. Queue
+  acceptance is the slot entering the bank FIFO
+  queue, reported by the accept mask in the
+  presentation cycle. P0 acceptance is the slot
+  leaving the queue into the detection pipeline.
+  Each bank P0-accepts at most `RawBankPorts`
+  queries in each cycle. Excess queries wait in
+  the bank FIFO queue, depth `P0Slots`. A slot
+  that finds its queue full stalls at its
+  presenter, the STA lane or the deferred-fire
+  source, and presents again in the next cycle.
+  No query drops.
 - The `need_check` and bypass snapshot forms at
   presentation and rides the queue record. Queue
   wait therefore keeps the residence semantics.
   A registration after presentation takes no part
   in that query.
-- Settle fires at acceptance plus 3 cycles for
-  each slot. A presentation settles at its last
-  slot. Pulses fire in presentation order for
-  each channel. The PSQ `settle_record` is a
+- Settle fires at P0 acceptance plus 3 cycles
+  for each slot. A presentation settles at its
+  last slot. Pulses fire in presentation order
+  for each channel. The two channels are the
+  site-1 STA channel and the site-3 deferred
+  channel. Order is per channel, not global. The PSQ `settle_record` is a
   per-channel FIFO. A pair pushes at queue
   acceptance. The deferred `deferred_fired` bit,
   the StoreSet mark, and the StoreUnit notice
@@ -66,10 +74,14 @@ total CAM request ports stay unchanged. Default
 Judgment calls, strikeable: queue depth
 `P0Slots` for each bank, derived, not a separate
 parameter. The snapshot forms at the successful
-presentation. A slot stalled at its presenter
-snapshots at its later acceptance into the
-queue, so a load that registers during the stall
-can take a spurious nuke. That case needs a full
+presentation, the cycle the slot enters the
+queue, not at P0 acceptance. A slot stalled at
+its presenter snapshots at its later successful
+presentation, so a load that registers during
+the stall is inside the snapshot and can take a
+spurious nuke. A registration after queue entry
+is outside the snapshot, however long the queue
+wait runs. That case needs a full
 bank queue and a forwarded hit in the stall
 window. The cost is performance only.
 

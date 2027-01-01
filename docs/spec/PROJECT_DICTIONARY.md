@@ -15,6 +15,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | allocation generation | noun | One slot's allocation count, held in the slot's `alloc_gen` counter, that identifies the slot's current allocation for a delayed match. |
 | annul | verb | To kill an in-flight pass or selection in place, so it issues nothing further. |
 | annulment | noun | The in-place kill of an in-flight pass or selection, including its revoke and tenancy release. |
+| array-read endpoint | noun | One bit position of one entry presented to one consumer in one cycle. A scan or CAM search costs `R × E × B` endpoints. An indexed readout costs `B × R` (Block §0). |
 | arbiter | noun | A block part that selects one presenter or head from several in one cycle under a stated priority |
 | arrival | noun | The event of one cflow return beat or one cflow return fault reaching the MergeBuffer. |
 | arrival edge | noun | The single evaluation pass that processes all arrivals for one slot in one cycle, after the same-cycle merge. |
@@ -70,6 +71,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | early pair | noun | A uop's early completion signal and the one real completion that must settle it. |
 | early-fired record | noun | The persistent record, per cflow on the scalar path and per uop on the vector path, that an early completion has fired and its compensating real is still owed. |
 | echo | noun | A response to an earlier request, tracked from the request until the response is matched or dropped. |
+| endpoint | noun | One bit position of one table entry presented to one consumer in one cycle. The array-read budgets price a read in endpoints (Block §0). |
 | echo hold | noun | The hold on an entry's free until every echo issued under the entry's uop has landed and been matched or dropped. |
 | exec context | noun | The slot's mask, latched by one call behind one flag. |
 | fan-out | noun | The broadcast of one squash signal to every subscribing block. |
@@ -107,6 +109,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | mark pass | noun | The one cycle in which the parent writes a squash mark to every child |
 | masked-off element | noun | An element the mask excludes: it forms no cflow and takes the mask policy value at initialisation. |
 | match mask | noun | A bit mask over table entries with one bit set for each matching entry. The mask is multi-hot when several entries match. |
+| may-duplicate | adjective | Of a store uop: the uop shape permits two elements to write one address. The bit derives from `vecMode` alone and does not state that a duplicate exists. The indexed and strided forms hold the bit (PSQ §2, StoreUnit §3.1a). |
 | miss-born | adjective | Describing a storeList record that is inserted on an SSIT miss and carries no SSID. |
 | NACK | verb | To refuse a presented request as a whole, so the requester retries the complete request. |
 | nuke | noun | The invalidation of one load and the forced re-execution of that load, fired when an ordering hazard against the load is detected. |
@@ -191,6 +194,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | vacuous completion | noun | A completion whose participating set is empty, so its condition holds with no arrival. |
 | verdict | noun | The SC resolution outcome: the three-term reservation test for a cacheable SC, or the monitor's `exok` for an NC SC. |
 | visibility condition | noun | The RAW registration release test: `is_not_before(visibility_frontier, sq_snap)` (PSQ §3.8). |
+| waive | noun | A recorded ruling that keeps a form whose endpoint count exceeds its array-read budget. The waive covers the excess only and names a reopening condition (Block §0). |
 | wait-behind | noun | The rule that a parked head parks every later arrival of its own thread behind the head |
 | watermark | noun | A scripted fill level of a queue or credit pool, staged through emitted work, at which a test observes admission or drain behaviour. |
 | willRevoke mask | noun | The same-cycle P0 exclusion of entries that this cycle's `revoke` call names, whose registrations are thereby declared void. |

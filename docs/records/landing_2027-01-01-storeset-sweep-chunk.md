@@ -145,3 +145,80 @@ waive. Uncommitted at landing.
   sites and the remaining form
   statements, each under its own
   ruling.
+
+## Clarity expansion, same day
+
+User rule 2027-01-01: a spec landing
+states enough context for
+implementation. Concise text must not
+leave the meaning ambiguous. This
+record and its spec homes were audited
+against that rule. No mechanism
+changed. Derived readings are flagged
+as derived. Residue is listed, not
+invented.
+
+- Mask shape: the state row named
+  exempt_tid_mask[LFSTEntries] and the
+  phase text named
+  exempt_tid_mask[ssid] with a tid
+  bit. The shape read two ways.
+  StoreSetCL 2 now states the two-
+  dimension form: LFSTEntries rows,
+  one bit for each thread in each row.
+  The clear phase tests the bit for
+  the row's own ssid and the row
+  owner's tid. No other bit exempts
+  the row. The mask clears at the
+  snapshot phase start, holds through
+  the clear phase, and a strict sweep
+  neither reads nor clears it.
+
+- Snapshot timeline: the first text
+  priced a slot allocated or cleared
+  after the snapshot. The snapshot
+  itself is chunked, so the read time
+  of one slot is the cursor arrival at
+  that slot. StoreSetCL 3.2 #5 now
+  states the four cases. Allocated
+  before arrival and valid at arrival:
+  the bit sets. Allocated after the
+  cursor passes: no exemption. Cleared
+  before arrival: no bit. Cleared
+  after the cursor passes: the bit
+  stands and the row exempts. The
+  clear phase holds the same timeline
+  for training writes behind and ahead
+  of the cursor. Derived reading,
+  flagged: the cursor-arrival read
+  time is read from the chunked walk
+  form. No sentence stated it before.
+
+- Trigger priority: threshold before
+  strict now states its scope. The
+  priority is a start priority at a
+  free engine only. A running sweep
+  does not stop for a pending sweep of
+  the other kind. Two triggers in one
+  cycle pend both, threshold first. A
+  trigger in the end cycle of the same
+  kind pends one more sweep and does
+  not extend the ending sweep. Derived
+  reading, flagged: no-preemption is
+  read from the one-engine form. No
+  sentence stated preemption or its
+  absence before.
+
+- Cursor form: the cursor starts at
+  row 0 for each phase, advances by
+  StoreSetWalkChunk rows in each
+  cycle, the last chunk can hold fewer
+  rows, the phase ends past the last
+  row, and no row examines twice in
+  one phase. The engine examines rows
+  from the cycle after the start
+  decision.
+
+Residue: code conformance and sweep-
+lag qualification stand as before,
+under LSQ-41.

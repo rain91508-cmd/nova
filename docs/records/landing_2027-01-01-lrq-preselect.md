@@ -189,3 +189,50 @@ Uncommitted at landing.
   on fire only, bounded
   inversion, wake latching for
   non-winners).
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- Notation at Block 0. The wake poll is R1, E60,
+  B49: 2,940 endpoints. Banked selection is E20,
+  B32: 640 endpoints for each bank. The excess
+  over the 512 scan budget stands waived.
+  Preselection lowers no endpoint count. Residue:
+  no per-field split of B49 or B32 stands in the
+  spec.
+- Wake: the step-(3) poll clears `blocking` for
+  every woken entry, winner and non-winner alike.
+  A transient wake latches. `mdp_wakeup`, `C_TM`,
+  and a bank-full level that refills lose no woken
+  entry. `C_DM` holds no `blocking` bit. Its ready
+  gate is combinational in each cycle.
+- Visibility timeline stands at LRQ 3.3 and 4. A
+  poll wake in cycle N preselects in N and fires
+  in N+1. A step-(0) event in N, `C_TM` pulse or
+  `mdp_wakeup` hit, preselects in N+1 and fires in
+  N+2. An s3 fate and an NC/IO diversion take the
+  next-pass form. An already-ready entry in an
+  idle bank fires one cycle after its scan.
+  Removals drop a registered candidate at the
+  same-pass fire recheck. The two wake latencies
+  differ by entry path, not by wake strength.
+- Hold: an s0 arbitration loss holds the candidate
+  registered, rechecked in each cycle, never
+  dropped for that loss. No next preselection loads
+  until fire or drop. A held-cycle scan result is
+  discarded. `pass_in_flight` sets only at s0
+  accept. `C_DM` ready fall drops and never holds
+  the bank. The two arms are opposites by design.
+- Identity is `(lrq_idx, tid, lq_idx, rob_idx)`.
+  No generation field stands. Reincarnation needs
+  an LQ-id wrap. Payload reads at fire, newest
+  value: `resolved_addr`, `mb_link`, walk-fault
+  detail. Preselection consumes no detail record.
+  An accepted born-fault fire consumes it. A
+  detail replaced by an older fault, an s3
+  re-block, and an NC/IO diversion landing each
+  drop the candidate at the recheck.
+- Inversion is inside one bank. Oldest is oldest
+  at preselection. Cross-bank age is not compared.
+  An older entry that wakes after preselection
+  fires after the younger candidate, at most one
+  added cycle in that bank. Rotation advances only
+  on an actual fire.
+

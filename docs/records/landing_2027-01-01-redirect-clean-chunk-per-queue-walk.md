@@ -118,3 +118,56 @@ batches. Uncommitted at landing.
   before walk arrival, credit
   total across both payment
   orders).
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- Notation at Block 0. `redirect_clean` was R1,
+  E128, B5: 640 endpoints. B5 is the range
+  predicate width for each entry. The chunked walk
+  bounds E to `PsqWalkChunk` positions in a cycle.
+- Range merge stands at PSQ 3.7. A range is
+  half-open [`lo`, `hi`) in ring space. The call
+  range is `vsq_snap` to the enqueue frontier at
+  the call. Overlap or touch, no gap position,
+  merges. The merged range takes the older `lo`
+  and the younger `hi`. A head merge keeps the
+  cursor. A disjoint range queues behind older
+  ranges. Queue depth is
+  `ceil((VSQSize / NumEnabledThreads) /
+  PsqWalkChunk) + 1` for each thread, 9 at parity.
+  Residue: a new range that bridges two queued
+  ranges, and the merge order of that case, stand
+  in no spec sentence.
+- Walk rate is `PsqWalkChunk` positions in each
+  cycle, oldest range first, VSQ-id order. A
+  position is one VSQ slot with its whole chain.
+  Length L takes at most `ceil(L / PsqWalkChunk)`
+  cycles. Queued ranges add. Residue: whether
+  each thread queue walks in the same cycle, or
+  one walk serves all threads, stands in no spec
+  sentence. PSQ 4 step 1 states one chunk.
+- Floors, Block 2.6: `PsqWalkChunk` covers the
+  frontier-fold and drain-cursor sustained rates.
+  The redirect clean walk takes no sustained-rate
+  floor past that bound. `VsqWalkChunk` covers the
+  retire rate. `VlqWalkChunk` covers the dequeue
+  rate. `NsqWalkChunk` covers the dispatch hole
+  rate. `MergeBufferWalkChunk` is a progress floor
+  of 1, not a fire-rate floor. Each defaults to
+  16 at every tier. Derived reading, flagged: the
+  NSQ floor reads as sustained in its own bullet
+  and as progress in the MergeBuffer bullet. The
+  two bullets do not agree in words.
+- Consumers test the VSQ `marked` bit by direct
+  index: forwarding, write drops, section 3.9
+  re-issue and deferred fire, drain, frontier
+  skip. Logical death is immediate at the mark.
+  Physical clear lags by the walk. No guard scans
+  the pending ranges. Frontier re-base stands at
+  the call, before the walk.
+- Credit: per-entry frees pay 1 before the phase
+  closes. `cancel_return` at the VSQ free edge
+  pays the derived remainder and closes the phase.
+  Later per-entry frees pay 0. The total equals
+  the remainder at the mark in either order.
+  Data-only parks and closed lives pay 0. Returns
+  fund admission from the next cycle.
+

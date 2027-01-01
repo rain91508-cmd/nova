@@ -65,3 +65,23 @@ record form, pool depth and floor assert,
 per-thread registers, payload change, and
 counter finality. ROB/Decode owns template
 capture.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- `vl_new` resets to the all-ones sentinel. The
+  sentinel reads as unset. No valid bit stands.
+  A fault element never equals the sentinel.
+- `sib_total` is the instruction uop count. Each
+  sibling decrements `sib_unsettled` exactly
+  once, at its first settle event. A retry fault
+  after a delivery fire is no second settle.
+- `alloc_slot` is bundle-atomic. A not-ok bundle
+  changes no slot, credit, record, counter, or
+  reservation. A squash that clears the chunk
+  reservation returns each unspent reserved
+  completion credit once.
+- The 138-bit continuation form above predates
+  the `cont_fs_idx` and release fields. The
+  current record is 154 bits for each thread
+  (MergeBuffer 2, 3.6). The storage total in
+  MergeBuffer 2 excludes it in both forms.
+

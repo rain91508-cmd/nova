@@ -116,7 +116,15 @@ one cycle.
 Code conformance is owed in the deviation
 chat: widened `enq_alloc` payload, entry
 mark fields, `entry_marks` read, the two
-setters, `pair_live` replay form, `w46_duty`
-move, custody capture queue, and deletion of
-the pending table and its squash walk. Queue
-LSQ-27 carries the residue.
+setters, `pair_live` replay form, and
+deletion of the pending table and its squash
+walk. Queue LSQ-27 carries the residue.
+
+Later change, same day: LSQ-32 deletes the
+`w46_duty` bit, the `w46_capture` read, and
+the custody queue described above. The W46
+free duty takes the stamped, pending, and
+freed form of Parent 3.7 point 6. The entry
+marks, setters, and `pair_live` form of this
+landing stand. Read the two W46 bullets
+above as history, not as the current form.

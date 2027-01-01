@@ -192,3 +192,111 @@ landing.
   readout, and the remaining form
   statements, each under its own
   ruling.
+
+## Clarity expansion, same day
+
+User rule 2027-01-01: a spec landing
+states enough context for
+implementation. Concise text must not
+leave the meaning ambiguous. This
+record and its spec homes were audited
+against that rule. No mechanism
+changed. Derived readings are flagged
+as derived. Residue is listed, not
+invented.
+
+- Budgets: B, E, and R had no
+  definition in the spec set. Block 0
+  now defines the three numbers, the
+  endpoint, and the three budgets.
+  Derived reading, flagged: the
+  definitions are read from the audit
+  arithmetic in the records.
+
+- Preselect mapping: PSQ 2 now states
+  the register mapping. Register k of
+  a load slot holds the data of the
+  candidate at batch position k.
+  Preselected-valid bit k belongs to
+  the same candidate. A beat candidate
+  holds its position and preselects no
+  data; its register value is unread.
+  A cbo_zero candidate preselects
+  zeros. An overflow search reuses the
+  registers for each batch, and the
+  select edge overwrites the prior
+  batch. The accumulator holds the
+  youngest supplier data across
+  batches.
+
+- Sampling: the sampling point is the
+  select cycle of the candidate's own
+  batch, on committed entry state. A
+  write_data landing in the select
+  cycle does not enter that batch's
+  preselected data. That landing is
+  late for the batch and takes the
+  data_invalid arm. A landing before
+  the select cycle with dataValid set
+  and no SC resolution pending sets
+  the preselected-valid bit.
+
+- Precedence: the preselected-valid
+  bit, not verify-time dataValid
+  alone, gates the hit arm. PSQ 3.3
+  now states the precedence at settle.
+  Arm 2(b) requires the preselected-
+  valid bit or a cbo_zero candidate. A
+  youngest supplier with dataValid at
+  verify and no preselected-valid bit
+  takes arm 2(c). Arm 2(c) wins over
+  duplicate-pending. Classification
+  still reads verify-time state. Only
+  the data value and its valid bit
+  stand at the select sample. A
+  younger blocker or type-blocked
+  match discards the accumulator
+  supplier data with the count.
+
+- Waive derivation: PSQ 3.3 and 3.5
+  now derive each product. Forwarding:
+  B is VLEN 128, R is LoadPorts 3.
+  Drain: B is VLEN 128, R is
+  DcacheWritePorts 3. The product
+  counts output width for each
+  consumer. The product does not count
+  mux fan-in. The s3 fan-in is
+  ForwardSelectWidth 8. A wider VLEN,
+  more consumers, or a new consumer
+  reopens each waive. Each readout
+  holds its own waive.
+
+- Fallback and L1: PSQ 3.3 now states
+  the fallback in full and its non-
+  force. S3 gives the outcome only, s4
+  reads the pinned winner by direct
+  index, the pin holds one more cycle,
+  classification stays frozen at s3,
+  and completion, writeback, and
+  vector beat routing move to s4. No
+  part of the fallback stands in the
+  current form. LoadUnit 0 now states
+  the L1 misalignment in full: status
+  at C3, data at C4, s3 consumption of
+  forwarding data and LoadDCacheResp
+  data in one stage, no split decision
+  in the current form, and the
+  testbench producer shape as no
+  evidence for composed timing. L1
+  composition or a timing failure
+  reopens the form under a new ruling.
+
+Residue: the L1 s3-data misalignment
+stands open under LSQ-42, as before.
+One further residue is now stated in
+PSQ 3.3, not solved: the waive covers
+the s3 readout product. No budget
+verdict stands for the s2 selection
+read of the entry data array. That
+read has no recorded metric or waive
+in this landing.

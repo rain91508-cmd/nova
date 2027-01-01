@@ -91,3 +91,34 @@ Code conformance is owed in the deviation chat:
 prefilter port, hash and summary fields, per-lane
 select and accumulator, pin, overflow stall and
 nack edge, beat-record fields.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- The park bullet above is superseded. LSQ-34
+  deletes the park forwarding rerun. A park pass
+  fires no fresh `forward_prefilter` and no fresh
+  `forward_query`. The s2 miss stands for the
+  whole park. Replay re-issue still enters at s0.
+- The matched count for overflow is the stage-two
+  survivor count, before exact byte overlap.
+  False positives count toward overflow.
+- The batch partition order is free. Each matched
+  candidate enters exactly one batch. The settled
+  outcome reads the union over all batches.
+- The pin covers every matched candidate from
+  the stage-two match, unselected overflow
+  candidates included. It releases at that
+  candidate's own batch verify. A beat record
+  takes no pin.
+- The epoch side check covers a landing after
+  the stage-one latch and before the stage-two
+  committed-state read. A landing after that
+  read is a post-s2 landing. RAW and visibility
+  own it.
+- The accumulator resets for each query. Its
+  full-cover count is for the youngest supplier
+  uop only. A younger non-supplier match
+  discards the count.
+- At `ForwardHashBits = PAWidth - 12`, no higher
+  segment stands and the verify compare is
+  vacuous. Byte overlap still decides.
+

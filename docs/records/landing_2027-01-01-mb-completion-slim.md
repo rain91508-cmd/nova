@@ -80,3 +80,28 @@ Code conformance is owed in the deviation
 chat: record form, credit admission,
 probe classification, carrier fire gate,
 and the coalesce re-key.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- One completion scan selects up to `VLoadPorts`
+  winners from its snapshot. The chunk bound
+  counts candidates examined, not fires. No
+  winner fires before the scan covers the
+  snapshot.
+- A squash-dropped candidate leaves the snapshot
+  and never fires. If it held the oldest
+  register, the scan restarts on the remainder.
+  A faulted arrival during a clean scan pauses
+  the clean scan. The clean snapshot resumes
+  after a faulted scan finds no ready faulted
+  completion.
+- The `carrier`, `dest_alias_old`, and `squashed`
+  conditions are disjoint by construction. An
+  overlap is a hard assert. No precedence rule
+  stands.
+- A squash that clears a chunk reservation
+  returns each unspent reserved credit once.
+  The credit invariant is: free credits, plus
+  slot-held credits, plus record-held credits,
+  plus unspent reserved credits, equals
+  `CompletionQueueEntries`.
+

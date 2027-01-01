@@ -53,8 +53,14 @@ crosses a bank.
   no forwarding query, and no PA read. The
   lane presents again in the next cycle. Grant
   arbitration serves the longest-waiting
-  presenter first for each bank. An NC request
-  scans no CAM and takes no query port.
+  presenter first for each bank. Waiting age is
+  the count of cycles the presenter has been
+  denied for that bank. A denied presenter
+  therefore outranks a presenter that arrives
+  later. An NC request scans no CAM and takes
+  no query port. It still allocates its
+  registration in its bank in its presentation
+  cycle.
 - No query queue stands inside RAR. That is
   the one form difference from RAW. A queued
   RAR query breaks three couplings: the

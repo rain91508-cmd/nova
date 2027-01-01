@@ -27,11 +27,19 @@ Uncommitted at landing.
   (Parent 3.3).
 - The publication rows read the register
   (Parent 3.4). No VSQ fold and no list
-  stand. The `held` bit sets at the NC arm's
+  stand. Capture and publication are
+  distinct. Capture names the oldest pending
+  SC, cacheable or NC. Publication of the
+  held destination waits for the `held` bit.
+  The `held` bit sets at the NC arm's
   `set_executed` fire, so Commit compares
   the destination from the retire batch
   until the W45 verdict clear. The W45 clear
-  that names the register clears it.
+  that names the register clears it. A head
+  SC that reaches the walk while the register
+  names an older SC is not captured and not
+  dropped. The walk re-runs each cycle and
+  captures it after the clear.
 - Singleton soundness is by serialization,
   stated in the spec: multiple NC SCs can
   hold the VSQ bit at once, but the poll

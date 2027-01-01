@@ -154,3 +154,105 @@ batches. Uncommitted at landing.
   class-predicate loss, jam
   discharge, rotation on fire
   only, one firing for each jam).
+
+## Clarity expansion, same day
+
+User rule 2027-01-01: a spec landing
+states enough context for
+implementation. Concise text must not
+leave the meaning ambiguous. This
+record and its spec homes were audited
+against that rule. No mechanism
+changed. Derived readings are flagged
+as derived. Residue is listed, not
+invented.
+
+- Budgets: B, E, and R had no
+  definition in the spec set. Block 0
+  now defines the three numbers, the
+  endpoint, the scan budget 512, the
+  CAM budget 4,096, and the indexed-
+  readout budget 256. Derived reading,
+  flagged: the definitions are read
+  from the audit arithmetic in the
+  records (R1 E60 B27 = 1,620 here).
+  No record stated the definitions in
+  words.
+
+- Waive in the spec home: LRQ 3.9 did
+  not state the waive. The detection
+  paragraph now states R1, E60, B27,
+  1,620 endpoints, the excess over 512
+  waived, and preselection as a timing
+  fix with no endpoint reduction.
+
+- Fire acceptance: the first text did
+  not state when the fire completes
+  against the sticky-and-ack port. LRQ
+  3.9 and Parent 3.5 now state the
+  form. The presentation loads the
+  parent breaker payload register. The
+  candidate clears and breaker_pending
+  sets at the presentation. The
+  acknowledgment retires the port
+  presentation only. A late
+  acknowledgment does not re-fire,
+  hold the candidate, or clear
+  breaker_pending. The covering squash
+  clears breaker_pending. Derived
+  reading, flagged: the acceptance
+  point is read from the Parent 3.5
+  register form and the one-firing
+  gate. No text stated the acceptance
+  point before.
+
+- Newborn: the birth-pass exclusion
+  stood in LRQ 4 step (5) only. LRQ
+  3.9 now states the full timeline. A
+  newborn entry is no victim in its
+  birth pass. The entry can first
+  stand as a victim in a later pass.
+  An entry born in the fire cycle at
+  the candidate index is not the
+  candidate and drops the candidate on
+  identity or cause.
+
+- Identity: the register fields now
+  state their roles. lrq_idx is the
+  direct index. The triple tid,
+  lq_idx, rob_idx is the match test.
+  The class bit is the recheck
+  selector. No sre_id or payload
+  stands in the register. The LQ-id
+  wrap limit stands as before.
+
+- Jam: the jam fact now states its
+  sampling form in LRQ 3.9. The
+  verdict reads at step (5) after the
+  accept prefix. An accepted element
+  is not refused. Another thread's
+  refusal does not stall this thread.
+  A refusal above free_count zero is
+  not this jam. Discharge forms are
+  named: slot frees and the element
+  accepts, the source stops
+  presenting, or a squash removes the
+  presenting uop. Each form drops the
+  candidate under the refusal term.
+  Another thread's refusal in the fire
+  cycle does not hold the candidate.
+
+- Parent gloss: Parent 3.5 named the
+  victim as the oldest IO/device load.
+  That gloss predates the two-class
+  form. The gloss now states the LRQ
+  3.9 selection and the parent
+  presentation role. No mechanism
+  changed.
+
+Residue: code conformance and stale-
+candidate qualification stand as
+before. The acknowledgment attribution
+sentence on the Commit side stands
+owed with the Commit spec (Parent
+3.5). That debt is not closed here.

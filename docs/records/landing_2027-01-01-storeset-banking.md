@@ -40,8 +40,12 @@ Mechanism landed:
   the defaults at every tier. The bank
   select is the low bits of the SSIT index.
   Each bank holds 256 rows and grants at
-  most 4 dispatch reads in each cycle,
-  program order first.
+  most 4 dispatch reads in each cycle.
+  Program order is the order of the queries
+  in the cycle's dispatch presentation. The
+  earliest queries in that order take the
+  grants. Later queries in the same bank
+  take the denial form.
 - LfstBanks = 4 and LfstBankPorts = 4 are
   the defaults at every tier. The bank
   select is the low bits of the SSID. Each
@@ -56,10 +60,13 @@ Mechanism landed:
   path.
 - The buffered alloc_store SSIT lookup and
   LFST write take the same bank ports. A
-  denied lookup takes the miss form. A
-  denied LFST write drops the write only,
-  and the storeList record keeps its real
-  ssid. Clear edges stay identity-guarded,
+  denied lookup takes the miss form: the
+  storeList record carries an invalid ssid
+  and no LFST write runs. A denied LFST
+  write drops the write only, and the
+  storeList record keeps its real ssid. The
+  two denial forms differ in the ssid the
+  record carries. Clear edges stay identity-guarded,
   so a dropped write leaves no stale slot.
 - Training writes, threshold and strict
   sweeps, and LFST clear and resurrect

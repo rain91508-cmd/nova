@@ -181,3 +181,50 @@ Uncommitted at landing.
   result, blocked hold, rotation
   on fire only, bounded
   inversion).
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- Notation at Block 0. Each scan is R1, E64, B17:
+  1,088 endpoints. The excess over the 512 scan
+  budget stands waived on both lanes. Preselection
+  is a timing fix. It lowers no endpoint count.
+  Residue: at `DeferredFirePorts` above 1, whether
+  R counts ports and the waive scales with the
+  port count stands in no spec sentence.
+- Multiport form stands at PSQ 3.9. One distinct
+  candidate stands for each deferred-fire port.
+  No `ps_idx` stands in two registers in one
+  cycle. The scan excludes every firing `ps_idx`
+  on both lanes. Derived reading, flagged: the
+  spec states exclusion of firing entries and one
+  register for each port. Distinctness across
+  ports follows from those two statements.
+- Round-robin is across threads, per thread in
+  VSQ-id age, a thread's cflows in link order.
+  Rotation advances only on an actual fire. A
+  preselection, a stale drop, and a blocked hold
+  advance nothing. Residue: one shared rotation
+  or one rotation for each deferred port stands
+  in no spec sentence at ports above 1.
+- Visibility and latency: the scan reads committed
+  state only. A mark or landing in cycle N scans
+  in N+1 and first fires in N+2, absent a queue
+  ahead. Steady state fires one re-issue and
+  `DeferredFirePorts` deferred fires in each
+  cycle, with the next scan in the fire cycle. A
+  stale drop bubbles one cycle. The deferred wait
+  bound is one cycle for each pending fire ahead,
+  plus the preselection cycle. Residue: no matching
+  numeric wait bound stands for the re-issue lane.
+- Blocked: `tlb_txn` full holds the re-issue
+  candidate, with entry-driven priority over a
+  fresh `alloc_tlb_txn`. A RAW bank-queue stall
+  holds the deferred candidate. Both recheck in
+  each cycle. No next preselection runs on that
+  lane or port until fire or drop.
+- `alloc_gen` is 3 bits. The identity is
+  `(ps_idx, tid, vsq_id, alloc_gen)`. The recheck
+  runs in each cycle the candidate stands. A
+  reallocation ticks the generation. The next
+  recheck drops the candidate. No alias span past
+  one recheck interval stands. Payload reads from
+  the entry at fire, newest value, once.
+

@@ -58,6 +58,12 @@ by the per-thread VSQ depth.
   the slot write. The slot tag is invalid,
   dead-derived, or exactly one slice depth
   older than the incoming `vsq_id`.
+  Dead-derived means the slot still holds a
+  stale tag, but the live conjunction above
+  fails for that tag: its VSQ entry is
+  marked, deallocated, or before
+  `psq_cmt_ptr`. The stale contents stay in
+  place until this write overwrites them.
 - Squash runs no drop, no range clear, and no
   tail rewind. VSQ allocation is forward-only
   across squash. Squashed holders die by
@@ -72,7 +78,7 @@ by the per-thread VSQ depth.
   candidate skips placeholder holes, dead
   slots, released slots, and admitted slots by
   the chunked walk. Each cycle examines at
-  most `FrontierWalkChunk` positions. The
+  most `NsqWalkChunk` positions (Block 2.3). The
   promotion fire checks the slot first. The
   slot must be valid, tag-matched, live, and
   parked-derived. A lagging candidate delays

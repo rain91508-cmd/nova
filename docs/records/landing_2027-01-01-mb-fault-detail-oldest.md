@@ -110,3 +110,27 @@ deviation chat: detail record and
 offer rule, trap-fire ownership gate,
 re-latch squash, derived element
 validity, and derived `vl_eff`.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- The detail owner is an instruction, not a
+  slot. The trap fire slot is the sibling with
+  the minimum `fault_elem`. It fires with the
+  detail `FaultInfo`. Exactly one trap fire
+  consumes the record.
+- The re-latch scan runs once, in the carrier
+  fire pass. It picks the oldest `detail_missing`
+  record of the thread. The one squash covers
+  every younger `detail_missing` record. A
+  carrier fire with a truncation squash in the
+  same pass runs no scan.
+- The retry fault element rides in internal SEW
+  units. The presenter converts before the call.
+  The architectural conversion stays at the
+  carrier fire alone.
+- `elem_valid(e)` for an element outside the
+  slot chunk range is not read. Participation
+  (MergeBuffer 2) bounds every read to the slot
+  window. Dropped fault-guard keys set no
+  `byte_arrived` bit, so no dropped element
+  reads valid through a partial beat.
+

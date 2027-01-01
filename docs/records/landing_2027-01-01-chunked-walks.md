@@ -80,3 +80,41 @@ Nova 14c1741. Uncommitted at landing.
 Code conformance is owed in the deviation chat: stored
 frontier pointers, chunk bounds, marked-range
 registers, exact counters, explicit window-cancel test.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- The `FrontierWalkChunk` name in this record is
+  superseded. LSQ-35 splits it into the per-queue
+  `PsqWalkChunk`, `VsqWalkChunk`, `VlqWalkChunk`,
+  `NsqWalkChunk`, and `MergeBufferWalkChunk`.
+  Each defaults to 16. Each floor is in Block 2.6.
+  The PSQ, VSQ, and VLQ floors are sustained-rate
+  floors. The NSQ and MergeBuffer floors are
+  progress floors only.
+- Pointer form, stated at PSQ 3.8: the stored walk
+  pointer names the first non-passing entry, or
+  the enqueue position. The published value is
+  that pointer minus one while a holder stands,
+  and the enqueue position with no holder. The
+  empty-queue sentence above reads in that form.
+- The ready mask is per walk, not one chunk for
+  seven walks at different pointers. Cycle order
+  is re-base, marked-range jump, chunk advance,
+  dealloc clamp. `psq_cmt_ptr` takes no re-base.
+- A marked range is half-open [`lo`, `hi`). The
+  jump target is `hi`. No scan promotes a younger
+  disjoint range into the register. The VLQ
+  register bounds the run and skips no entry.
+- `sq_empty` counters move exactly once for each
+  entry. The barrier count falls at the first of
+  processed and free. A zero-participation store
+  leaves the store-byte count at its declaration.
+- The drain cursor search counts each examined
+  uop once, skipped and deferred uops included.
+  Beats from a found uop take no search count.
+  The cursor resumes at the first unexamined uop.
+  A search with no eligible uop in its chunk
+  issues no beat that cycle and resumes at the
+  next unexamined uop. It restarts at the oldest
+  `canWB` uop only after it examines every
+  resident candidate uop.
+

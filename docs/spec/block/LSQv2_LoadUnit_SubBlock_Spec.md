@@ -17,7 +17,7 @@ A scalar pass runs four stages. It arbitrates and translates at s0, receives the
 
 The LSQv2 variant is declared at Block §0. This file follows that declaration.
 
-- **Stage map.** PSQ `forward_prefilter` fires at s1 (Parent §1.2b W49). RAR `alloc_and_query`, RAW `register`, and PSQ `forward_query` fire at s2 (Parent §1.2b W3). Their registered responses arrive at s3 (PSQ §1.2, §4, RAR §1.2, §4). Forwarding is PA-based and staged (PSQ §3.3). An overflow search settles after s3. The lane stalls until the response settles. Forwarding data stands at s3, with the outcome (PSQ §3.3). The s3 decision also consumes `LoadDCacheResp` data. **L1 timing note.** The L1DCache form gives status at C3, with no load data. The fast data result stands at C4. With C0 at load s0, L1 data stands at s4. The s3 data consumption therefore does not align with the composed L1 path. The misalignment stands noted, not resolved. The testbench producer meets the s3 form. A timing failure, or L1 composition, reopens the stage form. The recorded fallback is the s4 data selection of PSQ §3.3. The fallback is not in force.
+- **Stage map.** PSQ `forward_prefilter` fires at s1 (Parent §1.2b W49). RAR `alloc_and_query`, RAW `register`, and PSQ `forward_query` fire at s2 (Parent §1.2b W3). Their registered responses arrive at s3 (PSQ §1.2, §4, RAR §1.2, §4). Forwarding is PA-based and staged (PSQ §3.3). An overflow search settles after s3. The lane stalls until the response settles. Forwarding data stands at s3, with the outcome (PSQ §3.3). The s3 decision also consumes `LoadDCacheResp` data. **L1 timing note.** The L1DCache form gives status at C3, with no load data. The fast data result stands at C4. With C0 at load s0, L1 data stands at s4. The s3 data consumption therefore does not align with the composed L1 path. The misalignment stands noted, not resolved. The s3 decision consumes forwarding data and `LoadDCacheResp` data in the same stage. The composed L1 path supplies the cache status at that stage and the cache data one cycle later. A forwarding hit and a cache hit therefore stand on different data timing in the composed form. The current form does not split the decision. No s3 outcome-only response stands. No s4 completion stage stands. The testbench producer meets the s3 form. The testbench producer supplies data with the status at s3. That producer shape is not evidence for the composed L1 timing. A timing failure, or L1 composition, reopens the stage form. The recorded fallback is the s4 data selection of PSQ §3.3. The fallback moves forwarding data selection, completion, writeback, and vector beat routing to s4 as one uniform data stage. The fallback then aligns the forwarding data with the L1 data at C4. The fallback is not in force. A new ruling puts the fallback in force.
 - **Cflow pipeline and vector operands.** `execute_vec_load` carries ReadOperand Phase A operands plus the dispatch-latched uop shape `(vecMode, sew, eew, nf, vl, vstart, nsLsElem, field_idx, chunk_idx, ordered, idx_eew)` (Block §3.5(a)). `vl` and `vstart` are instruction-level CSR snapshots. Each uop's slice derives from `field_idx` and `chunk_idx`. LoadUnit never reads a register file or dispatch-time register values. Live-entry LRQ replays depart from the entry's stored `resolved_addr` without re-reading operands, whereas RAW or RAR nukes squash and refetch fresh dynamic instances (Parent §4.2).
 - **Scalar line-granularity split only.** In-line misalignment (including 16 B crossing within one 64 B line) is one bank-mapped cflow natively. Cacheable line-crossing scalar loads split into two cflows (low and high). Each half writes its own bytes to the register file at arrival, with one completion when both arrive (§3.6). Vector unaligned accesses raise at s0a (§3.1 #5) with no fragment machinery.
 - **Direct translation result.** The queue connects directly to the data TLB (MMU §1, §6). LoadUnit consumes `l1_hit` as the data TLB answer source (MMU §3.2) for §3.8 speculation only. The paired VA-indexed probe direct form has no composed producer. The composed paired path is the cache prologue plus the direct data TLB lane (MMU §3.8). NC cflows never early-complete (§3.2 #2).
@@ -231,6 +231,28 @@ A row-5 pass holds its instance's s3 stage in `hold.park`. Each park cycle runs 
 - **Cacheable-only:** plain NC non-accept takes `C_DM` + LRQ ready-gated retry (§3.3 #3). IO/device and NC LR wait at LRQ's commit gate (LRQ §3.3).
 - **No sibling-wait, visibility, or RAR-staging park:** waiting split halves sit in LRQ, and a granted RAR query's `resp[slot]` is deterministic at N+1. A RAR bank-port denial is an s2 presenter stall, not a park. Visibility uses store-side retire hold (VSQ §3.2 #1b) plus RAW nuke (squash and refetch).
 - **Liveness premise:** the modeled D-Cache accepts every cacheable PA read in finite time (PSQ §3.6), bounding park duration without converting cacheable parks to replay.
+**Park timeline.** At s1 the prefilter fires. At s2 the query bundle
+and the first PA-read attempt fire. At s3 a row-5 pass takes
+`hold.park`. In each later park cycle the RAR `requery` scans and one
+PA-read attempt fires, unless the RAR bank port denies the cycle. A
+denied cycle makes no PA-read attempt and owes no RAR response. A
+granted `requery` at cycle N registers `resp[slot]` at N+1. The s3
+fate consumes the latest response. An accepted PA read ends the park
+attempts. The pass then holds in s3, not in `hold.park`, until the
+matched response lands and row 6 completes it. Row priority is row 1
+kill first. Row 4 violation fire is orthogonal to rows 5 and 6. A
+violation response fires row 4 and the park continues.
+**Definitions.** A forward miss is the s2 outcome with no supplier, no
+blocker, and no type-blocked candidate in the window (PSQ §3.3 rule
+1). A registered pass holds a RAW registration from its s2 bundle. An
+unregistered pass holds none, because the visibility frontier had
+passed its `sq_snap` at s2. A candidate-creating landing is a store
+landing that can turn the miss into a hit or an incomplete arm. The
+sites are STA s1, replay re-STA, and the PSQ §3.9 deferred landing. A
+data-only landing writes data to an address-known entry. That landing
+creates no candidate from a miss. This park is the D-Cache-wait park
+only. The walk park under `C_TM`, the LRQ replay wait, and the PSQ
+data-only park are separate mechanisms.
 
 ### 3.6 Scalar misaligned path (line granularity)
 

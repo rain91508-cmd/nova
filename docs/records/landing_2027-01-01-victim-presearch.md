@@ -18,8 +18,11 @@ uncommitted banking, NSQ ring, and
 pending-integration batches. Uncommitted at
 landing.
 
-- At STA s0, a lane that predicts a
-  shortfall registers the window mask only:
+- `W` is the waiting store, the uop whose
+  `write_addr` finds the PSQ free list empty
+  or predicts that outcome. At STA s0, a
+  lane that predicts a shortfall registers
+  the window mask only:
   one bit for each VSQ position in
   `(W, psq_resv_ptr]`, tagged `(tid, W)`
   (PSQ 3.1, StoreUnit 3.1). The prediction
@@ -40,8 +43,12 @@ landing.
   sound. A failed recheck, a false-empty
   mask, a forwarding pin, or an unpredicted
   shortfall stalls the lane one cycle and
-  rescans. One rescan stands. A second
-  failure self-replays `W`.
+  rescans. The rescan repeats the same
+  two-cycle form with a fresh mask: register
+  at the stall cycle, select and recheck in
+  the next cycle. One rescan stands. A
+  second failure self-replays `W`. The lane
+  never loops in the search.
 - Mid-run vector exhaustion starts the mask
   in the allocation cycle before the
   predicted failure. Same-cycle commits

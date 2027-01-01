@@ -162,3 +162,53 @@ batches. Uncommitted at landing.
   `eorn` totals, squash overlap,
   pin deferral, second-commit OR,
   placeholder alias hold).
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- Notation at Block 0. The commit-cycle scans were
+  R1, E128, B24, 3,072 endpoints, and R1, E64, B21,
+  1,344 endpoints. The chunked walk bounds E to
+  `PsqWalkChunk` positions in a cycle.
+- Mask and span stand at PSQ 3.1. One mask bit
+  stands for each VSQ partition slot, indexed by
+  slot. The window is `(target, old psq_resv_ptr]`.
+  `lo` is the first window position. `hi` is the
+  last. The cursor starts at `lo` and advances at
+  most `PsqWalkChunk` positions in a cycle. Empty
+  positions inside the span count in the chunk. A
+  second commit ORs bits in and folds the span:
+  older `lo` and cursor, younger `hi`. Cursor past
+  `hi` with a bit standing resets to `lo`. No bit
+  standing clears the span. Derived reading,
+  flagged: `lo` and `hi` as first and last window
+  positions follow from the window form and the
+  cursor-passes-`hi` rule. No spec sentence names
+  the endpoint values in words.
+- Skip priority: cancel-marked, then `canWB`, then
+  before `state_dealloc_ptr[tid]`. A skip clears
+  the bit and moves no credit, no W34, no `eorn`.
+  The pin deferral tests after the skip arms. A
+  pinned position keeps its bit for the next sweep.
+  Residue: `redirect_clean` clears mask bits in
+  its range in the call pass, so the cancel-marked
+  skip arm is reachable only under a mark order
+  no spec sentence states.
+- Formulas stand at PSQ 3.1. One arrival pays its
+  derived remainder. The chunk sum raises
+  `free_credits`, lowers `outstanding_credits[tid]`,
+  and debits `eorn` as `max(0, eorn - chunk sum)`.
+  W34 fires once for each arrival, at most
+  `PsqWalkChunk` in a cycle. Length L takes at most
+  `ceil(L / PsqWalkChunk)` sweeps, plus pin rounds.
+  Returns fund admission from the next cycle.
+- Folds: the six frontiers plus `psq_cmt_ptr` are
+  the seven folds. A mask position reads false in
+  all seven. The oldest mask position holds every
+  frontier, retire, trap, and head grant included.
+- Alias: a recycled slot aliases a standing bit
+  only after a placeholder or zero-participation
+  free. Guards hold the new occupant. The walk
+  skips under the dealloc arm and pays nothing for
+  the new occupant. The credit key `(tid, vsq_id)`
+  differs, so no record crosses occupants. Queue
+  citations for this landing now stand in the
+  LSQ-37 queue row.
+

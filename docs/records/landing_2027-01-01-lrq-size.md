@@ -59,3 +59,17 @@ Code conformance is owed in the deviation chat:
 depth parameter, tier defaults, and the SMT floor
 assert. No interface change. Entry-id width
 derives from the depth.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- The half form is the tier default, not a
+  constraint. A custom depth needs the Block 2.6
+  floors and `LRQSize % free_width == 0`. A depth
+  of 64 for four threads meets both. A depth of
+  65 meets the SMT floor and fails the invariant.
+- Bank counts are 20 for each bank at parity and
+  8 at minimal, by `bank = lrq_idx mod LoadPorts`.
+  A custom depth that `LoadPorts` does not divide
+  gives counts that differ by at most one.
+- The entry id is `IdxW(LRQSize)` wide: 6 bits
+  at parity, one bit below the old depth.
+

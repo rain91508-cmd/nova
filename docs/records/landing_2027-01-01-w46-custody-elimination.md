@@ -124,3 +124,56 @@ batches. Uncommitted at landing.
   deviation chat (LSQ-32). LSQ-27 residue
   is restated: its w46_duty and custody
   form is deleted by this landing.
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- Notation at Block 0. The deleted CAM is at most
+  16 x 32 x 5, at most 2,560 endpoints. M5 is the
+  `fs_idx` match width at parity.
+- The state table stands at Parent 3.7 point 6.
+  Stamped, pending, and freed are the three free
+  states. Awaiting-regeneration is a pending
+  sub-state with the release compare disabled.
+  Exactly one state is the free source at a time.
+- The release index is inclusive. It names the
+  last sibling itself. The head passes it only
+  after that sibling retires. A whole load in one
+  retire batch captures, then fires, inside the
+  batch sequence. Derived reading, flagged: the
+  spec words are head passes, capture and fire in
+  that order, and fire before capture in a batch.
+- Tid form: the pending register is per thread.
+  Each vec item carries its own `tid`. At most
+  one pending free stands for each thread, since
+  retire is in order and at most one vector load
+  is partially retired. Residue: the vec call
+  also carries a leading `tid`. No spec sentence
+  states whether one vec call mixes threads, or
+  which `tid` value is authoritative. The item
+  `tid` reading above is derived, flagged.
+- W51 and W52 no-match arms: a notice that matches
+  no pending or awaiting register is not lost.
+  The continuation record holds `cont_fs_idx`,
+  `cont_release_rob_idx`, and `cont_release_valid`
+  until the sibling-0 retire presentation captures
+  them through mesh row 24. A second capture
+  overwrites that state and re-enters awaiting by
+  W51. Residue: a W52 notice that matches a
+  pending register outside the awaiting state
+  stands in no spec sentence.
+- Backpressure: a presentation source backpressures
+  past the vec width `max(commitWidth,
+  SquashWidth)`. The squash walk presentation is
+  atomic with `reclaimed`, or the walk holds. No
+  free drops. No skid queue stands. Residue: a
+  pending-register fire that loses the vec width
+  in its cycle stands in no spec sentence. The
+  register-hold reading is derived, flagged, from
+  no free drops.
+- External presentations stand in the Parent 3.7
+  table: dispatch-router stamp, retire-batch
+  stamps, squash-walk stamp, fault or interrupt
+  head. Commit never calls W46. Reset clears the
+  pending register with no fire. The pool
+  invalidates as a whole. No stamped or pending
+  duty survives reset. Thread exit fires a
+  standing pending free, then clears.
+

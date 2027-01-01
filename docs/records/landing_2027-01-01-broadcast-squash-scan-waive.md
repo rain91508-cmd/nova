@@ -118,3 +118,80 @@ landing.
   B times R sites, and the
   remaining form statements, each
   under its own ruling.
+
+## Clarity expansion, same day
+
+User rule 2027-01-01: a spec landing
+states enough context for
+implementation. Concise text must not
+leave the meaning ambiguous. This
+record and its spec homes were audited
+against that rule. No mechanism
+changed. Derived readings are flagged
+as derived. Residue is listed, not
+invented.
+
+- Budgets: B, E, and R had no
+  definition in the spec set. Block 0
+  now defines the three numbers, the
+  endpoint, and the three budgets.
+  Derived reading, flagged: the
+  definitions are read from the audit
+  arithmetic in the records. No record
+  stated the definitions in words.
+
+- Waive scope in the spec home: Block
+  0 I22 named the form and the sites.
+  I22 did not state the waive, the
+  metrics, the boundary, or the
+  reopening condition. I22 now states
+  all four. The waive covers the
+  excess over the scan budget 512
+  only. The form, the mark timing, and
+  every consumer guard stand
+  unchanged. No code conformance is
+  owed.
+
+- Sites: I22 now lists each site with
+  its parity-default metric, one
+  consumer for each site: LRQ E60 B35
+  2,100; RAR E96 B11 1,056; RAW E56
+  B11 616; StoreSet storeList E128 B16
+  2,048 and LFST E64 B128 at most
+  8,192; MergeBuffer E32 B18 576.
+
+- Boundary: the waive covers these
+  sites in this form only. An ordered
+  prefix scan, a priority selection
+  scan, a CAM search, and an indexed
+  readout keep their own budgets and
+  rulings. A site that gains a data
+  readout, a winner select, or an
+  order dependence leaves the class
+  and re-enters the audit.
+
+- Reopening: entry-count growth, a
+  wider predicate, or a second
+  consumer reopens the waive for that
+  site. The terms now state their
+  tests. A parameter change that grows
+  the entry count is growth. A wider
+  identity compare is a wider
+  predicate. A second reader of the
+  boundary or the mark is a second
+  consumer. The recorded remedy is a
+  pipelined broadcast with group-
+  staggered delivery, sound only where
+  a lagging mark is conservative at
+  every consumer, or an entry-count
+  reduction. The remedy takes a new
+  ruling and is not in force.
+
+Residue: none for this class. The per-
+site B derivations (the identity
+widths behind B35, B11, B16, B128,
+B18) stand in the audit record only as
+products. No spec sentence derives
+each B from its identity fields. That
+derivation is listed here, not
+invented.

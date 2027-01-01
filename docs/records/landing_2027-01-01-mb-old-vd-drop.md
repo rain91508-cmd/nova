@@ -77,3 +77,22 @@ Uncommitted at landing.
 Code conformance is owed in the deviation
 chat: slot form, payload changes, fill read
 arbitration, and fill-gated completion.
+
+Clarity expansion (2027-01-01 audit, no mechanism change):
+- `fill_pending` carries an owed byte set. A
+  fault lowering that widens the set updates the
+  request. A lowering after the read grant owes
+  a second fill for the uncovered bytes. No fill
+  coalesces across a grant boundary.
+- The `prev_vec_reg == dest_vec_reg` arm covers
+  the vacuous path too. That uop sets
+  `dst_initialised` at context evaluation and
+  enqueues with no grant wait.
+- A repeat `dst_initialised_set` at a cover
+  grant is idempotent. The first set is the
+  initialization event.
+- Cross-thread fill arbitration is any
+  work-conserving round-robin order. Inside one
+  thread, the oldest owed fill wins. The choice
+  changes latency only.
+

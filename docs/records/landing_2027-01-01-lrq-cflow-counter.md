@@ -32,14 +32,23 @@ landing.
   LRQ entry is held until its echoes drop.
 - A squash free subtracts nothing. The
   vacuous squash edge covers the flushed
-  entry. The stale count dies at
+  entry: once the squash frees leave no
+  allocated LRQ entry for the `lq_idx`, the
+  `squash_cancel` delivery releases the VLQ
+  hold. The counter value plays no part in
+  that delivery. The stale count dies at
   re-allocation. This keeps the delta port
   at write width four: no bulk squash
   decrement stands.
 - Judgment call, strikeable: the
   no-same-pass-increment term. A generation
   accept and a last free for one entry in
-  one pass net in the counter. The edge
-  waits for the new cflow's free.
+  one pass net in the counter. Example: the
+  count stands at 1, one cflow frees, and
+  one new cflow accepts in the same pass.
+  The count stays at 1 and no edge fires.
+  The edge waits for the new cflow's free.
+  The term reads the pass's increment, not
+  the net delta.
 - Code conformance is owed by the deviation
   chat (LSQ-30).
