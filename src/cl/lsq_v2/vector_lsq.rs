@@ -2,6 +2,7 @@
 //! addressing-mode formulas, `fs_idx` dispatch latch, and per-uop `iq_idx` tracking
 //! (`docs/spec/block/LSQv2_VectorLSQ_SubBlock_Spec.md`).
 
+use crate::cl::lsq_v2::config::VLOAD_PORTS;
 use crate::cl::lsq_v2::types::{self, UopId, VecLsqUop};
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
@@ -310,6 +311,15 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
     #[callee]
     pub fn accept_vec_uop(&mut self, req: VecAcceptUopReq) -> VecAcceptUopResp {
         assert!(req.tid < NT, "VectorLSQ::accept_vec_uop tid out of range");
+        // Defense of the §1.1 bound at the callee: at most
+        // VLoadPorts accepts per cycle, load and store shared.
+        // Dispatch enforces the budget at the producer; a second
+        // accept in one cycle is a producer protocol error, named
+        // here instead of overflowing pending_accept downstream.
+        assert!(
+            self.pending_accept.len() < VLOAD_PORTS,
+            "VectorLSQ::accept_vec_uop over VLoadPorts per cycle (shared vec load+store accept budget)"
+        );
         pure::validate_vec_uop(req.uop, req.is_load);
 
         let resolved_fs_idx = if req.is_load {
