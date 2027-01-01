@@ -1613,6 +1613,72 @@ fn wakeup_correction_and_psq_query_wiring() {
     h.board.check();
 }
 
+/// LoadUnit 3.8 invariant: a younger on-time paired load
+/// behind an older same-lane load whose s3 fate is still
+/// parked (L1 miss) cannot complete at the blind-pop promise,
+/// so its early pop must not stand un-NACKed: consumers read
+/// operands unconditionally at early + ISS_LAT + 1.
+#[test]
+fn wakeup_younger_hit_behind_older_miss_same_lane_no_standing_early() {
+    let mut h = Harness::build();
+    h.ticks(2);
+    h.refill_line(0x2000);
+    // Train the fast-return prediction.
+    h.program(hit_plan(0x2000));
+    let (rob0, lq0) = h.issue_load(0x2000);
+    h.board.expect_status(0, lq0 as usize, 0, true, false);
+    h.board
+        .expect_echo(0, lq0 as usize, 0, extract(0x2000, 0, 4));
+    let _ = h.wait_scalar(rob0);
+    h.wait_acct_closed();
+
+    // Older miss parks its lane at s3; younger hit issues
+    // behind it on the same lane while the miss is in flight.
+    h.pl2.borrow_mut().delay = 20;
+    h.program(hit_plan(0x4040));
+    let (rob_old, lq_old) = h.issue_load(0x4040);
+    h.board.expect_status(0, lq_old as usize, 0, false, false);
+    h.board
+        .expect_echo(0, lq_old as usize, 0, extract(0x4040, 0, 4));
+    h.ticks(4);
+    h.program(hit_plan(0x2000));
+    let (rob_y, lq_y) = h.issue_load(0x2000);
+    h.board.expect_status(0, lq_y as usize, 0, true, true);
+    h.board
+        .expect_echo(0, lq_y as usize, 0, extract(0x2000, 0, 4));
+    let r = h.wait_scalar(rob_y);
+    assert_eq!(r.data, extract(0x2000, 0, 4));
+    let _ = h.wait_scalar(rob_old);
+    h.wait_acct_closed();
+    let wakes_y: Vec<u8> = h
+        .wake_log
+        .iter()
+        .filter(|(_, w)| w.rob_idx == rob_y)
+        .map(|(_, w)| w.kind)
+        .collect();
+    assert!(
+        wakes_y.is_empty() || wakes_y == vec![WAKE_EARLY, WAKE_NACK],
+        "younger hit behind older same-lane miss left a standing early pop: {wakes_y:?} wakes={:?} pro={:?} status={:?} resp={:?}",
+        h.wake_log
+            .iter()
+            .map(|(c, w)| (*c, w.rob_idx, w.kind))
+            .collect::<Vec<_>>(),
+        h.pro_log
+            .iter()
+            .map(|(c, p)| (*c, p.lane, p.idx))
+            .collect::<Vec<_>>(),
+        h.status_log
+            .iter()
+            .map(|(c, st)| (*c, st.lane, st.idx, st.hit, st.data_on_time))
+            .collect::<Vec<_>>(),
+        h.resp_log
+            .iter()
+            .map(|(c, r)| (*c, r.lane, r.idx))
+            .collect::<Vec<_>>()
+    );
+    h.board.check();
+}
+
 /// ADR-0010 / L1DCache section 3.3: a squash through the C1
 /// edge wins over a direct-DTLB hit. The continuation carries
 /// `pa_valid = 0`, no demand and no data echo are owed, and no
