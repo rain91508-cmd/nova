@@ -131,6 +131,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | placeholder | noun | A queue entry that occupies a program-order position for an instruction with no memory access of its own, such as a fence or an acquire-load anchor. |
 | policy value | noun | The value an undisturbed element takes: all-ones, or the previous register value, per the tail and mask policies. |
 | preselected candidate | noun | The identity a selection scan registers in one cycle for a recheck and fire in the next cycle. The register holds no payload. |
+| preselected data | noun | The data of a selected forwarding candidate, latched in the select cycle for the winner selection in the verify cycle. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
 | promotion head | noun | The oldest parked entry of one owner, as the promotion candidate |
 | raw-check-complete | adjective | Of a store uop: the uop’s RAW check has settled. One of the two retire-gate facts. |
@@ -173,6 +174,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | soft partition | noun | One table shared across threads with no rows reserved per thread: the thread is folded into the index or carried as an owner field, so one active thread can use the whole table. |
 | squash | verb | To cancel an instruction range and everything younger than it. |
 | squash mark | noun | The per-slot logical-death indication a squash sets in one pass, before the physical free. |
+| sweep | noun | A periodic table clear that a cursor walks over bounded row chunks in successive cycles, at most `StoreSetWalkChunk` rows in each cycle (StoreSetCL §3.2 #5, §3.5). |
 | squash-breaker | noun | The LRQ-full escape that fires one squash when the array is full and no resident entry can make progress. |
 | stale arrival | noun | An arrival for a slot's earlier occupant, identified by a mismatched entry identity. |
 | strict | adjective | Describing a load that waits for all older stores' addresses, not only a predicted producer. |
