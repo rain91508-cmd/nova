@@ -62,11 +62,12 @@ Mesh numbers are stable ids. Number 3 is retired and is never reused. Rows 5 and
 | 19 | direct data TLB lanes | Each requester edge | Each requester edge has a dedicated lane (§3.4). No parent queue exists. A load lane holds in s0 until its lane accepts. An L1 hit or fault bypasses the tracker. A miss notice allocates a tracker entry. A PSQ re-issue retries while the tracker table is full. No accepted request drops. |
 | 19a | direct data TLB tracker | The parent | One entry for each L1-miss walk. The entry carries `valid`, the hint key `(is_sq, tlb_hint)`, the owner `tid`, and the allocation age. No incarnation identity stands in the entry. No tag, vaddr, or cmd field exists. The tracker does no duplicate detection. Duplicate suppression is the MMU's duty. The MMU emits exactly one miss notice for each accepted request incarnation. The MMU emits exactly one walk answer for each accepted request incarnation. A re-presentation of a tracked incarnation is MMU-internal. A re-presentation of a tracked incarnation emits no second notice. A walk answer frees the oldest entry whose hint key it matches. The requester slot that owns the hint is held until its echo is matched and dropped, so no two live incarnations share one hint key. `tlb_walk_done[tid]` holds when no tracked walk for the thread is outstanding. An L1 hit or fault allocates no entry and is never counted. A miss notice allocates the entry, load and store together. Every accepted miss notice allocates a fresh entry from the free list. No allocation path compares the notice against live entries. The per-thread outstanding count and the allocation age are the tracker's only derived state: the count drives `tlb_walk_done[tid]`, and the age orders slow-channel answers. The depth is `DtlbTrackerEntries`, default 16 at every tier (Block §2.2). The lane count bounds presentation rate only. A walk holds its entry across many presentation cycles. A full tracker does not accept a miss notice: a load lane holds in s1 with its walk answer held, and a store re-issue retries. No accepted request drops. Walk answers land on `SlowWalkChannels` slow channels (Block §2.3), at most one answer for each channel in each cycle. The tracker entries bound the channels. When more answers are ready than channels stand, the oldest tracked walks answer first. Age is miss-notice allocation order. A younger ready answer holds in the MMU. No answer drops. A hit answer may overtake an older miss answer. Each answer matches its own hint. Three accept events are distinct. A lane accepts a `translate_req` at issue. The MMU accepts that request incarnation for translation. The tracker accepts a miss notice when it allocates an entry. A full tracker accepts no miss notice, and the request holds at its lane or retries. An L1 hit or fault answer allocates no entry. One incarnation is one accepted request issue. A re-presentation of that issue before its walk answer is the same incarnation. The hint hold is the requester slot. On the load side, the hint hold is the LRQ entry, held under its echo bits (LRQ §3.5). On the store side, the hint hold is the `tlb_txn` slot. The `tlb_txn` slot is freed only at its `translate_result` landing, never on kill (PSQ §2). Age is miss-notice allocation order. The age orders the oldest-match free and the slow-channel answer arbitration. |
 | 19b | `mb_free_count` | MergeBuffer | Load admission reads the count (§3.1 #2). |
-| 20 | `rar_full`, `rar_bank_full[bank]` | RAR | LoadUnit s2 reads the per-request bank judgment. The LRQ reads the own-bank flag at the `C_RAR` wake. Each flag is `free_count[bank] < LoadPorts`. `rar_full` is every bank full in that form. |
-| 21 | `raw_full`, `raw_bank_full[bank]` | RAW | LoadUnit s2 reads the per-request bank judgment. The LRQ reads the own-bank flag at the `C_RAW` wake. Each flag is one RAW bank FreeList `empty`. `raw_full` is every bank empty. |
+| 20 | `rar_full`, `rar_bank_full[bank]` | RAR | LoadUnit s2 reads the per-request bank judgment. The LRQ reads the own-bank flag at the `C_RAR` wake. Each flag is `available[bank] == 0` (RAR §3.5). `rar_full` is every bank full in that form. The wake term is a hint. The woken lane re-arbitrates. |
+| 21 | `raw_full`, `raw_bank_full[bank]` | RAW | LoadUnit s2 reads the per-request bank judgment. The LRQ reads the own-bank flag at the `C_RAW` wake. Each flag is `available[bank] == 0` (RAW §3.1 #4). `raw_full` is every bank full in that form. The wake term is a hint. The woken lane re-arbitrates. |
 | 22 | `vsq_free`, `empty`, `recovering` | VSQ (VSQ §1.2, §1.3) | The parent reads the values at the dispatch `rdy()` (§3.1 #2) and at status aggregation (W17). These reads are parent reads, not cross-child reads. |
 | 23 | `lq_free_edge(lq_idx)` condition | LRQ §3.5 delivers the condition | VLQ §3.3 consumes the condition at its hold. The condition is not a port and not a read. The consumer consumes the condition at pass head. An edge delivered in a pass satisfies the hold for the VLQ scan from the next pass. A vacuous delivery satisfies the hold too. |
 | 24 | The continuation capture state `cont_fs_idx`, `cont_release_rob_idx`, `cont_release_valid` (MergeBuffer §2, §3.6) | The MergeBuffer | The parent reads the state at a sibling-0 retire presentation whose stamp names `cont_fs_idx`. The read transfers the awaiting state or the release index into the pending register (§3.7 point 6). |
+| 25 | `state_fence_hold[tid]` (VSQ §2, §3.6 rule 8) | The VSQ | LoadUnit reads the hold with `resp_frontier[tid]` at its fence gate (LoadUnit §3.3 #1). The read is combinational. No fold over the VSQ stands. |
 
 Routing of a `translate_result` is by `tlb_hint`. Routing of a D-Cache response is by `cflow_hint` or the transaction tag. An identification tag's `idx` names the uop's entry for identification only. No field of the tag names a generation. A tag is never a routing key.
 
@@ -85,10 +86,10 @@ The table holds 64 rows. Each row is one call. Each row carries at most one call
 | W1g | Dispatch router → IQ | `iq_dispatch_echo(cluster_id, iq_local_id, entry_id, mb_index, dest_vec_reg, fs_idx)` | The call echoes the dispatch allocation to the IQ. The record index rides this echo. The dispatch router stamps the ROB entry with the same value. |
 | W2 | Issue router and NSQ re-promotion → LoadUnit, VectorLSQ, StoreUnit | `execute_load`, `execute_vec_load`, `execute_store_addr`, `execute_vec_store`, `execute_store_data`, with the frozen payloads including the shape-field tuple | The router issues loads, stores, and vector uops. NSQ re-promotion issues through the same calls. Each execute lane has valid and ready with a one-entry skid (Block §2.3 lane contract). A held valid retries in the next cycle. Squash kills a held valid. |
 | W2a | Parent → MergeBuffer | `vec_exec_context`, fired with `execute_vec_load` | The mask carries this uop's own chunk slice. The slice bits are in chunk order. No destination value rides the call. |
-| W3 | LoadUnit s2 → RAR, RAW, PSQ | `alloc_and_query`, `register`, `forward_query` | The calls are combinational within the pass. The responses are registered. Consumers consume the responses at s3 in the common case. A forwarding overflow stalls the load lane (PSQ §3.3). The overflow return is combinational. A RAR bank-port denial holds the lane's whole s2 bundle for that cycle (RAR §0, LoadUnit §3.3 #2). The grant return is combinational. |
-| W4 | STA s1 → RAW, PSQ, StoreSetCL | RAW `store_addr_writeback` (per-cflow slots), PSQ `write_addr` (one slot per call), StoreSetCL `mark_store_addr_ready(marks)` | The `write_addr` bound is at most `storeAddrPorts + VStoreAddrPorts` calls per cycle. The credit release re-homes to the first call of a uop's allocation. The release decrements the PSQ outstanding counter (PSQ §3.0). `mark_store_addr_ready` fires per uop at the last successful landing. The RAW fire here is site 1 only. RAW returns a per-slot accept mask (RAW §1.1). A slot with a clear accept bit holds at its STA lane and presents again in the next cycle. The accept edge pushes the PSQ settle pair (PSQ §2). |
+| W3 | LoadUnit s2/s3 → RAR, RAW, PSQ | `alloc_and_query`, `register`, `forward_query`; s3 return `revoke`, `disposition_done` | The calls are combinational within the pass. The responses are registered. Consumers consume the responses at s3 in the common case. A forwarding overflow stalls the load lane (PSQ §3.3). The overflow return is combinational. A RAR bank-port denial holds the lane's whole s2 bundle for that cycle (RAR §0, LoadUnit §3.3 #2). The grant return is combinational. |
+| W4 | STA s1 → RAW, PSQ, StoreSetCL | RAW `store_addr_writeback` (per-cflow slots), PSQ `write_addr` (one slot per call), StoreSetCL `mark_store_addr_ready(marks)` | The `write_addr` bound is at most `storeAddrPorts + VStoreAddrPorts` calls per cycle. The credit release re-homes to the first call of a uop's allocation. The release decrements the PSQ outstanding counter (PSQ §3.0). `mark_store_addr_ready` fires per uop at the last successful landing. The RAW fire here is site 1 only. RAW returns a per-slot accept mask (RAW §1.1). A slot with a clear accept bit holds at its STA lane and presents again in the next cycle. The accept edge pushes the PSQ settle pair into that cycle's STA accepted group (PSQ §2, RAW §3.3 #6). A clear accept bit also stands on a full STA settle-group FIFO. |
 | W4a | PSQ entry → DTLB | `translate_req` re-issue, payload (`tag`, `vaddr`, `tid`, `cmd` ∈ {st, atom_w}, `tlb_hint`, `force_virt`) | A Nacked PSQ entry fires the re-issue. No stamp rides the call. The call takes a fresh `tlb_txn` slot. The flag `is_frag1` is 0. The call routes onto the dedicated re-translation lane. The lane is the +1 of the `DTLBPorts` census. A full table is a retry. The requester schedules the retry. A full table never drops a translate. |
-| W4b | PSQ → RAW, StoreSetCL | `store_addr_writeback`, site 3 only, plus StoreSetCL `mark_store_addr_ready(marks)` when the fire completes the translated set | Site 3 is the deferred re-query (PSQ §3.9). The bound is one call per cycle. Sites 1 and 3 share the call. Site 3 produces at most one slot per cycle. Site 3 fires once for each fresh-result landing that clears `no_valid_translation`. On a site-3 slot the `rob_idx` position carries no usable value. No consumer may read that position. A store with `has_exception` never fires. Its check is vacuously complete. A replayed store re-fires as a site-1-class fire on W4. The deferred-fire mark leg rides this row. W4 carries the STA-landing leg. One mark fires per uop in total (PSQ §3.9). A slot with a clear RAW accept bit stays pending and presents again in the next cycle. The mark and the settle pair ride the acceptance edge. |
+| W4b | PSQ → RAW, StoreSetCL | `store_addr_writeback`, site 3 only, plus StoreSetCL `mark_store_addr_ready(marks)` when the fire completes the translated set | Site 3 is the deferred re-query (PSQ §3.9). The bound is one call per cycle. Sites 1 and 3 share the call. Site 3 produces at most one slot per cycle. Site 3 fires once for each fresh-result landing that clears `no_valid_translation`. A store with `has_exception` never fires. Its check is vacuously complete. A replayed store re-fires as a site-1-class fire on W4. The deferred-fire mark leg rides this row. W4 carries the STA-landing leg. One mark fires per uop in total (PSQ §3.9). A slot with a clear RAW accept bit stays pending and presents again in the next cycle. The mark and the settle pair ride the acceptance edge. The pair joins that cycle's deferred accepted group (RAW §3.3 #6). A clear accept bit also stands on a full deferred settle-group FIFO. |
 | W5 | LoadUnit → VLQ | `mark_committed` | The bound is at most `LoadPorts + VLoadPorts` calls per cycle. The callee arity is authoritative. |
 | W6a | LoadUnit and VectorLSQ → LRQ | `generation_alloc`, one combined call per cycle over the union of all sources' generation sets | The call stands in admission order: age order in each thread, round-robin across threads (LoadUnit §3.1a #3). Partial accept is the longest prefix that fits. A refused cflow is re-presented in the next cycle, in that cycle's fresh admission order. The return is combinational and positional: one verdict for each presented element, in presentation order, an `lrq_idx` or a refusal in place. No verdict is keyed by `lq_idx`. Birth writes identity only and no address. The row also carries the `write_resolved_addr` s1 edge statement. |
 | W6b | LoadUnit s3 → LRQ | `enqueue` | The call is the s3 fate edge. The call never allocates. |
@@ -109,7 +110,7 @@ The table holds 64 rows. Each row is one call. Each row carries at most one call
 | W18c | Parent → VLQ | `set_amo_std_done(tid, sets ≤ storeDataPorts + VStoreDataPorts)` and `set_pair_live(tid, sets ≤ 2)` | The STD accept routes through the VSQ entry's `amo_pair_lq_idx` (§3.7 point 4). The replay-free clear and the re-promotion set ride `set_pair_live` (§3.7 point 8). Each write is guarded by `allocated ∧ ¬marked` (VLQ §1.1). |
 | W19 | StoreUnit → Parent | `set_executed(tid, uop_id, fault)`, one fire per store uop | A scalar store fires at the StoreUnit completion edge. A vector store fires at the VStd delivery completion. A zero-participation store fires at the coalesce stage with `fault = none` and no preceding `write_addr`. This edge is also the fan-out of the PSQ zero-participation credit release. The release is the whole reservation, with `psLsElem = 0`. The sibling edge is `write_data` (W24). |
 | W19b | StoreUnit → VectorLSQ | `set_store_delivery_done(tid, uop_id)` | The call is free-internal. The call fires once per store uop at the VStd delivery completion. StoreUnit is the sole producer. The VectorLSQ record free is the sole consumer. |
-| W20 | PSQ → Parent → VSQ | `uop_drained(tid, vec[vsq_id] ≤ DcacheWritePorts)`, one vector call per cycle | Drain pops at most `DcacheWritePorts` beats per cycle, three per cycle at parity. Each id's last beat popped in that cycle. The beat bound therefore bounds the id count. The call fires once per entry on the pop of the last entry of its link list. The fire is trigger (a) of two for VSQ FREE/DEALLOC. Trigger (b) is the retire edge for a no-cflow entry. Trigger (b) needs no parent W-row. This row stays out of trigger (b). |
+| W20 | PSQ → Parent → VSQ | `uop_drained(tid, vec[vsq_id] ≤ DcacheWritePorts)`, one vector call per cycle | Drain pops at most `DcacheWritePorts` beats per cycle, three per cycle at parity. Each id's last beat popped in that cycle. The beat bound therefore bounds the id count. The call fires once per entry on the pop of the last entry of its link list. The fire sets the entry's `resp_sealed` bit (VSQ §2). No later beat can start for that owner. The fire is trigger (a) of two for VSQ FREE/DEALLOC. Trigger (b) is the retire edge for a no-cflow entry. Trigger (b) needs no parent W-row. This row stays out of trigger (b). |
 | W21 | Parent-internal | The identity seam | The pair `(rob_idx, uop_idx)` resolves to `lq_idx` once. The `mb_index` echo rides the same resolution. Both ride the `execute_vec_load` payload (W2). The IQ dispatch echo is the dispatch-edge latch (W1g). The ordering and pairing reads are W18b. This row resolves identity only and adds no second read surface. Operand values never ride the entry marks. |
 | W22 | MergeBuffer → VLQ | `dst_initialised_set(tid, sets ≤ LoadPorts)` | MergeBuffer produces one vec call per cycle. The VLQ applies every element in parallel. Each vector load uop contributes one element at first arrival. The width equals the first-arrival rate. The functional consumer is the MergeBuffer's own per-slot state. |
 | W23 | LoadUnit → IQ, through the parent | `fu_real_complete(mask[IQSize])` | The bound is one call per cycle. The parent assembles the mask as the OR of every producer's completions of the cycle. The call is an end-of-pass edge. The edge fires after both squash fan-out deliveries (LRQ order 5, MergeBuffer order 6). A kill's whole owed set fires in the squash cycle's mask. Nothing queues. A uop named by both the kill notification and the MergeBuffer drop naming sets one bit. The bit fires exactly once. |
@@ -124,8 +125,8 @@ The table holds 64 rows. Each row is one call. Each row carries at most one call
 | W33 | PSQ and NSQ → IQ, through the parent | `replay_notify(tid, vsq_id, instruction_ref)` | The call is not a port. The call fires once per replay. A replay is a PSQ-full search victim selection or an issuing store self-replay. The re-issue rides promotion form through W2 and W4. |
 | W34 | PSQ → Parent and StoreSetCL | `replay_free(tid, vsq_id)` | The call fires at the PSQ §4 step 4 replay-free edge. StoreSet's handler clears addr_ready. StoreSet's handler resurrects the LFST row. The parent's §3.7 handler is the second listener. The handler clears `pair_live` through W18c. The VLQ entry is not killed. The bound is one call per replay-freed uop. The victim and self-replay calls fire in the search pass. A window-cancel call fires at walk arrival (PSQ §3.1), at most `PsqWalkChunk` calls in one cycle. Each handler runs once for each named uop in that cycle. |
 | W35 | LoadUnit s1 → LRQ | `write_resolved_addr(tid, resolved_addr_writes: [(tid, lrq_idx, resolved_addr, memory_type)] ≤ LoadPorts)` | The call applies at the head of the LRQ intra-pass order (LRQ §4 step (0)). The call applies before the step-(1) free evaluation. Sole LRQ address writer. The NC/IO diversion is selectable only from the next pass. |
-| W36 | D-Cache path → VSQ | `set_resp_pending(tid, vsq_id)` | The bound is one call per accepted beat. |
-| W37 | D-Cache path → VSQ | `clear_resp_pending(tid, clears ≤ DcacheWritePorts)` | One vec call per cycle carries every entry whose last outstanding response arrives or drops in that cycle. The call fires for an entry only when no other outstanding-beat record names the entry. The width equals the store response rate. No producer throttle exists. |
+| W36 | D-Cache path → VSQ | `set_resp_pending(tid, vsq_id)` | The bound is one call per accepted beat. Each accept also increments the PSQ `resp_owed` count of the owner (PSQ §2, §3.5). |
+| W37 | D-Cache path → VSQ | `clear_resp_pending(tid, clears ≤ DcacheWritePorts)` | One vec call per cycle carries every entry whose `owed_next` reaches zero in that cycle. The producer folds same-cycle accepts into `owed_next` first (PSQ §3.5). A same-cycle accept for the entry suppresses its clear. The width equals the store response rate. No producer throttle exists. |
 | W38 | Parent → LoadUnit path | `release_amo_hold(tid, releases ≤ DcacheWritePorts)` | One vec call per cycle carries every AMO store half whose VSQ entry frees by drain in that pass. The VLQ clears each named load half's `amo_hold` bit in parallel. The width equals the drain rate `DcacheWritePorts`, not the VSQ free-notify width. An AMO store half frees only by drain. A backlog free (cancel-marked or link-less) releases no hold. |
 | W39 | LoadUnit → LRQ | `dcache_echo_issued`, the SET edge | The bound is at most `LoadPorts` per cycle. The edge is combinational within the pass. |
 | W40 | D-Cache path → LRQ | `dcache_echo_landed`, the CLEAR edge | The bound is at most `LoadPorts` per cycle. |
@@ -137,8 +138,9 @@ The table holds 64 rows. Each row is one call. Each row carries at most one call
 | W46 | Parent → MergeBuffer | `fault_state_free(tid, frees: [(tid, fs_idx)] ≤ max(commitWidth, SquashWidth))` | One vec call in each cycle frees each named fault record. `SquashWidth` is the ROB squash-walk presentation width (external). The parent fires each free exactly once for each vector load instruction, under §3.7 point 6. Commit never calls this row. Only vector loads own a record. A presentation source backpressures when its frees exceed the vec width. No free drops. A free and an allocation of the same `fs_idx` in one cycle order free before allocation, or the allocation excludes the freeing slot. |
 | W47 | Commit → VSQ | `mark_dest_release_pending(tid, marks ≤ commitWidth)` | One vec call per cycle carries every held-dest register match of the cycle's committing overwriters. Commit §3.4 step 3 fires the call on a held-dest register match. The width equals the commit width. Commit never throttles on this port. |
 | W48 | StoreUnit/LoadUnit → Commit | `dest_release_push(tid, dest_phys_reg)` | The call is not a port. Two producers fire it. StoreUnit §3.4 #2's NC arm fires at verdict delivery. LoadUnit fires the load-side release at commit-gated writeback completion (§2, LRQ `release_owed`). The fire condition is the entry's W47 mark. Commit accepts the push into its pending-release holding. Commit pushes the register into its deferred-free FIFO tail. |
-| W49 | LoadUnit s1 → PSQ | `forward_prefilter(tid, reqs ≤ LoadPorts)` | Stage one of the staged forwarding search (PSQ §3.3). The call latches one candidate mask for each slot. A park pass fires no second call (LoadUnit §3.5). |
-| W50 | LoadUnit generation / LRQ free → VLQ | `cflow_live_delta(tid, deltas ≤ 4)` | One vec call carries the aggregated live-cflow counter deltas of the cycle: generation accepts add, normal LRQ frees subtract (VLQ §1.1, §3.3; LRQ §3.5). A counter that reaches zero with no same-pass increment delivers `lq_free_edge`. |
+| W49 | LoadUnit s1 → PSQ | `forward_prefilter(tid, reqs ≤ LoadPorts)` | Stage one of the staged forwarding search (PSQ §3.3). The call latches one candidate mask for each slot. A pass held before the query grant refires the call in each held cycle. A park pass fires no second call (LoadUnit §3.5). |
+| W50a | LoadUnit generation → VLQ | `cflow_live_birth(tid, births: [(tid, lq_idx, count, gen_done)] ≤ LoadPorts)` | Birth plane of the split W50. One vec call in each cycle carries the accepted generation births of the cycle, aggregated for each `lq_idx`. The width is the reachable generation rate. No birth drops. A `gen_done` element states that generation for the entry is complete (VLQ §1.1, §3.3). |
+| W50b | LRQ pending-free drain → VLQ | `cflow_live_return(tid, returns: [(tid, lq_idx, count)] ≤ free_width)` | Return plane of the split W50. One vec call in each cycle carries the returns of the LRQ slots that the pending-free drain pops in that cycle, aggregated for each `lq_idx`. The drain rate bounds the width. No return drops. A counter that reaches zero under the VLQ §3.3 edge rule delivers `lq_free_edge` (LRQ §3.5). |
 | W51 | MergeBuffer → Parent | `cont_capture(tid, fs_idx)` | One call at a split-replay capture (MergeBuffer §3.6). A pending register that names `fs_idx` enters the awaiting-regeneration state (§3.7 point 6). No other pending register changes. A notice that matches no pending register is not lost. The continuation record holds the capture state until the sibling-0 retire presentation captures it (MergeBuffer §3.6). |
 | W52 | MergeBuffer → Parent | `cont_release(tid, fs_idx, release_rob_idx)` | One call when a regenerated suffix is fully accepted (MergeBuffer §3.6). `release_rob_idx` names the regenerated last sibling. A pending register that names `fs_idx` in the awaiting state re-targets to `release_rob_idx` and leaves the awaiting state. A notice that matches no awaiting register leaves the release state in the continuation record. The sibling-0 retire presentation captures `cont_release_rob_idx` from there (MergeBuffer §3.6). |
 | W53 | LoadUnit → LRQ | `pass_kill_settled(tid, settled: [(tid, lrq_idx)] ≤ LoadPorts)` | One vec call per cycle carries every kill settlement presented in that cycle. LoadUnit creates one settlement duty at each held killed lane pass's drop edge (LRQ §3.5). The element presents in that cycle when width remains. Otherwise the element queues in LoadUnit in drop-edge order. Queueing delays presentation only. The pass issues no echo after its drop edge. The element states that the pass is discarded and issues no further echo. Settlements owed above the width queue in LoadUnit. No settlement drops. The LRQ clears the named entry's pass bit only when the entry is allocated, holds `cause = C_KILLED`, and matches the element `tid`. |
@@ -201,7 +203,7 @@ The boundary is a ROB slot. The value `ic_squash_rob_idx` is in the extended for
 | Order | Callee and call | Rule |
 |---|---|---|
 | 1 | VLQ `cancel_after(tid, boundary_rob_idx, boundary_pos, include_inst)` | The VLQ takes the `lq_snap` range directly. The test is `alloc_pos ≥ boundary_pos` in both arms. The VLQ walks its own indexed pointers. No pointer rollback occurs. Marked slots free asynchronously. |
-| 1b | Store continuation capture (not a port) | The parent classifies the boundary against a split vector store before the VSQ and PSQ cancel ranges apply (§3.9). A boundary inside the instruction with a non-empty surviving prefix captures `state_store_continuation[tid]`, unless a surviving prefix uop holds an executed fault. A segment boundary inside a chunk rounds `next_ordinal` down to the chunk start. The order 2 and order 3 cancel starts then extend to the chunk-start VSQ position. The surviving fields of that chunk therefore cancel with the killed suffix. An ordinal-0 boundary captures nothing and clears a standing register. No `canWB` entry enters the extended range. |
+| 1b | Store continuation capture (not a port) | The parent classifies the boundary against a split vector store before the VSQ and PSQ cancel ranges apply (§3.9). A boundary inside the instruction with a non-empty surviving prefix captures `state_store_continuation[tid]`, unless a surviving prefix uop holds an executed fault. A segment boundary inside a chunk rounds `next_ordinal` down to the chunk start. The order 2 and order 3 cancel starts then extend to the chunk-start VSQ position. The surviving fields of that chunk therefore cancel with the killed suffix. An ordinal-0 boundary captures nothing and clears a standing register. No `canWB` entry enters the extended range. A boundary inside an authorized chunk is an illegal presentation (§3.9): the cut defers to the chunk end, and capture sets no partial-chunk `next_ordinal`. |
 | 2 | VSQ `cancel_after(tid, boundary_rob_idx, vsq_snap, include)` | The VSQ takes the `vsq_snap` range. The test is ≥ start in both arms. No enqueue-pointer rollback occurs. Placeholder entries cancel like any VSQ entry. |
 | 3 | PSQ `redirect_clean(tid, boundary_rob_idx, vsq_snap, include)` | The call latches the range in the PSQ clean queue. The PSQ clean walk clears `allocated`, `addrValid`, and `dataValid` for every cflow of a cancelled VSQ entry (PSQ §3.7). The PSQ clean walk also clears the remaining fields `has_exception`, `no_valid_translation`, and `in_flight` for every cflow of a cancelled VSQ entry (PSQ §3.7). The PSQ clean walk advances at most `PsqWalkChunk` range positions in each cycle (PSQ §3.7). Logical death stands at the order 2 VSQ mark. An empty set walks zero times. No special case exists. No credit payment occurs at the mark. The cancel return pays only at the VSQ entry's free edge (order 8c). The PSQ pays the outstanding counter's remainder itself (PSQ §3.7). Each per-entry free decrements the counter by 1. A closed life pays 0. A parked entry that took no credits pays 0. The parent computes no credit arithmetic of its own. Entries with canWB are untouched. A canWB entry inside the cancelled range is a hard raise on the PSQ side. The `tid` is the callee's owner filter over the shared PSQ. |
 | 3b | LoadUnit (not a port) | The kill is stateless and per-pass. The kill reads the redirect register. In-flight cflows die through the redirect kill filter. |
@@ -239,18 +241,18 @@ ROB commit is gated past `psq_cmt_ptr`. The gate is literal. The gate is all-com
 
 The gate reads the published `psq_cmt_ptr` fold through the §1.2a mesh. No dedicated commit-gate port exists. No new term exists beyond the literal all-commit predicate. Trap delivery does not ride this gate. ROB-head trap delivery fires from the head walk’s trap step (PSQ §3.5) for the faulting instruction’s uops, without the fold. A faulting store never commits. The fold reaches the faulting entry on older entries only.
 
-The publication table is per tid. Consumers read the table through the §1.2a mesh. Frontiers stay per-thread values. The VSQ stays per-thread. PSQ-side facts come from owner-filtered reads of the one shared PSQ. An owner-filtered read tests `entry.tid == tid`. The frontier count is six. This table is the publication home. The operative fold definitions are PSQ §3.8's. The vocabulary is Block §0's. The skip term applies to every frontier row. The seven folds are stored pointers. Each fold examines at most `PsqWalkChunk` entries per cycle over its own chunk-width ready mask (PSQ §3.8). The published value is the min-1 form of PSQ §3.8: the holder minus one, or the enqueue position when no holder stands. A published frontier can lag the true fold. Each consumer test stays conservative under the lag. A marked entry never holds a frontier. The marked-range register jumps the walk over the oldest marked range. The dealloc clamp keeps each pointer at or past `state_dealloc_ptr`. The ring-distance non-alias condition is VSQ §3.3b's. The parent adds no mechanism for that condition.
+The publication table is per tid. Consumers read the table through the §1.2a mesh. Frontiers stay per-thread values. The VSQ stays per-thread. PSQ-side facts come from owner-filtered reads of the one shared PSQ. An owner-filtered read tests `entry.tid == tid`. The frontier count is six. This table is the publication home. The operative fold definitions are PSQ §3.8's. The vocabulary is Block §0's. The skip term applies to every frontier row. The seven folds are stored pointers. Each fold examines at most `PsqWalkChunk` entries per cycle over its own chunk-width ready mask (PSQ §3.8). The published value is the exclusive first-unproven position F of PSQ §3.8: the holder itself, the first unexamined position when the chunk budget runs out, or the enqueue position when no holder stands. No minus-one adjustment applies. A published frontier can lag the true fold. Each consumer test stays conservative under the lag. A marked entry never holds a frontier. The marked-range register jumps the walk over the oldest marked range. The dealloc clamp keeps each pointer at or past `state_dealloc_ptr`. The ring-distance non-alias condition is VSQ §3.3b's. The parent adds no mechanism for that condition.
 
 | Published value | Consumer and meaning |
 |---|---|
-| `st_addr_ready_frontier` | The consumer is `C_MA` alone among the gates. The gate tests `is_not_before(st_addr_ready, block_ref)`. The gate is StoreSet's strict gate. RAW §1.4 reads the frontier for diagnosis only. The value is the oldest VSQ entry with store bytes not yet fully address-visible. The value is a VSQ-id prefix pointer. The frontier holds at a barrier VSQ entry until `barrier_processed`. The frontier advances on the cflow's STA-complete or on its drain. The frontier is monotone. A squash re-bases the frontier by the I19 minimum rule. The skip term applies. |
+| `st_addr_ready_frontier` | The consumer is `C_MA` alone among the gates. Strict mode tests the snapshot bound: `is_not_before(st_addr_ready, sq_snap)`. Non-strict mode tests the named predicted store: `is_after(st_addr_ready, block_ref)`. RAW §1.4 reads the frontier for diagnosis only. The value is the oldest VSQ entry with store bytes not yet fully address-visible. The value is a VSQ-id prefix pointer. The frontier holds at a barrier VSQ entry until `barrier_processed`. The frontier advances on the cflow's STA-complete or on its drain. The frontier is monotone. A squash re-bases the frontier by the I19 minimum rule. The skip term applies. |
 | `drain_frontier` | The consumers are AMO-DRAIN and `C_ST`, the drain half of the `C_SMF` wake, and `has_stores_to_wb`. The term `drained` is PSQ §3.5's definition. This row cites the definition. This row does not restate the definition. The frontier holds at a barrier entry until `barrier_processed`. The frontier advances on two conditions. The entry's whole cflow link list is drained and freed. For a placeholder `barrier_processed` holds. The frontier is monotone. A squash re-bases the frontier by the I19 minimum rule. The skip term applies. |
 | `visibility_frontier` | The consumers are the RAW registration and release key, and the PSQ replay re-fire (site-1 class). The visibility condition is PSQ §3.8's. This row cites the condition. The condition carries the barrier clause (Block §0 I18). The frontier advances on a store's check-complete or drain. The frontier is monotone. A squash re-bases the frontier by the I19 minimum rule. The skip term applies. |
 | `retire_ready_frontier` | The consumer is the VSQ retire walk. The walk ANDs its own `executed` conjunct. The value is the oldest VSQ entry with store bytes and an unpassed retire gate. The predicate `retire_ready` is ¬(sta_done ∧ PSQ-resident ∧ check-complete). The candidate set excludes entries settled out as drained, freed, or retired. The predicate `visibility` is `retire_ready ∧ ¬drained`. The two folds coincide in value on every entry. The two folds must not be deduplicated. The distinction is consumer identity and formula presentation. The PSQ produces the per-entry facts `cflow-resident` and `raw_check_complete`. The parent publishes the facts as this frontier. The retire gate is VSQ §3.2 #1b's. The frontier condition and the settled escape are PSQ §3.8's. A zero-cflow placeholder is outside the candidate set. No barrier clause applies to this frontier (PSQ §3.8). The frontier advances on two events. The entry's last cflow becomes PSQ-resident and its RAW check reaches its outcome. The entry settles through FREE/DEALLOC. The frontier is monotone. A squash re-bases the frontier by the I19 minimum rule. The skip term applies. |
-| `psq_cmt_ptr` | The consumers are the ROB commit gate (Commit §3.2) and the derived NSQ-holder release (§3.6 rule 4). The value is the youngest VSQ entry with all older entries' cflows allocated to the PSQ. The pointer advances only over two entry classes. An entry has `sta_done` set and all cflows currently PSQ-resident. An entry is drained. Five entry classes hold the pointer. The classes are pre-STA, Nacked, replay-limbo, partial-run, and check-pending entries. A check-pending entry is resident and not drained. Its RAW check is not yet complete. A `has_exception` entry's check is vacuously complete. That entry does not hold the pointer on this class. Zero-cflow placeholders and barriers are outside the candidate set. A hold is commit-only. The retire walk stops. STA and STD issue continue. Drain of older entries continues. The hold clears by STA progress. Drain feeds the STA progress. The check-pending hold clears when the check outcome lands. That hold does not depend on drain. The pointer is stored state. The chunked walk advances it (PSQ §3.8). The commit gate and the derived NSQ-holder release read this same published pointer. The pointer needs no squash re-base. |
+| `psq_cmt_ptr` | The consumers are the ROB commit gate (Commit §3.2) and the derived NSQ-holder release (§3.6 rule 4). The value is the exclusive first-unproven position F (PSQ §3.8): the oldest entry that holds the fold, or the enqueue position when none holds. Every entry strictly older than F has its cflows allocated to the PSQ or drained. The commit gate blocks at F itself. A named entry X is commit-clear exactly when `is_after(psq_cmt_ptr, X)` holds. The pointer advances only over two entry classes. An entry has `sta_done` set and all cflows currently PSQ-resident. An entry is drained. Five entry classes hold the pointer. The classes are pre-STA, Nacked, replay-limbo, partial-run, and check-pending entries. A check-pending entry is resident and not drained. Its RAW check is not yet complete. A `has_exception` entry's check is vacuously complete. That entry does not hold the pointer on this class. Zero-cflow placeholders and barriers are outside the candidate set. A hold is commit-only. The retire walk stops. STA and STD issue continue. Drain of older entries continues. The hold clears by STA progress. Drain feeds the STA progress. The check-pending hold clears when the check outcome lands. That hold does not depend on drain. The pointer is stored state. The chunked walk advances it (PSQ §3.8). The commit gate and the derived NSQ-holder release read this same published pointer. The pointer needs no squash re-base. |
 | `psq_resv_ptr` | The consumers are the IQ scheduling gate (§3.1 #2, §3.6), the PSQ-full search window (PSQ §3.1), and the derived NSQ parked test (§3.6 rule 4). The pointer initializes to 0 at reset. Any entry younger than the pointer may not schedule in the IQ. The pointer advances per §3.1 #2 and §3.6 rule 0 and rule 2. The pointer retreats only on the PSQ-full search. The retreat target is pre-victim. The retreat target is pre-waiter on an empty search. A squash re-bases the pointer by the I19 minimum rule. The search window is (W, psq_resv_ptr]. The bound W is at-or-younger than `psq_cmt_ptr`. The comparison is non-strict. The pointer lives in the PSQ bundle (PSQ §2). |
-| `data_ready_frontier` | The sole consumer is the LRQ `C_FF` wake. The frontier condition is PSQ §3.8's. This row cites the condition. The producer is the PSQ. The fact `dataValid` is a PSQ entry fact. The pointer is stored state (PSQ §3.8). The `C_FF` wake is `is_not_before(data_ready_frontier, block_ref) ∨ sq_empty`. The `drain` disjunct does not exist in the wake. The frontier is a wake datum. The frontier is never a hold. The skip term applies. |
-| `resp_frontier` | Consumers are the CBO and barrier-entry issue gates, plus the FENCE barrier terms of the `drain` and `visibility` folds (PSQ §3.5, §3.8). The condition is PSQ §3.8's. This row cites the condition. The skip term applies. |
+| `data_ready_frontier` | The sole consumer is the LRQ `C_FF` wake. The frontier condition is PSQ §3.8's. This row cites the condition. The producer is the PSQ. The fact `dataValid` is a PSQ entry fact. The pointer is stored state (PSQ §3.8). The `C_FF` wake is `is_after(data_ready_frontier, block_ref) ∨ sq_empty`. The strict form applies because `block_ref` names the covering store itself. The `drain` disjunct does not exist in the wake. The frontier is a wake datum. The frontier is never a hold. The skip term applies. |
+| `resp_frontier` | Consumers are the CBO and barrier-entry issue gates. The LoadUnit fence gate is a further consumer (LoadUnit §3.3 #1, VSQ §3.6 rule 8). Consumers also include the FENCE barrier terms of the `drain` and `visibility` folds (PSQ §3.5, §3.8). The LRQ `C_SMF` snapshot wake is a further consumer (LRQ §3.2). The condition is `resp_sealed ∧ ¬resp_pending` for each older entry (PSQ §3.8). A clear pending bit alone certifies nothing. Local Sbuffer absorb is the order point (PSQ §3.5). The skip term applies. |
 | `rob_head` | The consumers are the LoadUnit C_SO wake and the VSQ retire walk. The value is the ROB head's slot number. A strictly-ordered load completes only when the load is the head. |
 | `sc_verdict_pending[tid]` | The consumer is StoreUnit §3.4 #2's poll through §1.2a. The value is the held-dest register's `vsq_id` when the register is valid, or none. Only the §3.3 walk captures the register, on the set edge. A marked entry is never published. The register names the oldest pending SC. A younger pending SC publishes after the older verdict clears the register and the walk re-runs (§3.3). |
 | `nc_sc_held_dests[tid]` | The consumer is Commit §3.4 step 3's free-trigger compare. The value is the singleton held-dest register `state_nc_sc_held[tid]` (§2): one (`vsq_id`, `dest_phys_reg`) pair, published only while `held` stands. The `held` bit sets at the NC arm's `set_executed` fire. The register therefore names the SC in its own retire batch and holds the destination until the W45 verdict clear. At most one retired, unverdicted NC SC stands for each thread. A younger head SC takes no `set_executed` while the register names an older SC (§3.3). While the register names an older SC, the younger head SC holds the ROB head until the older verdict clears (§3.3). No list and no VSQ fold stand. A compare match names the one register item. The skip term applies. **Load-side companion (skip-and-release).** No list is published for loads. A commit-gated load with no landed writeback is protected by its own LRQ entry. A commit-gated load is an NC LR or a device load (LRQ §3.3). The LRQ entry holds its `dest_phys_reg` until the writeback. The free trigger's compare also ranges over the hart's live commit-gated LRQ entries. A physical register that is such an entry's destination is not pushed. The trigger sets the entry's `release_owed` mark (LRQ §2) instead. **Compare form**. The compare is a broadcast match over all `LRQSize` entries. At most `commitWidth` committing overwriters present destination keys in one cycle. Every matching live commit-gated entry sets `release_owed` in the trigger pass. No chunk walk stands between the trigger and the set. The bit lives on the LRQ entry and clears at entry free (LRQ §2). The LSQ performs the release itself at the writeback completion. The LSQ fires the destination into Commit's custody on the W48 edge. If the writeback lands before any overwriter commits, no skip engages. The later overwriter's commit frees the destination normally. |
@@ -296,7 +298,7 @@ A replayed store re-issues through W2 and W4 like a fresh dispatch, including pr
 
 **Rule 6 — liveness and release.** Post-commit per-uop drain frees credits on the store's commit (Block §6.4a step 5). That mechanism eventually promotes every parked uop. Head priority (rule 0) is the other half. The per-owner bound is fixed. The head's promotion window is bounded by the drain rate. The window is not bounded by its own thread's arrivals. Rule 0 claims no bound against the other thread's arrivals. A global park exists. The park condition is any thread's NSQ head parked waiting for credits. A parked per-tid head with the running balance below its pre-decoded credit need activates the park. A head candidate still skipping holes counts as a parked head for the park test. The lag activates the park conservatively. The lag never spends the head's claim in another thread. Under the park all following store dispatches park too, in all threads. No dispatch admission takes credits while the park is active. Credits are spent only through the round-robin promotion (rule 2). The park covers store dispatch admissions only. Loads take no PSQ credits. Loads are not blocked. Placeholders never trigger the park. A placeholder's credit need is zero. No deadlock exists. Promotion and drain continue under the park. Parked heads promote one per cycle. The park lifts when no thread has a credit-blocked parked head. Release is derived from the commit pointer (rule 4). A holder is dead-derived when `psq_cmt_ptr` passes the entry. No drop action runs. The derivation has no holder-presence conjunct. The search window (W, psq_resv_ptr] never reaches a released store. The window invariant holds. Every unreleased store in the search window holds a surviving NSQ entry. The over-reserve threshold cross-reference is §3.1 #2 and PSQ §3.0.
 
-**Rule 7 — segment chunk validation probe.** A parked segment-store uop is one whose chunk is the thread's ROB-head store chunk. Such a parked segment-store uop validates without promotion, unless a chunk position holds a standing window-cancel mask bit (PSQ §3.1). That chunk waits for walk arrival. It validates on the fresh run. The parent re-issues its STA half in validate form (translation enumeration only, no `write_addr`, no credit draw, no data half). StoreUnit fires `set_validated` (VSQ §1.1). The chunk leg names the chunk range `[base, base + nf + 1)`. One range broadcast set validates each fault-free entry in the range. A faulting entry takes no set. It sets its VSQ `fault` bit and offers the detail to the per-thread fault detail record, oldest fault wins (VSQ §2). At most `nf` parked fields probe per chunk, in field order. Ordinary scalar STA completion validates on the enumerated scalar leg of the same call. The scalar leg width is `storeAddrPorts`. No producer throttle exists. A redirect or TLBI epoch change clears `validated` on segment entries without `canWB`. The chunk revalidates before any grant. This breaks the credit cycle: admitted fields wait for validation, parked fields validate without the credits their drain would free.
+**Rule 7 — segment chunk validation probe.** A parked segment-store uop is one whose chunk is the thread's ROB-head store chunk. Such a parked segment-store uop validates without promotion, unless a chunk position holds a standing window-cancel mask bit (PSQ §3.1). That chunk waits for walk arrival. It validates on the fresh run. The parent re-issues its STA half in validate form (translation enumeration only, no `write_addr`, no credit draw, no data half). StoreUnit fires `set_validated` (VSQ §1.1). The chunk leg names the chunk range `[base, base + nf + 1)`. One range broadcast set validates each fault-free entry in the range. A faulting entry takes no set. It sets its VSQ `fault` bit and offers the detail to the per-thread fault detail record, oldest fault wins (VSQ §2). At most `nf` parked fields probe per chunk, in field order. Ordinary scalar STA completion validates on the enumerated scalar leg of the same call. The scalar leg width is `storeAddrPorts`. No producer throttle exists. A redirect or TLBI epoch change clears `validated` only in the cancel range, extended to an ungranted chunk start (§3.9). The epoch clear does not reach an authorized chunk. An ungranted chunk revalidates before any grant. This breaks the credit cycle: admitted fields wait for validation, parked fields validate without the credits their drain would free.
 
 Squash pointer rules are fixed. No NSQ entry drops. No tail rewinds. VSQ allocation is forward-only across squash. A rewound tail would misplace re-dispatched stores. Squashed holders die by derivation through the VSQ `marked` bit. Section §3.2 order 7b states the one pointer action. A head candidate inside the squashed range resets to the VSQ enqueue frontier. The reservation pointer re-bases by the I19 minimum rule. The rule is frontier := min(frontier, redirect_boundary), in VSQ-id space, per tid. The pointer skips dead entries as the pointer advances. The commit pointer needs no re-base. The commit gate reads the recomputed fold with no recovery rule.
 
@@ -389,6 +391,180 @@ Store fault detail stays in the VSQ record (§3.9 point 3).
 Pinning sibling 0 in the VSQ is not the form.
 Sibling 0 may retire, drain, and free before capture.
 
+**Chunk authorization (LSQ-53).**
+Context: a segment chunk can exceed PSQ capacity.
+Parked fields validate by probe (rule 7, §3.6).
+Admitted fields can then grant and drain.
+A later cut inside that chunk is unsafe.
+The drained field has no VSQ entry to join.
+A regenerated suffix can repeat a device effect.
+A late fault can restart at the chunk start.
+That restart can also repeat the drained field.
+Purpose: make the chunk indivisible at authorization.
+The rule moves the cut, not the drain.
+Physical drain can take many cycles.
+No globally atomic vector store is promised.
+Another hart can observe a partial chunk.
+Younger same-thread order keeps VSQ order.
+Fence order keeps the response certificate gate.
+
+A segment chunk is `nf + 1` field uops.
+The fields share one `chunk_idx` and one `nf`.
+The fields hold consecutive `uop_idx` ordinals.
+The fields hold distinct consecutive `rob_idx` values.
+The fields hold consecutive VSQ positions.
+Authorization is the first `set_can_wb` grant.
+The grant names any one field of the chunk.
+The producer is the VSQ grant walk (VSQ §3.2).
+The sources are retire, head grant, and trap grant.
+Consumers are Commit, ROB, Rename, and IQ.
+Consumers are also VSQ, PSQ, and the MMU epoch.
+Timing: authorization lands at the grant edge.
+No drain beat of the chunk accepts before it.
+Drain requires `canWB` (PSQ §3.5).
+Lifetime: `canWB` is the authorization evidence.
+The evidence stands until the chunk is safe.
+Chunk-safe means every field holds `canWB`.
+For the ordered form, activation is chunk-safe.
+Activation requires every field `canWB` (StoreUnit §3.5a).
+After chunk-safe, drain and responses can continue.
+The cut can then stand at the chunk end.
+
+No first grant stands unless five terms hold.
+Term 1, present: every field is dispatched.
+Every field is allocated and unmarked.
+Every NSQ holder stands at its VSQ position.
+Term 2, final checks: every field is validated.
+Each `validated` bit is set.
+Each `fault` bit is clear.
+Validation enumerated each active element.
+Validation checked address and permission.
+The probe uses the STA command and privilege.
+The probe uses the STA translation context.
+Term 3, non-speculative: the grant source proves it.
+Retire proves the field commits in order.
+Head grant proves the instruction is ROB head.
+Trap grant proves the chunk is below the fault.
+No older redirect can still cut the chunk.
+No older fault can still cut the chunk.
+No older serialization can still cut the chunk.
+Term 4, reserve to finish: the finish path is held.
+Parked fields are the oldest parked fields.
+Own-head and global park stop younger credit takes.
+The per-thread floor is `MaxFlowNum` credits.
+Each field needs at most `MaxFlowNum` credits.
+Granted fields drain and free credits in order.
+Promotion then takes parked fields in VSQ order.
+No field needs simultaneous PSQ residency.
+The ordered form holds its group reservation.
+That reservation is `nf + 1` `vstd` records.
+Source registers stay held until disposition.
+Term 5, no same-cycle cut: the cut wins.
+Cancel marks land before the retire walk.
+A marked field takes no grant in that pass.
+
+Before authorization, a cut can round down.
+A boundary inside the chunk rounds to its start.
+The whole chunk cancels with the killed suffix.
+The frontend regenerates the whole chunk.
+No field holds `canWB` before authorization.
+No field has retired or drained.
+That statement is an assert at capture.
+Epoch clear covers the whole ungranted chunk.
+Epoch clear clears `validated` and probe `fault`.
+The regenerated chunk validates again.
+After authorization, no cut stands inside the chunk.
+Interrupt, redirect, and TLBI cuts defer.
+The deferred boundary is the chunk end ordinal.
+The boundary is the first ordinal after the chunk.
+Deferral ends at chunk-safe.
+A presented intra-chunk cut is illegal.
+Capture does not repair that presentation.
+The presenter must re-present at the chunk end.
+Rollback state moves as one cut.
+ROB, Rename, IQ, VSQ, and PSQ use that cut.
+No partial rollback state stands.
+
+Fault before authorization traps at chunk start.
+Trap `vstart` keeps the chunk form (VSQ §3.2 #3).
+No byte of that chunk has drained.
+Fault after authorization is not a precise fault.
+Final checks and serialization exclude it.
+A late precise fault offer is an assert.
+A drain response fault is asynchronous.
+That fault uses `nc_store_comp` (Block §3.8).
+That fault causes no `vstart` restart.
+That fault causes no chunk regeneration.
+A fault in a later chunk traps there.
+The authorized chunk is below that `vstart`.
+The authorized chunk completes its drain.
+
+TLBI before authorization clears the chunk epoch.
+The whole ungranted chunk revalidates.
+TLBI after authorization defers to chunk-safe.
+The epoch clear does not reach the chunk.
+The `validated` bits stand through issue.
+Parked-field STA completes under that context.
+Probe validation is binding only under this rule.
+If the MMU cannot defer the invalidation, stop.
+Authorization must wait for serialization then.
+No grant stands on a non-binding probe.
+`tlbi_sync_comp` waits for chunk-safe.
+Existing sync conditions then govern (Block §6.7).
+A younger serialization effect orders after disposition.
+Its speculative execution changes no chunk context.
+
+A second cut before authorization re-captures.
+Capture rounds to the same chunk start.
+`attempt` increments at that re-capture.
+A second cut after authorization coalesces.
+All deferred cuts take the chunk-end boundary.
+The oldest deferred disposition wins.
+A cut after chunk-safe is ordinary.
+Capture then starts at or after chunk end.
+Interrupt latency has no fixed cycle bound.
+The form is remaining chunk work plus drain.
+Remaining work is at most `nf + 1` fields.
+Each field holds at most `MaxFlowNum` cflows.
+Ordinary drain takes `DcacheWritePorts` beats.
+Ordered drain takes one beat in each cycle.
+Ordered beats also wait for each response.
+Credit, data, walk, and response waits add latency.
+Those waits need existing fairness assumptions.
+Interrupt also keeps the drain gate.
+The gate is `!iew_has_stores_to_wb[tid]`.
+That count can fall between chunk fields.
+Commit deferral covers that gap.
+The LSQ count alone does not prove deferral.
+
+Example: `nf = 7`, chunk 2 is ordinals 16 to 23.
+A boundary at 18 before authorization rounds to 16.
+Fields 16 to 23 cancel and regenerate.
+Field 16 then validates with fields 17 to 23.
+The first grant to field 16 is authorization.
+Field 16 can drain and free its VSQ entry.
+A boundary at 18 after that grant defers.
+Fields 17 to 23 grant in VSQ order.
+The cut stands at ordinal 24 at chunk-safe.
+Fields 18 to 23 do not regenerate.
+Field 16 does not drain a second time.
+A TLBI after the field 16 grant also defers.
+No field revalidates under a new mapping.
+No translation fault in field 20 can arise.
+Only an asynchronous drain fault can arise.
+
+External conformance: Commit selects legal cuts.
+ROB and Rename hold chunk state to chunk-safe.
+IQ holds unissued fields to chunk-safe.
+The frontend regenerates whole ungranted chunks.
+The MMU defers TLBI epoch to chunk-safe.
+No Commit, ROB, Rename, IQ, or MMU file changes here.
+Those cut and epoch forms are owed there.
+A zero-participation chunk has no drain effect.
+Authorization is vacuous for that chunk.
+An `nf = 0` chunk is one uop.
+Its grant is already indivisible by `canWB`.
+
 1. **Capture.** Fan-out order 1b classifies the boundary (§3.2).
    The boundary must fall inside a split vector store.
    The surviving prefix must be non-empty.
@@ -418,22 +594,20 @@ Sibling 0 may retire, drain, and free before capture.
    Fan-out orders 2 and 3 extend to the chunk-start position.
    Their chains, credits, and NSQ holders die by existing paths.
    Each credit returns exactly once by those paths.
-   Rounding applies only when no surviving field of that chunk
-   holds `canWB`, has retired, or has drained.
-   Chunk validation can complete before the boundary.
-   A surviving field can therefore hold `canWB` at capture.
-   In that case capture does not round `next_ordinal`.
-   Capture sets `next_ordinal` to the first killed ordinal.
-   The surviving chunk fields keep their positions and effects.
-   Regenerated fields join that chunk for validation.
-   A regenerated field drains only after every field of the
-   chunk stands validated fault-free, surviving or regenerated.
-   When rounding applies, no replaced field has drained.
-   Replacing that undrained chunk duplicates no architectural effect.
+   Rounding applies only before chunk authorization.
+   No field then holds `canWB`.
+   No field has retired or drained.
+   A `canWB` field at capture is an assert.
+   That presentation cut an authorized chunk.
+   Capture sets no partial-chunk `next_ordinal`.
+   Regenerated fields never join a drained field.
+   The whole regenerated chunk validates again.
    Example: `nf = 7`, chunk 2 starts at ordinal 16.
-   A boundary at ordinal 18 rounds to 16 only in the
-   no-`canWB` case. With field 16 drained, capture sets
-   `next_ordinal = 18` and fields 18 to 23 regenerate.
+   A boundary at ordinal 18 rounds to 16.
+   That rounding stands only before authorization.
+   With field 16 drained, no capture stands at 18.
+   The cut defers to ordinal 24.
+   Fields 18 to 23 do not regenerate.
    A boundary inside chunk 0 can round to ordinal 0.
    That capture is not a whole kill. The pre-round prefix
    is non-empty, `valid` sets, and regeneration uses the
@@ -513,6 +687,8 @@ Sibling 0 may retire, drain, and free before capture.
    Before full suffix acceptance, capture re-runs at order 1b.
    The new `next_ordinal` is the new first killed ordinal.
    Segment rounding applies again at the new boundary.
+   Rounding stands only before chunk authorization.
+   An authorized chunk defers the cut to its end.
    The prefix then holds original and regenerated survivors.
    `attempt` increments again at the re-capture.
    After full suffix acceptance, a fresh capture runs instead.

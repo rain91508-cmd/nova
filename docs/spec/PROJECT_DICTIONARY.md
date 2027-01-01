@@ -15,12 +15,14 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | age key | noun | The extended monotone form of a ring index, used for wrap-aware ordering tests. |
 | allocation generation | noun | One slot's allocation count, held in the slot's `alloc_gen` counter, that identifies the slot's current allocation for a delayed match. |
 | annul | verb | To kill an in-flight pass or selection in place, so it issues nothing further. |
+| awaiting disposition | noun | The state of a RAW or RAR registration whose pass can still revoke it by bare `alloc_id`. Logical death can land in this state. Physical slot reuse waits for `revoke`, `disposition_done`, or a confirmed squash kill. |
 | annulment | noun | The in-place kill of an in-flight pass or selection, including its revoke and tenancy release. |
 | array-read endpoint | noun | One bit position of one entry presented to one consumer in one cycle. A scan or CAM search costs `R × E × B` endpoints. An indexed readout costs `B × R` (Block §0). |
 | arbiter | noun | A block part that selects one presenter or head from several in one cycle under a stated priority |
 | arrival | noun | The event of one cflow return beat or one cflow return fault reaching the MergeBuffer. |
 | arrival edge | noun | The single evaluation pass that processes all arrivals for one slot in one cycle, after the same-cycle merge. |
-| bank | noun | The selection partition of the LRQ entries by `lrq_idx mod LoadPorts`. Each bank selects independently and fires into its own LoadUnit instance. The RAW entry partition by the low bits of the compared key field is also a bank (RAW §0). Each RAW bank holds its own entries, FreeList, and query queue. The RAR entry partition by the low bits of the hash key is also a bank (RAR §0). Each RAR bank holds its own entries, FreeList, and query ports. The SSIT row partition by the low bits of the SSIT index is also a bank (StoreSetCL §0). Each SSIT bank holds its own rows and read ports. The LFST row partition by the low bits of the SSID is also a bank (StoreSetCL §0). Each LFST bank holds its own rows and read ports. |
+| available count | noun | One bank FreeList grant count: registered `state_fl_count` minus this cycle's prior confirms. Pending-free bits join only at their drain pop (LQSupport §1.1). |
+| bank | noun | The selection partition of the LRQ entries by `lrq_idx mod LoadPorts`. Each bank selects independently and fires into its own LoadUnit instance. The RAW entry partition by the low bits of the compared key field is also a bank (RAW §0). Each RAW bank holds its own entries, FreeList, and query queue. The RAR entry partition by the low bits of the hash key is also a bank (RAR §0). Each RAR bank holds its own entries, FreeList, and query ports. The SSIT row partition by the low bits of the SSIT index is also a bank (StoreSetCL §0). Each SSIT bank holds its own rows and read ports. The LFST row partition by the low bits of the SSID is also a bank (StoreSetCL §0). Each LFST bank holds its own rows and read ports. The PSQ entry partition by `ps_idx mod PsqBanks` is also a bank (PSQ §0). Each PSQ bank holds its own entries and FreeList instance. |
 | bank conflict | noun | The condition in which two flows of one uop in one cycle target one D-Cache bank. The uop’s formation splits on a bank conflict. |
 | barrier clause | noun | The barrier conjunct of the I18 forwarding condition (Block §0). |
 | beat | noun | One data transfer at the bank width, completed in one cycle. |
@@ -41,7 +43,9 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | cflow return fault | noun | The CalleeIfcCL call that reports one cflow's fault to the MergeBuffer. |
 | cflow-resident | adjective | Of a store uop: every cflow of the uop is allocated in the PSQ. One of the two retire-gate facts. |
 | chain | noun | The sequence of one uop's PSQ entries, linked from the VSQ entry's `link_head` through each entry's `link_next`. |
-| chunk | noun | One uop's contiguous portion of a field, VLEN/SEW elements wide. |
+| chunk | noun | One uop's contiguous portion of a field, VLEN/SEW elements wide. A segment chunk is the `nf + 1` field uops of one element chunk (Parent §3.9). |
+| chunk authorization | noun | The first `set_can_wb` grant to any field of a segment chunk, under whole-chunk validation and reserve terms. No cut stands inside the chunk after it until chunk-safe (Parent §3.9). |
+| chunk-safe | adjective | Of a segment chunk: every field holds `canWB`. Physical drain and responses can still continue (Parent §3.9). |
 | chunk summary | noun | The 8-bit summary of a 64-byte bitmap. One bit names each 8-byte part. A set bit means the part holds a set byte bit (PSQ §3.3). |
 | class-pending bit | noun | A sticky bit that records that one violation class has a presentation waiting for the shared signal |
 | coalesce | verb | To group a vector uop's active flows by line into cflows at the coalesce stage. |
@@ -54,15 +58,17 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | committed-retired | adjective | Of an LRQ entry: marked by the parent commit walk at ROB retire (LRQ §2). The mark releases the commit gate. |
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
 | completion record | noun | The record a clean completion enqueues at its slot's release, carrying the VLQ identity, destination, and completion kind to the fire. |
+| clock gate | noun | The enable term that stops a port or register clock while no work is owed. The gated port presents no request and consumes no grant. |
 | convoy | noun | The promotion pattern under wait-behind: younger stores promote one per cycle at the grant rate while the parked head waits. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
 | credit | noun | One unit of admission capacity. For PSQ this is the unit that a store uop reserves at dispatch. For Decode and Dispatch it reserves one FIFO position. |
 | credit-blocked | adjective | Held only because the shared credit balance is below the entry's pre-decoded need |
 | data condition | noun | The condition `allValid ∨ has_exception ∨ sc_failed ∨ nc_sc_ready` over a uop's cflows (PSQ §3.4). |
-| data-only park | noun | A PSQ entry that holds store data and nothing else, allocated before the uop’s STA lands. |
+| data-only park | noun | A PSQ entry allocated before the uop’s STA lands, with no address or chain place. For a vector uop, the slot is storage and reservation only until reuse. The source stays in the `vstd` record (PSQ §3.2). |
 | deferred candidate | noun | A thread's oldest violating load whose nuke lost the cross-thread merge and waits in the thread's deferred register for its next merge turn. |
 | delivery target | noun | A numbered fan-out row that names where a mark lands, with no sequence meaning |
 | dequeue scan | noun | The per-cycle scan that walks from the dequeue pointer and frees the maximal passable prefix of entries. |
+| discard sink | noun | The s3 disposition for a matched response whose pass outcome is already settled. The response clears its echo and installs its fill. It completes no load and writes no register (LoadUnit §3.4). |
 | dispatch latch | noun | The per-thread held entry that carries an instruction's fault record index across its dispatch spread. |
 | dispatch spread | noun | The sequence of accepts that dispatches all uops of one instruction. |
 | do-not-care | adjective | Carrying no required value: a reader must not depend on the value. |
@@ -73,22 +79,26 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | early-fired record | noun | The persistent record, per cflow on the scalar path and per uop on the vector path, that an early completion has fired and its compensating real is still owed. |
 | echo | noun | A response to an earlier request, tracked from the request until the response is matched or dropped. |
 | endpoint | noun | One bit position of one table entry presented to one consumer in one cycle. The array-read budgets price a read in endpoints (Block §0). |
+| echo gate | noun | The LRQ candidate term `¬echo_pending`. No replay preselection or fire stands while a D-Cache echo is outstanding for the entry (LRQ §3.3). |
 | echo hold | noun | The hold that keeps an LRQ slot allocated while a killed or complete-held entry has a set pass bit or a set echo bit. A pass bit covers a held lane pass that can still issue an echo. An echo bit covers an echo already issued under the entry index. The slot enters the free mask only when both pass bits and both echo bits are clear. No settlement is owed when no lane pass is held. |
 | exec context | noun | The slot's mask, latched by one call behind one flag. |
 | fan-out | noun | The broadcast of one squash signal to every subscribing block. |
 | fate edge | noun | The s3 `enqueue` edge at which a pass ends: a complete fate frees the entry and a replay fate reuses the entry. |
+| fence hold | noun | The per-thread register `{valid, vsq_id}` that names the youngest allocated FENCE entry. LoadUnit holds covered loads until `resp_frontier` reaches the load snapshot (VSQ §3.6 rule 8). |
 | fault detail | noun | The one detailed fault record for each thread. The oldest trap-class fault owns the record. |
 | fault record | noun | The per-instruction record that holds the truncation point and the sibling settlement counters. |
 | fault-only-first | adjective | Describing a load that commits the elements before its first faulting element and truncates there, instead of trapping for the whole instruction. |
 | fill read | noun | The on-demand read of the previous destination register that supplies a policy fill. At most one grant in each cycle. |
+| fill-write reservation | noun | The one registered claim on a VRF write grant in the cycle after a fill read grant. Arrival offers cap below the grant bound in that cycle (MergeBuffer §3.1 #2). |
 | field | noun | One register-sized portion of a segment load's destination, served by its own sibling uops. |
 | fire | verb | To emit a call or a signal in one pass. |
 | fire site | noun | One of the two sites that present store cflows for the RAW check: the STA s1 site or the deferred-fire site. |
 | first-arrival initialisation | noun | The fill, owed from the first arrival or earlier, that writes every non-participating element from the policy value. |
 | forward prefilter | noun | The first forwarding search stage. The stage tests line offset and chunk summary only (PSQ §3.3). |
+| forwarding pin | noun | The hold a staged forwarding search places on a matched PSQ entry until its batch verifies or its owner pass drops (PSQ §3.3). |
 | flow | noun | One element-sized unit of a uop before cflow formation. The flow count of a uop is its `nsLsElem`. A store uop in unit-stride mode reserves a cflow bound instead. |
 | free edge | noun | The edge at which one uop's IQ entry residence ends and its tracking entry drops. |
-| frontier | noun | The published prefix key of one queue: every entry at or below the key satisfies the frontier's condition. The key is the oldest holding entry minus one. If no entry holds, the key is the enqueue tip. The published `visibility` frontier is the single frontier for RAW registration and release. |
+| frontier | noun | The published exclusive first-unproven position F of one queue: every entry strictly older than F satisfies the frontier's condition, and the entry at F is unproven. F is the oldest holding entry itself, the first unexamined position when a walk budget runs out, or the enqueue tip if no entry holds. A snapshot bound S passes under `is_not_before(F, S)`. A named store X passes under `is_after(F, X)`. The published `visibility` frontier is the single frontier for RAW registration and release. |
 | generation | noun | The formation of one cycle's new cflows at their sources, where each new cflow allocates its LRQ entry. |
 | global park | noun | The condition in which one thread's credit-blocked head parks every later store dispatch in all threads |
 | grant | verb | To accept one queued write for issue in the current pass. |
@@ -119,25 +129,30 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | NACK | verb | To refuse a presented request as a whole, so the requester retries the complete request. |
 | nuke | noun | The invalidation of one load and the forced re-execution of that load, fired when an ordering hazard against the load is detected. |
 | offer | verb | To present one write to the write port in a pass. |
+| operand isolation | noun | The gating of compare or mux inputs for an invalid, unselected, or losing operand. The gated operand reads as no candidate and changes no result. |
 | oracle | noun | The expected values a test asserts against, written by hand for the test and never derived from the model under test. |
-| ordered | adjective | Of a store uop: formation enumerates flows from the highest element down. Drain issues its beats in link order, at most 1 beat per cycle. |
+| ordered | adjective | Of a vector uop: element accesses complete in ascending element order. An ordered indexed segment uses the element-major sequencer (StoreUnit §3.5a, LoadUnit §3.1a). |
+| data_bits | noun | Architectural data element width: EEW for ordinary forms, SEW for indexed forms. One element index uses this width (VectorLSQ §2). |
+| element-major sequencer | noun | The rare-path state machine for an ordered indexed segment. It serves all fields of one element before the next element. Field order inside one element is ascending. |
 | over-reserve | noun | Reservation credits taken beyond the free list's current depth, bounded by the over-reserve counter's threshold. |
 | overlay | noun | The merge of buffered store bytes into a younger load's returned data. The load reads accepted store bytes before global visibility. |
 | owner filter | noun | A callee test that selects the shared-instance entries of one thread by the entry's tid field |
 | owner match | noun | The test that an LFST slot's owner tid equals the caller's tid, applied at the dependence match and at each clear site. |
 | park | verb | To hold an entry or a pass in place, not advancing, while a condition it waits on is unmet. |
-| park-reuse | noun | The consumption of a data-only park entry in place as one of the uop’s own cflow entries at its STA. |
+| park-reuse | noun | The consumption of a data-only park entry in place as one of the uop’s own cflow entries at its STA. Reuse clears `dataValid`, even with raw source bytes in the buffer (PSQ §3.2). |
 | parked | adjective | Held in place in the park state. |
 | participating element | noun | An element inside the vector-length window, mask-active, and inside the uop's own element range. |
 | participation set | noun | The set of a uop's elements that participate and so form cflows. |
 | pass | noun | One evaluation of a block's update logic in one cycle. |
 | entry marks | noun | The dispatch marks latched in a VLQ entry: ordering marks, AMO pairing, force_virt, and the load-execute mark, read through entry_marks |
+| partial free group | noun | A free-list drain group with fewer than `free_width` popped bits. Its valid mask names only the popped bits (LQSupport §3.5). |
 | pending-completion queue | noun | The queue of completion records whose slots have released and whose fires wait for arbitration. |
 | pending-free set | noun | The set of entry ids that a `free` call has accepted and that the drain has not yet returned to the allocatable window. |
 | PhysRegFile | noun | The neighbouring physical register file block. Its write ports accept byte-key masked partial writes. |
 | PL2 | noun | The private level 2 cache and coherent request node for the core. |
 | placeholder | noun | A queue entry that occupies a program-order position for an instruction with no memory access of its own, such as a fence or an acquire-load anchor. |
 | policy value | noun | The value an undisturbed element takes: all-ones, or the previous register value, per the tail and mask policies. |
+| potential match | noun | A matched forwarding candidate with no stable verify input, settled as a conservative incomplete outcome at stage two (PSQ §3.3). |
 | preselected candidate | noun | The identity a selection scan registers in one cycle for a recheck and fire in the next cycle. The register holds no payload. |
 | preselected data | noun | The data of a selected forwarding candidate, latched in the select cycle for the winner selection in the verify cycle. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
@@ -154,6 +169,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | replay search | noun | The PSQ-owned search, triggered at a failed allocation or park edge, that returns the youngest eligible replay victim in the reservation window or an empty result. The STA form presearches the window mask at s0 and selects at s1. |
 | held dest | noun | The one retired, unverdicted NC SC destination register a thread holds in the parent edge register until the verdict delivery. |
 | replay-free | noun | The free of a replay search's victim uop, whose entries return to the free list and whose outstanding credit counter remainder is paid in the search's own pass. A window-cancel position takes the same free at walk arrival. |
+| waiting victim | noun | A drain or cleanup target whose removal waits on a forwarding pin and which admits no new pin (PSQ §3.3). |
 | window cancel | noun | The logical cancel of every granted store position younger than a replay search target, latched as a mask at search commit and physically cancelled by a chunked walk at `PsqWalkChunk` positions per cycle, with credit returning progressively at walk arrival. |
 | replay-limbo entries | noun | Entries of a replay-freed store uop that waits for re-STA. They hold the commit pointer until the run is resident again. |
 | reservation | noun | A recorded claim that holds a resource for one owner until its release condition is met. |
@@ -162,9 +178,12 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | residence | noun | The lifetime of one entry in its queue, from the entry's allocation to the entry's free. |
 | responder | noun | A testbench surface that answers a DUT request channel, records what it received, and holds the counters and samplers that tests assert against. |
 | restore | noun | The completion-time write that puts the policy value back over elements at or after a truncation point. |
+| resp_sealed | adjective | Of a VSQ entry: issue-closed, so no later drain beat can start for it. The response certificate is `resp_sealed ∧ ¬resp_pending` (PSQ §3.8). |
+| retained carrier | noun | The one segment completion record that holds its credit after slot release until its finality-gated fire (MergeBuffer §3.4 #6a). |
 | retire | verb | To advance one entry out of the queue at the ROB head after the uop commits: an event distinct from the entry's free. |
 | retire walk | noun | The commit-side scan that retires entries at the ROB head in program order |
 | retire watermark | noun | The highest load position that the ROB retire stream has reached, recorded by `pop_by_retire_pos` and used as an assert oracle. |
+| return credit | noun | One unit of vector beat presentation allowance in a cycle. A reserved fill-write cycle issues `LoadPorts − 1` return credits. Launch and return arbitration respect that count. No credit counter stands. |
 | reverse bank map | noun | The mapping from a byte's line and bank address to its destination element byte. |
 | running balance | noun | The credit figure that each admitted request in one evaluation decrements for the next request |
 | same-pass bypass | noun | The P0 match of a store against the same pass's pending `register` payload, which closes the CAM write-latency window for a same-cycle registration. |
@@ -172,7 +191,8 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | Scoreboard | noun | The neighbouring block that owns destination-register readiness. MergeBuffer completions re-arm its consumers. |
 | scoreboard | noun | The structure that tracks destination-register readiness per uop destination. |
 | segment kind | noun | One of the three segment addressing forms: `SEGMENT`, `SEGMENT_STRIDED`, or `SEGMENT_INDEXED`. |
-| settle pulse | noun | The per-channel pulse the RAW checker emits 3 cycles after a presentation, signalling the check completed, violation or none. |
+| settle group | noun | The successful RAW accepts of one channel in one cycle, held as one ordered unit for the channel settle pulse (RAW §3.3 #6). |
+| settle pulse | noun | The per-channel pulse the RAW checker emits when the oldest settle group completes, signalling the check completed, violation or none. |
 | settled | adjective | Having reached the final outcome of a check, with the outcome recorded and not changeable by a later event in that check. |
 | settled escape | noun | The escape of a forward-data or address wait when the waited store’s data or address is settled (LRQ §3.8). |
 | sibling uop | noun | One of the uops of one instruction, which share one instruction identity and one fault record. |
