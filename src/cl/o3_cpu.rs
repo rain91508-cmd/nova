@@ -1580,8 +1580,9 @@ struct SnoopPortDelta {
     perm_req: PermUpgradeReq,
     txn_req_valid: bool,
     txn_req: WireTxnReq,
-    demand_req_valid: bool,
-    demand_req: WireTxnReq,
+    demand_q: [WireTxnReq; 4],
+    demand_head: usize,
+    demand_count: usize,
     done_valid: bool,
     done: WireTxnDone,
     crit_valid: bool,
@@ -1723,10 +1724,19 @@ pub struct SnoopPortCL {
     st_txn_req_valid: bool,
     #[state(default = WIRE_TXN_REQ_EMPTY)]
     st_txn_req: WireTxnReq,
-    #[state(default = false)]
-    st_demand_req_valid: bool,
-    #[state(default = WIRE_TXN_REQ_EMPTY)]
-    st_demand_req: WireTxnReq,
+    // Demand issue queue (4 entries): a demand held by a
+    // same-line live transaction no longer head-of-line
+    // blocks later independent demand; issue scans oldest
+    // first and bypasses only DuplicateTxn-held entries,
+    // preserving same-line and endpoint-order order.
+    #[state(default = [WIRE_TXN_REQ_EMPTY; 4])]
+    st_demand_q: [WireTxnReq; 4],
+    #[state(default = 0)]
+    st_demand_head: usize,
+    #[state(default = 0)]
+    st_demand_count: usize,
+    #[state(default = 0)]
+    pub state_demand_queue_len: usize,
     #[state(default = false)]
     st_done_valid: bool,
     #[state(default = WIRE_TXN_DONE_EMPTY)]
@@ -1785,8 +1795,9 @@ pub struct SnoopPortCL {
     pending_txn_req: Pending<WireTxnReq>,
     // Registered intake, as the permission seam: PL2 drives
     // demand issue from its once and consumes the completion
-    // in the same once.
-    #[pending]
+    // in the same once. Pipe states that contract: the
+    // queue transfer reads the previous cycle intake.
+    #[pending(vis = pipe)]
     pending_demand_req: Pending<WireTxnReq>,
     #[pending(vis = bypass)]
     pending_tx_req_credit: Pending<u8>,
@@ -1932,8 +1943,10 @@ impl SnoopPortCL {
         self.pending_txn_req.set(req);
     }
     /// PL2 demand issue intake (fill/copyback/NC): held in
-    /// the stash until the adapter issues it (link up, slot
-    /// and queue storage, same-line hazard clear). The
+    /// the 4-entry demand queue until the adapter issues it
+    /// (link up, slot and queue storage, same-line hazard
+    /// clear; a hazard-held entry is bypassed by later
+    /// independent demand). The
     /// completion returns on `demand_txn_done_out` echoing
     /// the owner identity; a malformed shape returns an
     /// error completion instead of dropping the demand.
@@ -2009,8 +2022,9 @@ impl SnoopPortCL {
             perm_req: self.st_perm_req,
             txn_req_valid: self.st_txn_req_valid,
             txn_req: self.st_txn_req,
-            demand_req_valid: self.st_demand_req_valid,
-            demand_req: self.st_demand_req,
+            demand_q: self.st_demand_q,
+            demand_head: self.st_demand_head,
+            demand_count: self.st_demand_count,
             done_valid: self.st_done_valid,
             done: self.st_done,
             crit_valid: self.st_crit_valid,
@@ -2326,9 +2340,10 @@ impl SnoopPortCL {
             delta.txn_req_valid = true;
             delta.pop_txn_req = true;
         }
-        if self.pending_demand_req.valid() && !delta.demand_req_valid {
-            delta.demand_req = self.pending_demand_req.peek();
-            delta.demand_req_valid = true;
+        if self.pending_demand_req.valid() && delta.demand_count < 4 {
+            let tail = (delta.demand_head + delta.demand_count) % 4;
+            delta.demand_q[tail] = self.pending_demand_req.peek();
+            delta.demand_count += 1;
             delta.pop_demand_req = true;
         }
         let link_active = pure::ChiSnoopWire::link_state(wire) == LinkState::Active;
@@ -2380,28 +2395,83 @@ impl SnoopPortCL {
                     }
                 }
             }
-        } else if delta.demand_req_valid && link_active {
+        } else if delta.demand_count > 0 && link_active {
             // Demand issue carries the PL2 owner identity and
             // no upgrade identity; its completion routes to
-            // PL2 exactly once by that identity.
-            let mut demand_req = delta.demand_req;
-            // Core PA form may be sign-extended; the wire
-            // carries the profile PA width. Owner identity,
-            // not the address form, correlates completion.
-            demand_req.line_addr &= (1u64 << PA_BITS) - 1;
-            demand_req.upgrade_id = 0;
-            demand_req.owner_valid = true;
-            let (w, r) = pure::ChiSnoopWire::issue_txn_step(wire, demand_req);
-            wire = w;
-            match r {
-                Ok(_) => delta.demand_req_valid = false,
-                Err(WireError::LinkDown)
-                | Err(WireError::LinkDeactivating)
-                | Err(WireError::NoTxnSlot)
-                | Err(WireError::TxQueueFull)
-                | Err(WireError::DuplicateTxn) => {}
-                Err(e) => {
-                    if !delta.done_valid {
+            // PL2 exactly once by that identity. Scan oldest
+            // first: an entry held only by a live same-line
+            // transaction (`DuplicateTxn`) is bypassed by
+            // later independent demand, so one hazard does
+            // not head-of-line block the queue. A later entry
+            // never overtakes an earlier entry for the same
+            // (space, line), nor an earlier endpoint-ordered
+            // entry for the same target. Slot/queue/link
+            // backpressure affects every entry and stops the
+            // scan; a malformed shape returns its error
+            // completion (held while the done stash is
+            // occupied, later independent demand still
+            // issues) and leaves the queue exactly once.
+            let mut scan = 0usize;
+            while scan < delta.demand_count {
+                let idx = (delta.demand_head + scan) % 4;
+                let mut demand_req = delta.demand_q[idx];
+                // Core PA form may be sign-extended; the wire
+                // carries the profile PA width. Owner identity,
+                // not the address form, correlates completion.
+                demand_req.line_addr &= (1u64 << PA_BITS) - 1;
+                let mut ordered_behind = false;
+                let mut earlier = 0usize;
+                while earlier < scan {
+                    let old = delta.demand_q[(delta.demand_head + earlier) % 4];
+                    let old_line = (old.line_addr & ((1u64 << PA_BITS) - 1)) & !63;
+                    if old.space == demand_req.space
+                        && old_line == (demand_req.line_addr & !63)
+                    {
+                        ordered_behind = true;
+                    }
+                    if old.order == 0b11
+                        && demand_req.order == 0b11
+                        && old.tgt_valid == demand_req.tgt_valid
+                        && (!old.tgt_valid || old.tgt_node == demand_req.tgt_node)
+                    {
+                        ordered_behind = true;
+                    }
+                    earlier += 1;
+                }
+                if ordered_behind {
+                    scan += 1;
+                    continue;
+                }
+                demand_req.upgrade_id = 0;
+                demand_req.owner_valid = true;
+                let (w, r) = pure::ChiSnoopWire::issue_txn_step(wire, demand_req);
+                wire = w;
+                match r {
+                    Ok(_) => {
+                        // Remove the issued entry, closing the
+                        // gap so age order is preserved.
+                        let mut shift = scan;
+                        while shift + 1 < delta.demand_count {
+                            let dst = (delta.demand_head + shift) % 4;
+                            let src = (delta.demand_head + shift + 1) % 4;
+                            delta.demand_q[dst] = delta.demand_q[src];
+                            shift += 1;
+                        }
+                        delta.demand_count -= 1;
+                        break;
+                    }
+                    Err(WireError::DuplicateTxn) => {
+                        scan += 1;
+                    }
+                    Err(WireError::LinkDown)
+                    | Err(WireError::LinkDeactivating)
+                    | Err(WireError::NoTxnSlot)
+                    | Err(WireError::TxQueueFull) => break,
+                    Err(e) => {
+                        if delta.done_valid {
+                            scan += 1;
+                            continue;
+                        }
                         delta.wire_error_count = delta.wire_error_count.wrapping_add(1);
                         delta.last_wire_error = pure::wire_error_code(e);
                         delta.done = WireTxnDone {
@@ -2423,7 +2493,15 @@ impl SnoopPortCL {
                             read_receipt: false,
                         };
                         delta.done_valid = true;
-                        delta.demand_req_valid = false;
+                        let mut shift = scan;
+                        while shift + 1 < delta.demand_count {
+                            let dst = (delta.demand_head + shift) % 4;
+                            let src = (delta.demand_head + shift + 1) % 4;
+                            delta.demand_q[dst] = delta.demand_q[src];
+                            shift += 1;
+                        }
+                        delta.demand_count -= 1;
+                        break;
                     }
                 }
             }
@@ -2722,8 +2800,10 @@ impl SnoopPortCL {
             self.st_perm_req = delta.perm_req;
             self.st_txn_req_valid = delta.txn_req_valid;
             self.st_txn_req = delta.txn_req;
-            self.st_demand_req_valid = delta.demand_req_valid;
-            self.st_demand_req = delta.demand_req;
+            self.st_demand_q = delta.demand_q;
+            self.st_demand_head = delta.demand_head;
+            self.st_demand_count = delta.demand_count;
+            self.state_demand_queue_len = delta.demand_count;
             self.st_done_valid = delta.done_valid;
             self.st_done = delta.done;
             self.st_crit_valid = delta.crit_valid;
