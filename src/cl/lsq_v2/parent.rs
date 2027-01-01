@@ -2937,6 +2937,35 @@ impl<
             acct.txns[idx].pl2_hint_armed = true;
             acct.txns[idx].pl2_hint_edge = hint.expected_edge;
         }
+        // Lane-block guard (LoadUnit 3.8 invariant): a paired
+        // pass behind an older same-lane pass whose s3 fate
+        // has not settled cannot complete at the blind-pop
+        // promise (the older pass parks the lane at s3, and
+        // the younger pass holds in s2), so no early pop may
+        // stand for it: consumers read operands
+        // unconditionally at early + ISS_LAT + 1. The pop is
+        // cancelled, never NACKed after the fact; the
+        // consumer wakes on the real completion instead.
+        let mut lane_blocked = [false; 16];
+        let mut bi = 0usize;
+        while bi < 16 {
+            if acct.txns[bi].valid && !acct.txns[bi].fate_done {
+                let mut bj = 0usize;
+                while bj < 16 {
+                    if bj != bi
+                        && acct.txns[bj].valid
+                        && !acct.txns[bj].fate_done
+                        && acct.txns[bj].lane == acct.txns[bi].lane
+                        && acct.txns[bj].wake_age > acct.txns[bi].wake_age
+                    {
+                        lane_blocked[bi] = true;
+                    }
+                    bj += 1;
+                }
+            }
+            bi += 1;
+        }
+
         // Armed hint pops and slips. The pop re-arms the NACK
         // path (`nack_fired` clears) so a slip after the pop
         // retracts it exactly once; the echo path (bridge
@@ -2950,7 +2979,12 @@ impl<
             let txn = acct.txns[hwi];
             if txn.valid && txn.pl2_hint_armed && !txn.fate_done && !txn.echo_landed {
                 let lead = txn.pl2_hint_edge.wrapping_sub(now);
-                if lead == PL2_HINT_LEAD {
+                if lead == PL2_HINT_LEAD && lane_blocked[hwi] {
+                    acct.txns[hwi].pl2_hint_armed = false;
+                    acct.txns[hwi].wake_cancelled = true;
+                    acct.wake_cancelled += 1;
+                    acct.hint_suppressed += 1;
+                } else if lead == PL2_HINT_LEAD {
                     acct.txns[hwi].pl2_hint_armed = false;
                     acct.txns[hwi].pl2_hint_fired = true;
                     acct.txns[hwi].early_fired = true;
@@ -2999,6 +3033,15 @@ impl<
             if acct.txns[wi].valid && !acct.txns[wi].fate_done {
                 acct.txns[wi].wake_age += 1;
                 if acct.txns[wi].wake_age == 2
+                    && lane_blocked[wi]
+                    && !acct.txns[wi].early_fired
+                    && !acct.txns[wi].wake_cancelled
+                {
+                    acct.txns[wi].wake_cancelled = true;
+                    acct.wake_cancelled += 1;
+                }
+                if acct.txns[wi].wake_age == 2
+                    && !lane_blocked[wi]
                     && !acct.txns[wi].early_fired
                     && !acct.txns[wi].pl2_hint_armed
                     && !acct.txns[wi].pl2_hint_fired
