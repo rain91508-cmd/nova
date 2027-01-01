@@ -549,3 +549,86 @@ fn test_c14_dispatch_mem_min_two_slots_store_cap_and_intrabatch_raw_refresh() {
         "intra-batch producer must override stale Rename readiness"
     );
 }
+
+fn mk_vec_rec(seqnum: u64, is_load: bool) -> RenameInstRecord {
+    let cat = if is_load {
+        InstCategory::VecLsuUnitStrideLoad
+    } else {
+        InstCategory::VecLsuUnitStrideStore
+    };
+    let mut r = mk_rec(seqnum, seqnum as i64, cat);
+    r.is_load = is_load;
+    r.is_store = !is_load;
+    r.mem_size = 4;
+    r.vec_uop.isvec = true;
+    r.vec_uop.ns_ls_elem = 2;
+    r.vec_uop.vl = 4;
+    r.vec_uop.sew = 32;
+    r.vec_uop.eew = 32;
+    r.vec_uop_count = 1;
+    if is_load {
+        r.num_dests = 1;
+        r.phys_dest_reg[0] = mk_phys(20 + seqnum as usize);
+    }
+    r
+}
+
+#[test]
+fn test_vec_accept_budget_shared_load_store_one_per_cycle() {
+    // VectorLSQ §1.1 / Block §2.3: accept_vec_uop <= VLoadPorts (=1)
+    // per cycle, shared by vector load and store uops. Dispatch is
+    // the producer: a second vector uop in the same dispatch batch
+    // must be held in the dispatch FIFO (FSM_BLOCKED), not inserted
+    // into the LSQ in the same cycle. Load+store mix, both orders.
+    for first_is_load in [true, false] {
+        let mut h = Harness::new(None);
+        let recs = [
+            mk_vec_rec(1, first_is_load),
+            mk_vec_rec(2, !first_is_load),
+            mk_vec_rec(3, first_is_load),
+            mk_rec(4, 4, InstCategory::IntAluRr),
+        ];
+        let mut req = RENAME_TO_IEW_REQ_EMPTY;
+        req.size = 4;
+        for i in 0..4 {
+            req.valid[i] = true;
+            req.insts[i] = recs[i];
+        }
+        let rn = h.rename_in.clone();
+        h.sim.tick_with(|| rn.call(req));
+
+        // Cycle 1: exactly one vector uop inserts; the other two
+        // vector uops and the scalar behind them stay queued.
+        h.sim.tick();
+        assert_eq!(
+            h.lsq.borrow().load_len + h.lsq.borrow().store_len,
+            1,
+            "first_is_load={first_is_load}: one vec accept per dispatch cycle"
+        );
+        assert_eq!(h.dut.borrow().state_fifo_len[0], 3);
+        assert_eq!(h.dut.borrow().state_fsm[0], FSM_BLOCKED);
+        assert_eq!(h.iqs[CLUSTER_MEM].borrow().len, 1);
+        assert_eq!(h.iqs[CLUSTER_MEM].borrow().batches[0].count, 1);
+        assert_eq!(h.iqs[CLUSTER_INT].borrow().len, 0);
+
+        // Cycle 2: the held opposite-direction vector uop inserts
+        // alone (budget is shared, not per direction).
+        h.sim.tick();
+        assert_eq!(h.lsq.borrow().load_len, 1);
+        assert_eq!(h.lsq.borrow().store_len, 1);
+        assert_eq!(h.dut.borrow().state_fifo_len[0], 2);
+        assert_eq!(h.iqs[CLUSTER_INT].borrow().len, 0);
+
+        // Cycle 3: third vector uop inserts; the scalar behind it
+        // dispatches in the same cycle (budget binds vec uops only).
+        h.sim.tick();
+        assert_eq!(h.lsq.borrow().load_len + h.lsq.borrow().store_len, 3);
+        assert_eq!(h.dut.borrow().state_fifo_len[0], 0);
+        assert_eq!(h.iqs[CLUSTER_INT].borrow().len, 1);
+        // Insert order is program order in each direction queue.
+        let load_seq = h.lsq.borrow().loads[0].seqnum.probe_value();
+        let store_seq = h.lsq.borrow().stores[0].seqnum.probe_value();
+        assert_eq!(load_seq, if first_is_load { 1 } else { 2 });
+        assert_eq!(store_seq, if first_is_load { 2 } else { 1 });
+    }
+}

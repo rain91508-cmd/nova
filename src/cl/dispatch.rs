@@ -17,10 +17,24 @@
 //!   same-cycle producer resolution, `sb_get_producer` / `sb_set_producer`,
 //!   and per-source `iq_set_dependency`.
 //! - W4 `up_bc_contribute` reports `iew_block` / `iew_unblock`.
+//! - Vector accept budget (LSQv2 Block §2.3, VectorLSQ §1.1):
+//!   at most `VLOAD_PORTS` vector load+store uops insert into the
+//!   LSQ per dispatch cycle, shared across directions and threads;
+//!   a further vector uop is held at the FIFO head (`FSM_BLOCKED`)
+//!   for the next cycle, with younger instructions behind it.
 
 use crate::cl::params::{
     CLUSTER_MEM, MAX_DEST_REGS, MAX_SRC_REGS, MAX_THREADS, MAX_WIDTH, NUM_CLUSTERS,
+    VLOAD_PORTS,
 };
+
+// The dispatch-side budget and the LSQ-side accept bound are the
+// one Block §2.3 `VLoadPorts` value stated in two parameter homes;
+// they must not drift apart.
+const _: () = assert!(
+    VLOAD_PORTS == crate::cl::lsq_v2::config::VLOAD_PORTS,
+    "VLoadPorts: dispatch budget and LSQ accept bound disagree"
+);
 use crate::cl::types::{
     DispatchBackwardContrib, DispatchSquashReq, IQDepReq, IQDispatchBatchReq, IQDispatchBatchResp,
     LSQInsertLoadReq, LSQInsertStoreReq, RenameInstRecord, RenameToIEWReq,
@@ -408,6 +422,10 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
         let mb_free_init = self.lsq_mb_free.call(());
         let psq_free_init = self.lsq_psq_free.call(());
         let mut batch_vec_loads = 0usize;
+        // Shared vector accept budget for this dispatch cycle
+        // (Block §2.3): vector load and store uops both count,
+        // across all threads in the batch.
+        let mut batch_vec_accepts = 0usize;
         let mut batch_psq_credits = 0usize;
 
         let mut offset = 0;
@@ -432,6 +450,13 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     } else {
                         0usize
                     };
+                    // A vector uop that will insert into the LSQ
+                    // consumes one shared accept slot this cycle;
+                    // a malformed record inserts nothing and
+                    // consumes none.
+                    let is_vec_accept =
+                        (rec.is_load || rec.is_store) && rec.vec_uop.isvec && !malformed;
+                    let vec_accept_blocked = is_vec_accept && batch_vec_accepts >= VLOAD_PORTS;
                     let load_blocked = rec.is_load
                         && (!self.lsq_insert_load.rdy()
                             || (need_mb && mb_free_init <= batch_vec_loads));
@@ -457,7 +482,7 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                         || batch_cluster_inserts[cid] >= cap
                         || !self.iq_dispatch[cid].rdy();
 
-                    if load_blocked || store_blocked || iq_blocked {
+                    if vec_accept_blocked || load_blocked || store_blocked || iq_blocked {
                         if cur_fsm == FSM_RUNNING {
                             fsm_next[cur_tid] = Some(FSM_BLOCKED);
                         }
@@ -471,6 +496,9 @@ impl<const NT: usize, const W: usize, const FIFO_CAP: usize> DispatchCL<NT, W, F
                     batch_cluster_inserts[cid] = batch_cluster_inserts[cid].wrapping_add(1);
                     if need_mb {
                         batch_vec_loads = batch_vec_loads.wrapping_add(1);
+                    }
+                    if is_vec_accept {
+                        batch_vec_accepts = batch_vec_accepts.wrapping_add(1);
                     }
                     if psq_need > 0 {
                         batch_psq_credits = batch_psq_credits.wrapping_add(psq_need);
