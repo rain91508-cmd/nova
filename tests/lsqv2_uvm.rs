@@ -327,6 +327,7 @@ struct Coverage {
     lane_clause: Coverpoint<String>,
     s5d_clause: Coverpoint<String>,
     s6_clause: Coverpoint<String>,
+    s8_clause: Coverpoint<String>,
     breaker_clause: Coverpoint<String>,
     replay_clause: Coverpoint<String>,
     census1_clause: Coverpoint<String>,
@@ -509,6 +510,29 @@ impl Coverage {
         .illegal("dispatch_free_count_stale", |v: &String| {
             v == "dispatch_free_count_stale"
         });
+        // DEV2-S8 clause bins; illegal bins name the
+        // double-conversion and widening-layout defect
+        // signatures (SEW/EEW relation cross).
+        let s8_clause = cov(
+            "lsqv2_dev2_s8_clause",
+            &[
+                "mergebuffer_2_narrowing_alloc_sew_conversion",
+                "mergebuffer_2_narrowing_participation_sew_units",
+                "mergebuffer_3_1_sext_sign_extension",
+                "loadunit_3_1a_coalesce_vl_eff_sew_input",
+                "vectorlsq_2_widening_sew_lane_placement",
+                "mergebuffer_2_widening_participation_sew_units",
+                "mergebuffer_3_1_zext_zero_extension",
+                "storeunit_3_1a_narrowing_vse_lane_placement",
+                "mergebuffer_3_4_vl_new_single_conversion",
+            ],
+        )
+        .illegal("double_conversion", |v: &String| {
+            v == "double_conversion"
+        })
+        .illegal("widening_eew_lane_layout", |v: &String| {
+            v == "widening_eew_lane_layout"
+        });
         // Residual breaker clause bins (LRQ §3.9 detection on
         // held generation, Parent §3.5 composed presentation);
         // illegal bin names firing without a held generation.
@@ -627,6 +651,7 @@ impl Coverage {
             lane_clause,
             s5d_clause,
             s6_clause,
+            s8_clause,
             breaker_clause,
             replay_clause,
             census1_clause,
@@ -659,6 +684,9 @@ impl Coverage {
     }
     fn sample_s6_clause(&mut self, label: &str) -> Result<(), String> {
         self.s6_clause.sample(&label.to_string()).map(|_| ())
+    }
+    fn sample_s8_clause(&mut self, label: &str) -> Result<(), String> {
+        self.s8_clause.sample(&label.to_string()).map(|_| ())
     }
     fn sample_census1_clause(&mut self, label: &str) -> Result<(), String> {
         self.census1_clause.sample(&label.to_string()).map(|_| ())
@@ -790,6 +818,7 @@ impl Coverage {
             self.lane_clause.report_line(),
             self.s5d_clause.report_line(),
             self.s6_clause.report_line(),
+            self.s8_clause.report_line(),
             self.breaker_clause.report_line(),
             self.replay_clause.report_line(),
             self.census1_clause.report_line(),
@@ -818,6 +847,9 @@ impl Coverage {
         self.s6_clause
             .merge(&other.s6_clause)
             .expect("s6 clause merge");
+        self.s8_clause
+            .merge(&other.s8_clause)
+            .expect("s8 clause merge");
         self.breaker_clause
             .merge(&other.breaker_clause)
             .expect("breaker clause merge");
@@ -12517,6 +12549,339 @@ mod dev2 {
         }
         assert_eq!(beats, vec![0x8000_1000, 0x8000_1040],
             "ordered drain link order");
+    }
+
+    // ---- DEV2-S8 SEW geometry (narrowing conversion +
+    // sext; widening dest layout boundary, see record) ----
+    use super::{
+        Coverage, Mb, MbCreateVecLoadOut, MbVrfWriteBatch, MB_CREATE_VEC_LOAD_EMPTY,
+        MB_VRF_WRITE_BATCH_EMPTY,
+    };
+    #[cl_component]
+    pub struct S8MbSinkCL {
+        #[state(default = [MB_VRF_WRITE_BATCH_EMPTY; 8])]
+        pub vrf_log: [MbVrfWriteBatch; 8],
+        #[state(default = 0)]
+        pub vrf_cnt: usize,
+        #[state(default = [MB_CREATE_VEC_LOAD_EMPTY; 8])]
+        pub create_log: [MbCreateVecLoadOut; 8],
+        #[state(default = 0)]
+        pub create_cnt: usize,
+        #[pending]
+        p_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+        #[pending]
+        p_create: PendingBatch<MbCreateVecLoadOut, 4>,
+        #[pending]
+        p_dst: PendingBatch<nova::cl::lsq_v2::merge_buffer::MbDstInitBatch, 4>,
+        #[pending]
+        p_drop: PendingBatch<nova::cl::lsq_v2::merge_buffer::MbDropNameBatch, 4>,
+    }
+    impl S8MbSinkCL {
+        pub fn construct() -> Self {
+            Self::cl_new()
+        }
+    }
+    #[cl_impl]
+    impl S8MbSinkCL {
+        #[callee]
+        pub fn recv_vrf(&mut self, r: MbVrfWriteBatch) {
+            self.p_vrf.push(r);
+        }
+        #[callee]
+        pub fn recv_create(&mut self, r: MbCreateVecLoadOut) {
+            self.p_create.push(r);
+        }
+        #[callee]
+        pub fn recv_dst(
+            &mut self,
+            r: nova::cl::lsq_v2::merge_buffer::MbDstInitBatch,
+        ) {
+            self.p_dst.push(r);
+        }
+        #[callee]
+        pub fn recv_drop(
+            &mut self,
+            r: nova::cl::lsq_v2::merge_buffer::MbDropNameBatch,
+        ) {
+            self.p_drop.push(r);
+        }
+        #[commit]
+        pub fn commit_state(&mut self) {
+            for r in self.p_vrf.drain() {
+                if self.vrf_cnt < 8 {
+                    self.vrf_log[self.vrf_cnt] = r;
+                    self.vrf_cnt += 1;
+                }
+            }
+            for r in self.p_create.drain() {
+                if self.create_cnt < 8 {
+                    self.create_log[self.create_cnt] = r;
+                    self.create_cnt += 1;
+                }
+            }
+            for _ in self.p_dst.drain() {}
+            for _ in self.p_drop.drain() {}
+        }
+    }
+
+    fn s8_mb_env() -> (
+        Sim,
+        ratchet::CompHandle<Mb>,
+        ratchet::CompHandle<S8MbSinkCL>,
+        Caller<nova::cl::lsq_v2::merge_buffer::MbAllocSlotReq,
+               nova::cl::lsq_v2::merge_buffer::MbAllocSlotResp>,
+        Caller<nova::cl::lsq_v2::merge_buffer::MbExecContextReq, ()>,
+        Caller<nova::cl::lsq_v2::merge_buffer::MbCflowBeatItem, ()>,
+        Caller<nova::cl::lsq_v2::merge_buffer::MbCflowFaultItem, ()>,
+        ExternalId, ExternalId, ExternalId, ExternalId,
+    ) {
+        use nova::cl::lsq_v2::merge_buffer::*;
+        let mut sim = Sim::new();
+        let mb = sim.add_named("s8_mb", Mb::construct(7, 7));
+        let sink = sim.add_named("s8_sink", S8MbSinkCL::construct());
+        {
+            let mut m = mb.borrow_mut();
+            bind(&mut m.out_vrf_write, &sink, S8MbSinkCL::recv_vrf_ref());
+            bind(&mut m.out_create_vec_load, &sink, S8MbSinkCL::recv_create_ref());
+            bind(&mut m.out_dst_init, &sink, S8MbSinkCL::recv_dst_ref());
+            bind(&mut m.out_drop_name, &sink, S8MbSinkCL::recv_drop_ref());
+        }
+        let mut alloc: Caller<MbAllocSlotReq, MbAllocSlotResp> = Caller::unbound();
+        let mut ctx: Caller<MbExecContextReq, ()> = Caller::unbound();
+        let mut beat: Caller<MbCflowBeatItem, ()> = Caller::unbound();
+        let mut fault: Caller<MbCflowFaultItem, ()> = Caller::unbound();
+        bind(&mut alloc, &mb, Mb::alloc_slot_ref());
+        bind(&mut ctx, &mb, Mb::vec_exec_context_ref());
+        bind(&mut beat, &mb, Mb::cflow_return_beat_ref());
+        bind(&mut fault, &mb, Mb::cflow_return_fault_ref());
+        let id_al = sim.declare_external(&alloc);
+        let id_ct = sim.declare_external(&ctx);
+        let id_bt = sim.declare_external(&beat);
+        let id_fl = sim.declare_external(&fault);
+        sim.elaborate().expect("elaborate s8 mb");
+        (sim, mb, sink, alloc, ctx, beat, fault, id_al, id_ct, id_bt, id_fl)
+    }
+
+    fn s8_alloc_req(
+        sew: u8, eew: u8, vl: u16, vstart: u16, fof: bool, sext: bool,
+    ) -> nova::cl::lsq_v2::merge_buffer::MbAllocSlotReq {
+        nova::cl::lsq_v2::merge_buffer::MbAllocSlotReq {
+            tid: 0, rob_idx: 5, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+            seqnum: ProbeVal::new(55), dest_vec_reg: 9,
+            ns_ls_elem: 2, sew, eew, idx_eew: 0,
+            vma: false, vta: false, vl, vstart, fof, sext,
+            entry_id: 1, lq_pos: 1,
+            fs_idx: nova::cl::lsq_v2::merge_buffer::MB_FS_IDX_NONE,
+            sib_total: 1,
+        }
+    }
+
+    #[test]
+    fn dev2_s8_narrowing_participation_and_elem_valid_sew_units() {
+        use nova::cl::lsq_v2::merge_buffer::{pure as mb_pure, MB_SLOT_EMPTY};
+        let mut cov = Coverage::new();
+        // Narrowing EEW=64 > SEW=8: slot vl/vstart are the
+        // alloc-converted SEW counts (arch vl=2, vstart=1
+        // scale by EEW/SEW=8). Flow 1 (mask bit 1) covers
+        // SEW elements 8..16.
+        let mut slot = MB_SLOT_EMPTY;
+        slot.sew = 8; slot.eew = 64; slot.vl = 16; slot.vl_eff = 16;
+        slot.vstart = 8; slot.mask_bits = 0b10;
+        assert_eq!(mb_pure::participation_mask(&slot), 0xFF00,
+            "narrowing participation in SEW units");
+        assert_eq!(mb_pure::elem_valid_from_bytes(0xFF00, slot.sew), 0xFF00,
+            "elem_valid indexed by SEW element");
+        // Chunk 1, arch vl=3 (SEW 24), vstart arch 2 (SEW
+        // 16): flow 0 of the chunk covers SEW 16..24.
+        slot.chunk_idx = 1; slot.vl = 24; slot.vl_eff = 24;
+        slot.vstart = 16; slot.mask_bits = 0b01;
+        assert_eq!(mb_pure::participation_mask(&slot), 0x00FF,
+            "chunk-1 narrowing participation window");
+        assert_eq!(mb_pure::chunk_first_active_elem(&slot, 0b01), 16,
+            "e_first in SEW units");
+        // Indexed sub-uop narrowing (idx_eew=32 > eew=16 >
+        // sew=8): chunk 1 carries data elements 4..8 in
+        // local lanes 4..8; in SEW units local elements
+        // 8..16, global window [8, 16) for arch vl=8.
+        slot.chunk_idx = 1; slot.sew = 8; slot.eew = 16;
+        slot.idx_eew = 32; slot.vl = 16; slot.vl_eff = 16;
+        slot.vstart = 0; slot.mask_bits = 0x000F;
+        assert_eq!(mb_pure::participation_mask(&slot), 0xFF00,
+            "indexed narrowing participation window");
+        assert_eq!(mb_pure::chunk_first_active_elem(&slot, 0x000F), 8,
+            "indexed narrowing e_first in SEW units");
+        cov.sample_s8_clause("mergebuffer_2_narrowing_participation_sew_units").unwrap();
+    }
+
+    #[test]
+    fn dev2_s8_narrowing_alloc_latch_converts_once() {
+        use nova::cl::lsq_v2::merge_buffer::*;
+        let mut cov = Coverage::new();
+        let (mut sim, mb, _sink, mut alloc, _ctx, _beat, _fault,
+             id_al, _id_ct, _id_bt, _id_fl) = s8_mb_env();
+        sim.tick_parts(&mut [(id_al, &mut || {
+            let r = alloc.call(s8_alloc_req(8, 64, 2, 1, false, false));
+            assert!(r.ok);
+        })]);
+        sim.tick();
+        let slot = mb.borrow().slots[0];
+        assert!(slot.valid);
+        assert_eq!((slot.vl, slot.vstart, slot.vl_eff), (16, 8, 16),
+            "alloc latch converts vl/vstart EEW->SEW once");
+        cov.sample_s8_clause("mergebuffer_2_narrowing_alloc_sew_conversion").unwrap();
+    }
+
+    #[test]
+    fn dev2_s8_sext_sign_extension_in_mb_write_path() {
+        use nova::cl::lsq_v2::merge_buffer::*;
+        let mut cov = Coverage::new();
+        let (mut sim, _mb, sink, mut alloc, mut ctx, mut beat, _fault,
+             id_al, id_ct, id_bt, _id_fl) = s8_mb_env();
+        let mut mb_idx = 0u16;
+        sim.tick_parts(&mut [(id_al, &mut || {
+            let r = alloc.call(s8_alloc_req(64, 32, 1, 0, false, true));
+            assert!(r.ok); mb_idx = r.mb_index;
+        })]);
+        sim.tick_parts(&mut [(id_ct, &mut || {
+            ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
+                vma_mask: 0x0001, old_vd: [0xAA; 16] })
+        })]);
+        let mut data = [0u8; 16];
+        data[0] = 0x01; data[3] = 0x80; // negative EEW=32 value
+        sim.tick_parts(&mut [(id_bt, &mut || {
+            beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+                rob_idx: 5, uop_idx: 0, entry_id: 1,
+                dst_byte_mask: 0x000F, data })
+        })]);
+        for _ in 0..4 { sim.tick(); }
+        let s = sink.borrow();
+        assert!(s.vrf_cnt >= 1, "no VRF write");
+        let w = s.vrf_log[0].writes[0];
+        assert_eq!(&w.data[0..4], &[0x01, 0, 0, 0x80]);
+        assert_eq!(&w.data[4..8], &[0xFF; 4],
+            "sext EEW->SEW sign extension, not old_vd");
+        cov.sample_s8_clause("mergebuffer_3_1_sext_sign_extension").unwrap();
+    }
+
+    #[test]
+    fn dev2_s8_coalesce_vl_eff_sew_and_lane_placement_cross() {
+        use nova::cl::lsq_v2::load_unit::pure::coalesce_vec_flows;
+        use nova::cl::lsq_v2::vector_lsq::pure as vlsq_pure;
+        let mut cov = Coverage::new();
+        // Narrowing vle/vse EEW=64 SEW=8, vl=2: flows pack
+        // EEW lanes bytes 0..8 and 8..16 (vse lane width).
+        let plan = coalesce_vec_flows(
+            VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 0b11, 8, 64, 0, 0, 2, 0, 0, 0, false);
+        assert_eq!(plan.count, 1);
+        assert_eq!(plan.cflows[0].reg_byte_mask, 0xFFFF);
+        assert_eq!(&plan.cflows[0].elem_set[0..2], &[0, 1]);
+        // vstart=1 (arch) excludes flow 0 in SEW window.
+        let plan = coalesce_vec_flows(
+            VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 0b11, 8, 64, 0, 0, 2, 1, 0, 0, false);
+        assert_eq!(plan.cflows[0].reg_byte_mask, 0xFF00);
+        cov.sample_s8_clause("loadunit_3_1a_coalesce_vl_eff_sew_input").unwrap();
+        cov.sample_s8_clause("storeunit_3_1a_narrowing_vse_lane_placement").unwrap();
+        // Widening EEW=8 SEW=64 (FC-1(a) ruling, spec
+        // stands): SEW-lane dest, flow count VLEN/SEW=2,
+        // flow e at byte e*(SEW/8), EEW byte low in lane.
+        assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 8, 64, true), 2);
+        assert_eq!(vlsq_pure::flow_num(VEC_MODE_UNIT_STRIDE, 32, 64, true), 2);
+        let plan = coalesce_vec_flows(
+            VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 0xFFFF, 64, 8, 0, 0, 2, 0, 0, 0, false);
+        assert_eq!(plan.count, 1);
+        assert_eq!(plan.cflows[0].reg_byte_mask, 0x0101,
+            "widening flows at SEW lane bases 0 and 8");
+        assert_eq!(&plan.cflows[0].elem_set[0..2], &[0, 1]);
+        // vl=1 (SEW units) admits flow 0 only.
+        let plan = coalesce_vec_flows(
+            VEC_MODE_UNIT_STRIDE, 0x1000, 0, 0, 0xFFFF, 64, 8, 0, 0, 1, 0, 0, 0, false);
+        assert_eq!(plan.cflows[0].reg_byte_mask, 0x0001);
+        cov.sample_s8_clause("vectorlsq_2_widening_sew_lane_placement").unwrap();
+    }
+
+    #[test]
+    fn dev2_s8_widening_participation_and_zext_sew_lane() {
+        use nova::cl::lsq_v2::merge_buffer::{pure as mb_pure, MB_SLOT_EMPTY};
+        use nova::cl::lsq_v2::merge_buffer::*;
+        let mut cov = Coverage::new();
+        // Widening EEW=32 SEW=64: chunk holds VLEN/SEW=2
+        // dest elements; vl=2 mask both participates.
+        let mut slot = MB_SLOT_EMPTY;
+        slot.sew = 64; slot.eew = 32; slot.vl = 2; slot.vl_eff = 2;
+        slot.mask_bits = 0b11;
+        assert_eq!(mb_pure::participation_mask(&slot), 0b11,
+            "widening participation in SEW units");
+        slot.vl = 1; slot.vl_eff = 1;
+        assert_eq!(mb_pure::participation_mask(&slot), 0b01);
+        cov.sample_s8_clause("mergebuffer_2_widening_participation_sew_units").unwrap();
+        // sext=false zero-extends EEW lane to SEW lane.
+        let (mut sim, _mb, sink, mut alloc, mut ctx, mut beat, _fault,
+             id_al, id_ct, id_bt, _id_fl) = s8_mb_env();
+        let mut mb_idx = 0u16;
+        sim.tick_parts(&mut [(id_al, &mut || {
+            let r = alloc.call(s8_alloc_req(64, 32, 1, 0, false, false));
+            assert!(r.ok); mb_idx = r.mb_index;
+        })]);
+        sim.tick_parts(&mut [(id_ct, &mut || {
+            ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
+                vma_mask: 0x0001, old_vd: [0xAA; 16] })
+        })]);
+        let mut data = [0u8; 16];
+        data[0] = 0x01; data[3] = 0x80;
+        sim.tick_parts(&mut [(id_bt, &mut || {
+            beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+                rob_idx: 5, uop_idx: 0, entry_id: 1,
+                dst_byte_mask: 0x000F, data })
+        })]);
+        for _ in 0..4 { sim.tick(); }
+        let s = sink.borrow();
+        assert!(s.vrf_cnt >= 1, "no VRF write");
+        let w = s.vrf_log[0].writes[0];
+        assert_eq!(&w.data[4..8], &[0x00; 4],
+            "zext EEW->SEW zero extension, not old_vd");
+        cov.sample_s8_clause("mergebuffer_3_1_zext_zero_extension").unwrap();
+    }
+
+    #[test]
+    fn dev2_s8_vl_new_single_conversion_at_fire() {
+        use nova::cl::lsq_v2::merge_buffer::*;
+        use nova::cl::types::FaultInfo;
+        let mut cov = Coverage::new();
+        let (mut sim, _mb, sink, mut alloc, mut ctx, mut beat, mut fault,
+             id_al, id_ct, id_bt, id_fl) = s8_mb_env();
+        let mut mb_idx = 0u16;
+        sim.tick_parts(&mut [(id_al, &mut || {
+            let r = alloc.call(s8_alloc_req(8, 64, 2, 0, true, false));
+            assert!(r.ok); mb_idx = r.mb_index;
+        })]);
+        sim.tick_parts(&mut [(id_ct, &mut || {
+            ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
+                vma_mask: 0b11, old_vd: [0xAA; 16] })
+        })]);
+        // Beat flow 0 (bytes 0..8) + fof fault at arch elem 1.
+        let mut data = [0u8; 16];
+        for b in data.iter_mut().take(8) { *b = 0x11; }
+        sim.tick_parts(&mut [
+            (id_bt, &mut || {
+                beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+                    rob_idx: 5, uop_idx: 0, entry_id: 1,
+                    dst_byte_mask: 0x00FF, data })
+            }),
+            (id_fl, &mut || {
+                fault.call(MbCflowFaultItem { valid: true, mb_index: mb_idx,
+                    rob_idx: 5, uop_idx: 0, entry_id: 1, fault_elem: 1,
+                    fault_info: FaultInfo { fault_valid: true,
+                        fault_code: 5, fault_addr: 0x1008, fault_addr2: 0, fault_inst: 0 } })
+            }),
+        ]);
+        for _ in 0..8 { sim.tick(); }
+        let s = sink.borrow();
+        assert!(s.create_cnt >= 1, "fof partial create missing");
+        let c = s.create_log[0];
+        assert!(c.vl_new_valid, "vl_new carrier: {c:?}");
+        assert_eq!(c.vl_new, 1,
+            "vl_new arch units: converted once, not double-scaled");
+        cov.sample_s8_clause("mergebuffer_3_4_vl_new_single_conversion").unwrap();
     }
 
 }

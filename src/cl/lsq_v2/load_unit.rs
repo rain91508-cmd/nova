@@ -666,9 +666,17 @@ pub mod pure {
     ) -> CoalescePlan {
         let mut plan = COALESCE_PLAN_EMPTY;
         let fcnt =
-            crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, idx_eew);
+            crate::cl::lsq_v2::vector_lsq::pure::elem_flow_count_with_idx(vec_mode, eew, sew, idx_eew);
         let eew_bytes = (eew as usize) / 8;
-        let elems_per_reg = VLEN / (eew as usize);
+        // Dest/source lane width: SEW lane widening
+        // (FC-1(a)), EEW lane otherwise.
+        let lane_bytes = if eew < sew {
+            (sew as usize) / 8
+        } else {
+            eew_bytes
+        };
+        let geom = if eew > sew { eew } else { sew };
+        let elems_per_reg = VLEN / (geom as usize);
         let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
         let is_idx_sub = (vec_mode == crate::cl::lsq_v2::types::VEC_MODE_INDEXED
             || vec_mode == crate::cl::lsq_v2::types::VEC_MODE_SEGMENT_INDEXED)
@@ -679,13 +687,30 @@ pub mod pure {
             0
         };
 
+        // DEV2-S8: vl/vstart convert EEW->SEW once at
+        // coalesce input (narrowing arm); a flow covers
+        // the SEW span [e*ratio, (e+1)*ratio) and is
+        // active when that span meets [vstart, vl_eff).
+        // Widening counts stand in SEW units, flow e is
+        // dest element e (ratio 1).
+        let ratio = if eew > sew {
+            (eew / sew) as usize
+        } else {
+            1
+        };
+        let vl_eff = crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(vl, eew, sew)
+            as usize;
+        let vstart_sew =
+            crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(vstart, eew, sew) as usize;
         let mut step = 0usize;
         while step < fcnt {
             let e = step;
             let local_e = local_e_base.wrapping_add(e);
             let global_e = chunk_base.wrapping_add(e);
-            let active = global_e >= (vstart as usize)
-                && global_e < (vl as usize)
+            let span_lo = global_e.wrapping_mul(ratio);
+            let span_hi = span_lo.wrapping_add(ratio);
+            let active = span_hi > vstart_sew
+                && span_lo < vl_eff
                 && (vma_mask.wrapping_shr(e as u32) & 1) != 0;
 
             if active {
@@ -765,7 +790,7 @@ pub mod pure {
                             present: true,
                             bankaddr,
                         };
-                        let reg_byte = local_e.wrapping_mul(eew_bytes).wrapping_add(b);
+                        let reg_byte = local_e.wrapping_mul(lane_bytes).wrapping_add(b);
                         if reg_byte < VLENB {
                             plan.cflows[target].reg_byte_mask |= 1u16.wrapping_shl(reg_byte as u32);
                             plan.cflows[target].reg_to_bank[reg_byte] = bank as u8;

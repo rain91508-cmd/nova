@@ -130,40 +130,67 @@ pub mod pure {
             let cflow_bound = ((VLENB + 63) / 64) + 1; // 2 at VLEN=128
             return cflow_bound as u8;
         }
-        let _ = sew;
-        (VLEN / (eew as usize)) as u8
+        // DEV2-S8 / FC-1(a): VLEN/max(EEW,SEW). Widening
+        // dest is SEW lanes (VLEN/SEW flows, EEW widened
+        // per sext); narrowing VLEN/EEW flows each cover
+        // EEW/SEW dest elements.
+        let geom = if eew > sew { eew } else { sew };
+        (VLEN / (geom as usize)) as u8
+    }
+
+    /// DEV2-S8 single conversion form: architectural
+    /// EEW-unit count to internal SEW units. Exact when
+    /// `eew >= sew` (scale by `eew / sew`); widening
+    /// counts already stand in SEW units (identity).
+    pub fn eew_count_to_sew(count: u16, eew: u8, sew: u8) -> u16 {
+        if eew > sew {
+            count.wrapping_mul((eew / sew) as u16)
+        } else {
+            count
+        }
+    }
+
+    /// Inverse of `eew_count_to_sew` at the architectural
+    /// boundary (MergeBuffer `vl_new` fire, section 3.4
+    /// #6a): internal SEW count back to EEW units, once.
+    pub fn sew_count_to_eew(count: u16, eew: u8, sew: u8) -> u16 {
+        if eew > sew {
+            count / ((eew / sew) as u16)
+        } else {
+            count
+        }
     }
 
     /// Per-uop element flow count (used for §3.4 addressing regardless of store unit-stride credit bound).
     pub fn elem_flow_count(vec_mode: u8, eew: u8, sew: u8) -> usize {
-        let _ = sew;
         if vec_mode == VEC_MODE_UNIT_STRIDE_WHOLE {
             VLENB / 8
         } else {
-            VLEN / (eew as usize)
+            let geom = if eew > sew { eew } else { sew };
+            VLEN / (geom as usize)
         }
     }
 
     /// Per-uop element flow count accounting for indexed `idx_eew > eew` sub-uop splitting.
-    pub fn elem_flow_count_with_idx(vec_mode: u8, eew: u8, idx_eew: u8) -> usize {
-        if vec_mode == VEC_MODE_UNIT_STRIDE_WHOLE {
-            VLENB / 8
-        } else if (vec_mode == VEC_MODE_INDEXED || vec_mode == VEC_MODE_SEGMENT_INDEXED)
+    pub fn elem_flow_count_with_idx(vec_mode: u8, eew: u8, sew: u8, idx_eew: u8) -> usize {
+        let base = elem_flow_count(vec_mode, eew, sew);
+        if (vec_mode == VEC_MODE_INDEXED || vec_mode == VEC_MODE_SEGMENT_INDEXED)
             && idx_eew > eew
         {
-            VLEN / (idx_eew as usize)
+            let idx_cnt = VLEN / (idx_eew as usize);
+            if idx_cnt < base { idx_cnt } else { base }
         } else {
-            VLEN / (eew as usize)
+            base
         }
     }
 
     /// Static flow credit count for `VecLsqUop` (including indexed `idx_eew > eew` sub-uops).
-    pub fn flow_num_with_idx(vec_mode: u8, eew: u8, idx_eew: u8, is_load: bool) -> u8 {
+    pub fn flow_num_with_idx(vec_mode: u8, eew: u8, sew: u8, idx_eew: u8, is_load: bool) -> u8 {
         if vec_mode == VEC_MODE_UNIT_STRIDE && !is_load {
             let cflow_bound = ((VLENB + 63) / 64) + 1; // 2 at VLEN=128
             return cflow_bound as u8;
         }
-        elem_flow_count_with_idx(vec_mode, eew, idx_eew) as u8
+        elem_flow_count_with_idx(vec_mode, eew, sew, idx_eew) as u8
     }
 
     /// Enforce Block §3.5(a) #1–#4 and VectorLSQ §3.1 #1 contract assertions.
@@ -188,7 +215,7 @@ pub mod pure {
                 "VectorLSQ: fof pairs only with unit-stride load kinds"
             );
         }
-        let expected_ns = flow_num_with_idx(uop.vec_mode, uop.eew, uop.idx_eew, is_load);
+        let expected_ns = flow_num_with_idx(uop.vec_mode, uop.eew, uop.sew, uop.idx_eew, is_load);
         assert!(
             uop.ns_ls_elem == expected_ns,
             "VectorLSQ: nsLsElem contract mismatch"
@@ -228,8 +255,7 @@ pub mod pure {
         chunk_idx: u8,
         e: usize,
     ) -> u64 {
-        let _ = sew;
-        let fcnt = elem_flow_count_with_idx(vec_mode, eew, idx_eew);
+        let fcnt = elem_flow_count_with_idx(vec_mode, eew, sew, idx_eew);
         let chunk_base = (chunk_idx as usize).wrapping_mul(fcnt);
         let global_e = chunk_base.wrapping_add(e);
         let eew_bytes = (eew as u64) / 8;

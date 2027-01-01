@@ -365,23 +365,102 @@ pub mod pure {
     use super::MbSlot;
     use crate::cl::lsq_v2::config::{VLEN, VLENB};
 
-    /// Return `(eew_bytes, fcnt, chunk_base, local_e_base)` for `slot`.
+    /// Geometry element width for participation /
+    /// `elem_valid` indexing (DEV2-S8, FC-1(a)): SEW
+    /// in every arm — widening dest elements are SEW
+    /// lanes, narrowing flows cover SEW spans
+    /// (MergeBuffer section 2).
+    pub fn slot_geom_width(slot: &MbSlot) -> u8 {
+        slot.sew
+    }
+
+    /// Return `(geom_bytes, fcnt, chunk_base, local_e_base)`
+    /// for `slot`, in geometry units (`slot_geom_width`).
+    /// The data-element window per uop is `VLEN/idx_eew`
+    /// for an indexed sub-uop (`idx_eew > eew`), else
+    /// `VLEN/eew`; narrowing scales that window (count,
+    /// chunk base, local lane base) by `eew/sew` into
+    /// SEW units, other arms keep EEW units.
     pub fn slot_flow_geom(slot: &MbSlot) -> (usize, usize, usize, usize) {
-        let eew_bytes = (slot.eew as usize) / 8;
+        let geom = slot_geom_width(slot);
+        let geom_bytes = (geom as usize) / 8;
         let elems_per_reg = VLEN / (slot.eew as usize);
         let is_idx_sub = slot.idx_eew > slot.eew;
-        let fcnt = if is_idx_sub {
-            VLEN / (slot.idx_eew as usize)
+        let max_geom = if slot.eew > slot.sew { slot.eew } else { slot.sew };
+        let data_fcnt = if is_idx_sub {
+            let idx_cnt = VLEN / (slot.idx_eew as usize);
+            let base = VLEN / (max_geom as usize);
+            if idx_cnt < base { idx_cnt } else { base }
         } else {
-            elems_per_reg
+            VLEN / (max_geom as usize)
         };
+        let ratio = if slot.eew > slot.sew {
+            (slot.eew / slot.sew) as usize
+        } else {
+            1
+        };
+        let fcnt = data_fcnt.wrapping_mul(ratio);
         let chunk_base = (slot.chunk_idx as usize).wrapping_mul(fcnt);
         let local_e_base = if is_idx_sub {
-            chunk_base % elems_per_reg
+            ((slot.chunk_idx as usize).wrapping_mul(data_fcnt) % elems_per_reg)
+                .wrapping_mul(ratio)
         } else {
             0
         };
-        (eew_bytes, fcnt, chunk_base, local_e_base)
+        (geom_bytes, fcnt, chunk_base, local_e_base)
+    }
+
+    /// Mask bit gating geometry element `i` of `slot`:
+    /// narrowing flows cover `eew/sew` SEW elements and
+    /// read the architectural EEW mask bit; other arms
+    /// read mask bit `i` directly.
+    pub fn geom_mask_bit(slot: &MbSlot, i: usize) -> bool {
+        let bit = if slot.eew > slot.sew {
+            i / ((slot.eew / slot.sew) as usize)
+        } else {
+            i
+        };
+        (slot.mask_bits.wrapping_shr(bit as u32) & 1) != 0
+    }
+
+    /// DEV2-S8 widening extension: extend each EEW-wide
+    /// lane at a SEW lane base to the full SEW lane
+    /// (MergeBuffer section 3.1 #2, FC-1(a)); `sext`
+    /// selects sign fill, else zero fill. A lane whose
+    /// upper bytes already carry beat data is untouched.
+    pub fn extend_widening_lanes(
+        data: [u8; VLENB],
+        dst_byte_mask: u16,
+        eew: u8,
+        sew: u8,
+        sext: bool,
+    ) -> ([u8; VLENB], u16) {
+        let mut out = data;
+        let mut mask = dst_byte_mask;
+        if eew >= sew {
+            return (out, mask);
+        }
+        let eew_bytes = (eew as usize) / 8;
+        let sew_bytes = (sew as usize) / 8;
+        let mut lane = 0usize;
+        while lane < VLENB {
+            let low_mask = ((1u16.wrapping_shl(eew_bytes as u32)).wrapping_sub(1))
+                .wrapping_shl(lane as u32);
+            let lane_mask = ((1u16.wrapping_shl(sew_bytes as u32)).wrapping_sub(1))
+                .wrapping_shl(lane as u32);
+            if (dst_byte_mask & lane_mask) == low_mask {
+                let sign = (data[lane + eew_bytes - 1] & 0x80) != 0;
+                let fill = if sext && sign { 0xFF } else { 0x00 };
+                let mut b = lane + eew_bytes;
+                while b < lane + sew_bytes {
+                    out[b] = fill;
+                    mask |= 1u16.wrapping_shl(b as u32);
+                    b += 1;
+                }
+            }
+            lane += sew_bytes;
+        }
+        (out, mask)
     }
 
     /// Compute the local participation bitmask (`16` bits) for `slot` under
@@ -399,7 +478,7 @@ pub mod pure {
         while i < fcnt {
             let e = chunk_base.wrapping_add(i);
             let local_e = local_e_base.wrapping_add(i);
-            if e >= vstart && e < lim && (slot.mask_bits.wrapping_shr(i as u32) & 1) != 0 {
+            if e >= vstart && e < lim && geom_mask_bit(slot, i) {
                 pmask |= 1u16.wrapping_shl(local_e as u32);
             }
             i += 1;
@@ -444,7 +523,12 @@ pub mod pure {
         let mut i = 0usize;
         while i < fcnt {
             let e = chunk_base.wrapping_add(i);
-            if e >= vstart && e < lim && (vma_mask.wrapping_shr(i as u32) & 1) != 0 {
+            let bit = if slot.eew > slot.sew {
+                i / ((slot.eew / slot.sew) as usize)
+            } else {
+                i
+            };
+            if e >= vstart && e < lim && (vma_mask.wrapping_shr(bit as u32) & 1) != 0 {
                 return e as u16;
             }
             i += 1;
@@ -853,14 +937,22 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 self.slots[idx].has_exec_context,
                 "MergeBuffer: fault arrived before vec_exec_context"
             );
-            if !self.slots[idx].has_fault || flt.fault_elem < self.slots[idx].fault_elem {
+            // DEV2-S8: fault_elem arrives in architectural
+            // EEW units; latch it in internal SEW units
+            // (narrowing arm), converted once here.
+            let fault_elem_sew = crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(
+                flt.fault_elem,
+                self.slots[idx].eew,
+                self.slots[idx].sew,
+            );
+            if !self.slots[idx].has_fault || fault_elem_sew < self.slots[idx].fault_elem {
                 self.slots[idx].has_fault = true;
-                self.slots[idx].fault_elem = flt.fault_elem;
+                self.slots[idx].fault_elem = fault_elem_sew;
                 self.slots[idx].fault_info = flt.fault_info;
                 let fs_i = self.slots[idx].fs_idx as usize;
                 if fs_i < VLQ_SZ && self.instr_fault_state[fs_i].valid {
-                    if flt.fault_elem < self.instr_fault_state[fs_i].vl_new {
-                        self.instr_fault_state[fs_i].vl_new = flt.fault_elem;
+                    if fault_elem_sew < self.instr_fault_state[fs_i].vl_new {
+                        self.instr_fault_state[fs_i].vl_new = fault_elem_sew;
                     }
                 }
                 // Fault-time policy re-initialization (§3.4 #1).
@@ -922,12 +1014,21 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
             };
             let mut out_be = if first_arrival { 0xFFFFu16 } else { 0u16 };
 
-            let (eew_bytes, _, chunk_base, local_e_base) = pure::slot_flow_geom(&self.slots[idx]);
+            let (geom_bytes, _, chunk_base, local_e_base) =
+                pure::slot_flow_geom(&self.slots[idx]);
+            // DEV2-S8: widening extension in write path.
+            let (beat_data, beat_mask) = pure::extend_widening_lanes(
+                bt.data,
+                bt.dst_byte_mask,
+                self.slots[idx].eew,
+                self.slots[idx].sew,
+                self.slots[idx].sext,
+            );
 
             let mut b = 0usize;
             while b < VLENB {
-                if (bt.dst_byte_mask.wrapping_shr(b as u32) & 1) != 0 {
-                    let local_e = b / eew_bytes;
+                if (beat_mask.wrapping_shr(b as u32) & 1) != 0 {
+                    let local_e = b / geom_bytes;
                     let e = chunk_base.wrapping_add(local_e.saturating_sub(local_e_base));
                     let fault_drop =
                         self.slots[idx].has_fault && (e as u16) >= self.slots[idx].fault_elem;
@@ -936,7 +1037,7 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                         if trunc_tail {
                             out_data[b] = self.slots[idx].old_vd[b];
                         } else {
-                            out_data[b] = bt.data[b];
+                            out_data[b] = beat_data[b];
                         }
                         out_be |= 1u16.wrapping_shl(b as u32);
                         self.slots[idx].byte_arrived |= 1u16.wrapping_shl(b as u32);
@@ -946,7 +1047,10 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
             }
 
             self.slots[idx].elem_valid =
-                pure::elem_valid_from_bytes(self.slots[idx].byte_arrived, self.slots[idx].eew);
+                pure::elem_valid_from_bytes(
+                    self.slots[idx].byte_arrived,
+                    pure::slot_geom_width(&self.slots[idx]),
+                );
 
             if first_arrival {
                 self.slots[idx].dst_initialised = true;
@@ -1147,7 +1251,15 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                     sl.fault_info
                 },
                 vl_new_valid: carry_vl_new,
-                vl_new: if carry_vl_new { sl.fault_elem } else { 0 },
+                // DEV2-S8: internal SEW count back to
+                // architectural EEW units, once at fire.
+                vl_new: if carry_vl_new {
+                    crate::cl::lsq_v2::vector_lsq::pure::sew_count_to_eew(
+                        sl.fault_elem, sl.eew, sl.sew,
+                    )
+                } else {
+                    0
+                },
                 dest_alias_old: false,
                 emit_trunc_squash: carry_vl_new && !sl.vta,
             };
@@ -1257,9 +1369,20 @@ impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_
                 vta: al.vta,
                 fof: al.fof,
                 sext: al.sext,
-                vl: al.vl,
-                vstart: al.vstart,
-                vl_eff: al.vl,
+                // DEV2-S8 single conversion site: vl and
+                // vstart latch in SEW units on the
+                // narrowing arm (MergeBuffer section 2);
+                // every later comparison reads converted
+                // values, vl_eff born converted.
+                vl: crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(
+                    al.vl, al.eew, al.sew,
+                ),
+                vstart: crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(
+                    al.vstart, al.eew, al.sew,
+                ),
+                vl_eff: crate::cl::lsq_v2::vector_lsq::pure::eew_count_to_sew(
+                    al.vl, al.eew, al.sew,
+                ),
                 entry_id: al.entry_id,
                 lq_pos: al.lq_pos,
                 fs_idx: al.fs_idx,

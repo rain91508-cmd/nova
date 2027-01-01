@@ -1286,7 +1286,7 @@ pub mod pure {
         } else {
             vstart_csr as u16
         };
-        let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num_with_idx(vec_mode, data_eew, idx_eew, is_load);
+        let ns_ls_elem = crate::cl::lsq_v2::vector_lsq::pure::flow_num_with_idx(vec_mode, data_eew, sew, idx_eew, is_load);
         let field_idx = uop_idx.wrapping_div(chunks);
         let chunk_idx = uop_idx.wrapping_rem(chunks);
 
