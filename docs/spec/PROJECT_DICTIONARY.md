@@ -73,7 +73,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | early-fired record | noun | The persistent record, per cflow on the scalar path and per uop on the vector path, that an early completion has fired and its compensating real is still owed. |
 | echo | noun | A response to an earlier request, tracked from the request until the response is matched or dropped. |
 | endpoint | noun | One bit position of one table entry presented to one consumer in one cycle. The array-read budgets price a read in endpoints (Block §0). |
-| echo hold | noun | The hold on an entry's free until its pass is settled and every echo issued under the entry's index has landed and been matched or dropped. The pass bits cover the window before an echo issues. The echo bits cover each echo after it issues. |
+| echo hold | noun | The hold that keeps an LRQ slot allocated while a killed or complete-held entry has a set pass bit or a set echo bit. A pass bit covers a held lane pass that can still issue an echo. An echo bit covers an echo already issued under the entry index. The slot enters the free mask only when both pass bits and both echo bits are clear. No settlement is owed when no lane pass is held. |
 | exec context | noun | The slot's mask, latched by one call behind one flag. |
 | fan-out | noun | The broadcast of one squash signal to every subscribing block. |
 | fate edge | noun | The s3 `enqueue` edge at which a pass ends: a complete fate frees the entry and a replay fate reuses the entry. |
@@ -101,7 +101,10 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | index-last sibling | noun | The sibling uop whose `uop_idx` equals `uopNum − 1`. |
 | initialising write | noun | A write in the policy-fill form: its byte-key set is an expanded fill range and its data is the policy value. |
 | injector | noun | A testbench surface that drives one frozen port or boundary input with scripted, deterministic events. |
-| kill settlement | noun | The LoadUnit presentation that a killed pass is discarded and issues no further echo. The presentation clears the LRQ entry's pass bit. The entry free then waits on its echo bits only. |
+| kill settlement | noun | The LoadUnit presentation of one `pass_kill_settled` element for one held killed lane pass. The duty is created at the lane pass drop edge and can queue above the presentation width. The LRQ applies the element only to an allocated `C_KILLED` entry with matching `tid`. An applied element clears `scheduled` and `pass_in_flight` and clears no echo bit. |
+| lane pass | noun | One cflow traversal of LoadUnit from generation or re-issue accept until fate, diversion, miss-notice release, or kill drop. A lane pass is not an evaluation pass. |
+| pass bit | noun | `scheduled` or `pass_in_flight` on an LRQ entry. |
+| echo bit | noun | `echo_pending` or `tlb_echo_pending` on an LRQ entry. |
 | knob | noun | A test-only control on an injector, stub, or responder that selects an emitted value, a placement, or a watermark without adding a port or a functional path. |
 | L1DCache | noun | The neighbouring level-1 data cache block. It owns the Sbuffer and the `sbuf_empty` signal. |
 | latch | verb | To record a value in state at an edge, where it stays until a stated clear. |
@@ -184,6 +187,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | stale arrival | noun | An arrival for a slot's earlier occupant, identified by a mismatched entry identity. |
 | strict | adjective | Describing a load that waits for all older stores' addresses, not only a predicted producer. |
 | stub | noun | A testbench surface that emits synthetic instructions or uops in place of an absent producer, conforming to the frozen payload that the real producer will carry. |
+| store continuation | noun | The parent register and frontend regeneration form for a split vector store whose suffix a squash boundary killed. The register holds the template, expansion context, and first regenerated ordinal for one thread. Segment capture rounds that ordinal down to the chunk start (Parent §3.9). |
 | suffix truncate | noun | A drop of all entries of one owner from a range start to the end of the queue |
 | tail element | noun | An element at or after the vector length. |
 | tail policy | noun | The rule that selects the policy value for tail elements: undisturbed (previous register value) for either `vta` value. |

@@ -243,3 +243,24 @@ external conformance: no port,
 payload, or width changes. The
 breaker remains the liveness
 backstop for a full queue.
+
+## Clarity audit expansion (second audit)
+
+Block `FlowIssueRate` no longer states `LoadPorts + 1`
+events or seven same-cycle split cflows. Reachable union
+is `k ≤ LoadPorts`. Declared `MaxFlowNum` is transport
+ceiling only. `free_count_pre` is committed start-of-cycle
+count. Same-cycle frees do not enter that count.
+`free_count_post = free_count_pre - m`. Breaker
+generation-held reads a refusal with `free_count_pre = 0`.
+Partial refusal example stands in LRQ §3.9. Cross-thread
+fairness claim is exact: first round offers one element
+for each presenting thread. Element `tid` is authoritative.
+Outer call `tid` has no semantics. Rotation width is
+`IdxW(NumEnabledThreads)`. Enabled ids and successor
+modulus stand in LoadUnit §2.
+
+Residue needing ruling: declared-width equal-rank final
+tie-break and sort-versus-assert form; refused-source
+priority promotion if guaranteed re-presentation is meant;
+combinational admission-path FO4 acceptability.

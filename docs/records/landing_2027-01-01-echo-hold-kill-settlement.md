@@ -228,3 +228,25 @@ kill-settlement qualification under
 LSQ-45. No external conformance.
 The MMU and L1 echo contracts do
 not change. No hint width changes.
+
+## Clarity audit expansion (second audit)
+
+Parent §3.2 order 5 contradicted this landing. That row
+now states the mark, four-bit free-mask rule, settlement,
+echo landing, and physical-free distinction. Kill
+compensation and kill settlement are separate duties.
+Settlement duty creation at the drop edge is distinct from
+queued presentation. Dictionary `lane pass`, `pass bit`,
+and `echo bit` now separate lane traversal from evaluation
+pass. `echo hold` and `kill settlement` state the guard
+and no-held-pass case.
+
+Residue needing ruling, not invented here: per-stage drop
+points and issue suppression; born versus unborn coalesce
+plan cflows; `replay_kill` compensation discriminator and
+call multiplicity; late fate and birth-after-mark races;
+echo-landing producer after pass drop; duplicate settlement
+against a killed reborn occupant; `replay_kill` free-edge
+and counter class; settlement tie-break and reset form.
+Qualification cases must split live-reborn and killed-reborn
+settlement arms and name free-mask entry versus physical free.

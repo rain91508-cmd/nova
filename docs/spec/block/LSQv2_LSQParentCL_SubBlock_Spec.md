@@ -141,7 +141,7 @@ The table holds 64 rows. Each row is one call. Each row carries at most one call
 | W50 | LoadUnit generation / LRQ free → VLQ | `cflow_live_delta(tid, deltas ≤ 4)` | One vec call carries the aggregated live-cflow counter deltas of the cycle: generation accepts add, normal LRQ frees subtract (VLQ §1.1, §3.3; LRQ §3.5). A counter that reaches zero with no same-pass increment delivers `lq_free_edge`. |
 | W51 | MergeBuffer → Parent | `cont_capture(tid, fs_idx)` | One call at a split-replay capture (MergeBuffer §3.6). A pending register that names `fs_idx` enters the awaiting-regeneration state (§3.7 point 6). No other pending register changes. A notice that matches no pending register is not lost. The continuation record holds the capture state until the sibling-0 retire presentation captures it (MergeBuffer §3.6). |
 | W52 | MergeBuffer → Parent | `cont_release(tid, fs_idx, release_rob_idx)` | One call when a regenerated suffix is fully accepted (MergeBuffer §3.6). `release_rob_idx` names the regenerated last sibling. A pending register that names `fs_idx` in the awaiting state re-targets to `release_rob_idx` and leaves the awaiting state. A notice that matches no awaiting register leaves the release state in the continuation record. The sibling-0 retire presentation captures `cont_release_rob_idx` from there (MergeBuffer §3.6). |
-| W53 | LoadUnit → LRQ | `pass_kill_settled(tid, settled: [(tid, lrq_idx)] ≤ LoadPorts)` | One vec call per cycle carries every kill settlement presented in that cycle. LoadUnit presents one element for each killed pass it held, at that pass's drop edge (LRQ §3.5). The element states that the pass is discarded and issues no further echo. Settlements owed above the width queue in LoadUnit. No settlement drops. The LRQ clears the named entry's pass bit only when the entry is allocated, holds `cause = C_KILLED`, and matches the element `tid`. |
+| W53 | LoadUnit → LRQ | `pass_kill_settled(tid, settled: [(tid, lrq_idx)] ≤ LoadPorts)` | One vec call per cycle carries every kill settlement presented in that cycle. LoadUnit creates one settlement duty at each held killed lane pass's drop edge (LRQ §3.5). The element presents in that cycle when width remains. Otherwise the element queues in LoadUnit in drop-edge order. Queueing delays presentation only. The pass issues no echo after its drop edge. The element states that the pass is discarded and issues no further echo. Settlements owed above the width queue in LoadUnit. No settlement drops. The LRQ clears the named entry's pass bit only when the entry is allocated, holds `cause = C_KILLED`, and matches the element `tid`. |
 
 ### 1.3 External outputs
 
@@ -161,6 +161,7 @@ The `translate_req` port is one bundled port of width `DTLBPorts`. Each requeste
 | `state_redirect_rob_idx[tid]` | The boundary ROB slot `rob_idx` plus the include bit. The publisher is the parent. The register latches at the `ic_squash` edge. It holds until the next squash latch overwrites it or reset clears it. No other clear exists. Readers compare only their own in-flight pass `rob_idx` against it (mesh row 2). |
 | `state_w46_pending[tid]` | The W46 pending register (§3.7 point 6). One register stands for each thread. The register carries `valid`, `fs_idx`, `release_rob_idx`, and `awaiting_regen`: 17 bits at parity. The register captures at the sibling-0 retire presentation. The register fires `fault_state_free` (W46) and clears when the retire head passes `release_rob_idx`. The awaiting state disables the release compare. No custody queue stands. |
 | `state_nc_sc_held[tid]` | The held-dest edge register (§3.4). One register stands for each thread. The register carries `valid`, `vsq_id`, `dest_phys_reg`, and `held`. The §3.3 head walk captures `vsq_id` and `dest_phys_reg` on the set edge. The capture fires only when the register is empty or names the same `vsq_id`. The NC arm's `set_executed` fire sets `held`. The W45 clear that names the register's `vsq_id` clears the register. No fold over VSQ entries stands. |
+| `state_store_continuation[tid]` | The split vector-store continuation register (§3.9). One register stands for each thread. The register carries `valid` (1), `template` (112), `vl` (`VlmaxW`, 8 at parity), `vstart` (`VlmaxW`, 8 at parity), and `next_ordinal` (7) at parity. The register also carries `attempt` (2), `owner_base_rob_idx` (`ROBIdxW + 2`, 10 at parity), `sib_total` (7), and `nf` (3): 158 bits at parity. `sib_total` stores the sibling count itself. `sib_total` does not store the count minus one. `next_ordinal` stores an ordinal value. Capture at squash fan-out order 1b sets `valid` and latches every field (§3.2, §3.9). Acceptance of the regenerated last sibling clears `valid`. A whole kill, a capture blocked by an executed prefix fault, reset, or thread exit also clears `valid`. Clearing `valid` retains the other fields. A retained field has no consumer while `valid` is clear. `owner_base_rob_idx` names the original sibling-0 ROB position for capture classification and disposition joining. The frontend presentation does not carry `owner_base_rob_idx`. No pool, CAM, or per-entry field stands. The MergeBuffer holds no store continuation state. |
 | `excl_in_flight[tid]` | The NC exclusive monitor is distinct from the cacheable reservation state (`state_rsv`, StoreUnit §3.4). Neither mechanism substitutes for the other. The flag resets to False. The set and clear edges are W41 and §3.2 order 7d. The flag record carries the LR's `rob_idx`. The record carries a read-response-landed bit. The bit sets at the NC LR's s3 completion. The bit resets when a new LR sets the flag. The bit clears with the flag on any clear. One outstanding exclusive transaction exists per hart. LoadUnit blocks a new NC LR read while the flag is set. The SC beat is not blocked. Any NC SC beat's Comp from the hart clears the flag. The orphan clear fires under two conditions. The flag's LR read response lands. The drain frontier passes the held LR's `sq_snap`, `is_not_before(drain, uop.sq_snap)`. |
 | `state_violation_hold[tid]` | The sticky violation payload register, its `kind`, and the RAW and RAR class-pending bits (§3.5). A second, breaker-dedicated payload register per thread holds a `kind=breaker` presentation (§3.5 rule 6). |
 | `state_train_hold[tid]` | The owed-training carrier (§3.5 rule 4). The record holds one `store_vsq_id` and one `load_rob_idx`, plus an owed bit. The record is written at a RAW presentation whose W7 call cannot issue in its own cycle. The W7 call reads the record when the call issues. The issue clears the owed bit. The carrier holds at most one owed call per thread. The alternation serves an owed call within `MaxThreads` cycles. The parent presents no second RAW payload for a thread while that thread's owed bit is set. The class-pending hold keeps it unpresented until the owed call issues. The bound is one RAW presentation per thread per owed-service window. No presentation overwrites a held pair. |
@@ -200,12 +201,13 @@ The boundary is a ROB slot. The value `ic_squash_rob_idx` is in the extended for
 | Order | Callee and call | Rule |
 |---|---|---|
 | 1 | VLQ `cancel_after(tid, boundary_rob_idx, boundary_pos, include_inst)` | The VLQ takes the `lq_snap` range directly. The test is `alloc_pos ≥ boundary_pos` in both arms. The VLQ walks its own indexed pointers. No pointer rollback occurs. Marked slots free asynchronously. |
+| 1b | Store continuation capture (not a port) | The parent classifies the boundary against a split vector store before the VSQ and PSQ cancel ranges apply (§3.9). A boundary inside the instruction with a non-empty surviving prefix captures `state_store_continuation[tid]`, unless a surviving prefix uop holds an executed fault. A segment boundary inside a chunk rounds `next_ordinal` down to the chunk start. The order 2 and order 3 cancel starts then extend to the chunk-start VSQ position. The surviving fields of that chunk therefore cancel with the killed suffix. An ordinal-0 boundary captures nothing and clears a standing register. No `canWB` entry enters the extended range. |
 | 2 | VSQ `cancel_after(tid, boundary_rob_idx, vsq_snap, include)` | The VSQ takes the `vsq_snap` range. The test is ≥ start in both arms. No enqueue-pointer rollback occurs. Placeholder entries cancel like any VSQ entry. |
 | 3 | PSQ `redirect_clean(tid, boundary_rob_idx, vsq_snap, include)` | The call latches the range in the PSQ clean queue. The PSQ clean walk clears `allocated`, `addrValid`, and `dataValid` for every cflow of a cancelled VSQ entry (PSQ §3.7). The PSQ clean walk also clears the remaining fields `has_exception`, `no_valid_translation`, and `in_flight` for every cflow of a cancelled VSQ entry (PSQ §3.7). The PSQ clean walk advances at most `PsqWalkChunk` range positions in each cycle (PSQ §3.7). Logical death stands at the order 2 VSQ mark. An empty set walks zero times. No special case exists. No credit payment occurs at the mark. The cancel return pays only at the VSQ entry's free edge (order 8c). The PSQ pays the outstanding counter's remainder itself (PSQ §3.7). Each per-entry free decrements the counter by 1. A closed life pays 0. A parked entry that took no credits pays 0. The parent computes no credit arithmetic of its own. Entries with canWB are untouched. A canWB entry inside the cancelled range is a hard raise on the PSQ side. The `tid` is the callee's owner filter over the shared PSQ. |
 | 3b | LoadUnit (not a port) | The kill is stateless and per-pass. The kill reads the redirect register. In-flight cflows die through the redirect kill filter. |
 | 3c | StoreUnit (not a port) | The `rsv` clear tests the boundary-instruction range (StoreUnit §3.4 #4). The `vstd` records of squashed uops invalidate on the same range. A squashed AMO's residue is two items. The residue is its PSQ entry, cancelled on the ordinary `redirect_clean` path. The residue is the VLQ entry's `amo_std_done` and `pair_live`, cleared at order 7c. |
 | 4 | RAR and RAW `squash_cancel(tid, boundary_rob_idx, include_inst)` | The callees free entries with an instruction in the range. RAW's willRevoke mask prevents a just-freed entry from firing. Both instances are shared. The `tid` is each callee's owner filter. |
-| 5 | LRQ | The LRQ frees the entries in the `lq_snap` range. In-flight cflows die with cause=C_KILLED. A held entry is marked only. A held entry is an entry with a `translate_req` under its `lrq_idx` still outstanding. The mark sets cause=C_KILLED, clears scheduled, and frees the contents. The slot stays out of the FreeList until the response lands and is matched-and-dropped. The slot enters LQSupport's free mask on that later edge. The mask this order hands LQSupport is the remaining unheld set. The `tid` is the owner filter. |
+| 5 | LRQ | LRQ `squash_cancel` marks each allocated live entry in the `lq_snap` range. The mark sets `cause = C_KILLED`. The mark clears neither `scheduled` nor `pass_in_flight`. The mark frees no entry contents. An entry enters the free mask in the mark pass only when both pass bits and both echo bits are clear. Otherwise the entry stays allocated under the echo hold (LRQ §3.5). LoadUnit later presents `pass_kill_settled` for each held killed lane pass. Each issued echo later lands and drops against the held `lrq_idx`. The entry enters the free mask in the first pass in which the last of the four bits clears. Physical free is the later drain pop. The `tid` is the owner filter. |
 | 6 | MergeBuffer `squash(tid, boundary_rob_idx, include_inst)` | The call releases slots of cancelled instructions' uops. The release is whole-uop. The `tid` is the owner filter over the shared instance. |
 | 7 | VectorLSQ `squash(tid, boundary_rob_idx, include_inst)` | The call cancels in-flight cflow generation. The record's test is its `rob_idx`. One record exists per instruction. A stalled generator holds no LRQ entry. A stalled generator blocks no wake producer. |
 | 7b | NSQ (not a port) | No entry drop runs. No range clear runs. No tail rewinds. Squashed holders are logically dead through the VSQ `marked` bit (order 2). The derived liveness test reads that bit (§3.6 rule 4). One pointer action runs. A head candidate inside the squashed range resets to the VSQ enqueue frontier. The whole parked suffix died with the candidate. A candidate older than the range is untouched. A parked entry owes no return. An admitted entry's reserve returns through the cancel-return at its free edge (order 8c). The return does not occur at this mark. |
@@ -217,7 +219,7 @@ The boundary is a ROB slot. The value `ic_squash_rob_idx` is in the extended for
 
 This table is the fan-out contract home. Other sections cite the table by order number.
 
-Loads with an issued but incomplete LDA get a compensating `fu_real_complete`. Early-completed cflows get the LoadUnit-deduped compensation. The compensation is one per early cflow. The LoadUnit dedupes by its persistent record. A `boundary_pos` of None is a hard error. Every row delivers a mark, not a free. The parent writes the mark to every child in the same one-cycle pass. Covered entries are logically dead at the mark landing. Physical frees and their credits drain asynchronously. Non-conserved side effects fire at the mark. The side effects are the six-frontier skip, StoreSet's LFST and storeList clear at order 8, wake releases, and the logical effect of `redirect_clean` and `cancel_after`. Liveness reads are mark-or-freed.
+Loads with an issued but incomplete LDA get a compensating `fu_real_complete`. Early-completed cflows get the LoadUnit-deduped compensation. Kill compensation and kill settlement are separate duties. Compensation settles `fu_real_complete` once for each qualifying scalar uop or dying vector uop. Kill settlement clears the LRQ pass bits once for each held killed cflow lane pass. Neither duty discharges the other. The LoadUnit dedupes by its persistent record. A `boundary_pos` of None is a hard error. Every row delivers a mark, not a free. The parent writes the mark to every child in the same one-cycle pass. Covered entries are logically dead at the mark landing. Physical frees and their credits drain asynchronously. Non-conserved side effects fire at the mark. The side effects are the six-frontier skip, StoreSet's LFST and storeList clear at order 8, wake releases, and the logical effect of `redirect_clean` and `cancel_after`. Liveness reads are mark-or-freed.
 
 ### 3.3 Commit routing
 
@@ -353,6 +355,184 @@ This section states no gate of its own. This section is a summary only. The home
 | IO/device | Diversion occurs at s1 to the LRQ as a commit-gated pending entry (LoadUnit §3.2 #5). The load is a candidate only under two conditions. Its `committed` mark is set. The drain frontier passes its `sq_snap` (LRQ §3.3). Exactly one access occurs, post-commit. A page-crossing device access faults at s1 (LoadUnit §3.2 #6). | The drain path is uniform (PSQ §3.5). A faulted NC/IO drain completion emits the `nc_store_comp` async record (Block §3.8). |
 
 Forwarding is not a gate. A younger load's forward query against a type-blocked older store is disposed by the query's own class. A memory query takes the `C_SMF` replay. A device query takes `miss` (PSQ §3.3).
+
+### 3.9 Split vector-store replay continuation (LSQ-12, human-ruled 2027-01-01)
+
+**Context.** A vector store dispatches as several uops.
+The uops carry ordinals 0 to `sib_total − 1` in `uop_idx`.
+Example: one instruction has 8 store uops, ordinals 0 to 7.
+A squash boundary falls after ordinal 2.
+Ordinals 0 to 2 survive the boundary.
+Ordinals 3 to 7 die at the boundary, dispatched or not.
+The surviving prefix may already have retired.
+The surviving prefix may already have drained bytes to memory.
+Replay from PC plus instruction length skips ordinals 3 to 7.
+Complete re-expansion repeats ordinals 0 to 2.
+A repeated prefix is wrong after a prefix drain.
+A repeated device prefix is a second side-effecting access.
+The correct form regenerates ordinals 3 to 7 only.
+The frontend regenerates the suffix as ordinary dispatch.
+The LSQ does not re-execute the instruction.
+The parent register supplies the boundary state to the frontend.
+The regenerated suffix then takes ordinary LSQ admission.
+
+**Home.** The home is `state_store_continuation[tid]` (§2).
+One register stands for each thread.
+Capture squashes every younger instruction of the thread.
+Regeneration occupies dispatch before new thread dispatch.
+Two pending captures for one thread therefore cannot stand.
+A re-capture of the same instruction replaces the register.
+No continuation pool stands.
+The MergeBuffer record stays load-only (MergeBuffer §3.6).
+No `fs_idx` names a store continuation.
+Store fault detail stays in the VSQ record (§3.9 point 3).
+Pinning sibling 0 in the VSQ is not the form.
+Sibling 0 may retire, drain, and free before capture.
+
+1. **Capture.** Fan-out order 1b classifies the boundary (§3.2).
+   The boundary must fall inside a split vector store.
+   The surviving prefix must be non-empty.
+   No surviving prefix uop may hold an executed fault.
+   An executed fault is a set `fault` bit with `executed` set.
+   Capture then latches the register in the mark pass.
+   The ROB or Decode template source presents the template.
+   The source also presents `vl`, `vstart`, `nf`, and `sib_total`.
+   The source also presents the sibling-0 `rob_idx`.
+   The register latches that value as `owner_base_rob_idx`.
+   The register sets `next_ordinal` to the first killed ordinal.
+   The register increments `attempt` at each capture.
+   The surviving prefix is the ordinals below `next_ordinal`.
+   No surviving-ordinal map stands.
+   An ordinal-0 boundary is a whole kill, not a capture.
+   A whole kill captures nothing.
+   External conformance: the template source survives prefix retirement.
+   The source presents the same facts for a regenerated sibling.
+   No template latches at sibling-0 dispatch.
+   **Segment chunk form.** Segment dispatch is chunk-major (Block §3.5(a)).
+   A boundary inside a chunk rounds `next_ordinal` down.
+   The rounded value is the chunk-start ordinal.
+   Example: fields 0 and 1 of chunk 2 survive.
+   Fields 2 to 7 of chunk 2 die at the boundary.
+   Capture sets `next_ordinal` to the chunk 2 field 0 ordinal.
+   The surviving fields of chunk 2 cancel with the suffix.
+   Fan-out orders 2 and 3 extend to the chunk-start position.
+   Their chains, credits, and NSQ holders die by existing paths.
+   Each credit returns exactly once by those paths.
+   Rounding applies only when no surviving field of that chunk
+   holds `canWB`, has retired, or has drained.
+   Chunk validation can complete before the boundary.
+   A surviving field can therefore hold `canWB` at capture.
+   In that case capture does not round `next_ordinal`.
+   Capture sets `next_ordinal` to the first killed ordinal.
+   The surviving chunk fields keep their positions and effects.
+   Regenerated fields join that chunk for validation.
+   A regenerated field drains only after every field of the
+   chunk stands validated fault-free, surviving or regenerated.
+   When rounding applies, no replaced field has drained.
+   Replacing that undrained chunk duplicates no architectural effect.
+   Example: `nf = 7`, chunk 2 starts at ordinal 16.
+   A boundary at ordinal 18 rounds to 16 only in the
+   no-`canWB` case. With field 16 drained, capture sets
+   `next_ordinal = 18` and fields 18 to 23 regenerate.
+   A boundary inside chunk 0 can round to ordinal 0.
+   That capture is not a whole kill. The pre-round prefix
+   is non-empty, `valid` sets, and regeneration uses the
+   template. A whole kill is a boundary at or before
+   sibling 0 before any rounding.
+   Regenerated chunk fields take consecutive fresh VSQ positions.
+   The fields keep the original `chunk_idx` and field order.
+   The range validation form therefore stands unchanged.
+   **Faulting prefix.** An executed prefix fault blocks capture.
+   A blocked capture clears a standing `valid` register.
+   The frontend stream for that register cancels by `attempt`.
+   The instruction then takes the trap disposition at the head.
+   The killed suffix does not regenerate before that trap.
+   Architectural resume re-executes from the trap `vstart`.
+   A probe fault alone does not block capture.
+   A probe fault is a set `fault` bit with `executed` clear.
+   The redirect epoch clears that fault in the same fan-out.
+   The regenerated chunk revalidates after regeneration.
+   A live fault then re-latches by the ordinary probe form.
+2. **Regenerate suffix only.** The template is opaque to the LSQ.
+   The LSQ stores and presents the template bits only.
+   The frontend defines the template contents.
+   Expansion facts other than `vl`, `vstart`, `nf`, and
+   `sib_total` ride the template. The captured `vstart` is
+   original expansion context. The captured `vstart` is not
+   the suffix start. Element ranges derive from each ordinal
+   with the original `vl` and `vstart`. The frontend does
+   not reset `vstart` to zero for the suffix. The frontend
+   does not skip by `vstart` a second time.
+   The parent presents one tuple while `valid` stands.
+   The tuple is `(tid, template, vl, vstart, next_ordinal, attempt)`.
+   The tuple also carries `sib_total` and `nf`.
+   The frontend re-expands from `next_ordinal` only.
+   The frontend does not refetch the whole instruction.
+   Each regenerated uop re-runs Rename from architectural sources.
+   Each regenerated uop takes a fresh ROB entry.
+   Each regenerated uop takes a fresh VSQ and NSQ identity.
+   Each regenerated uop reserves fresh PSQ credits.
+   Admission is the ordinary conjunction (§3.1).
+   NSQ parking is the ordinary form (§3.6).
+   The `uop_idx` of a regenerated uop is its ordinal.
+   The `sib_total` value is the original sibling count.
+   Surviving prefix uops do not re-dispatch.
+   Their mappings, PSQ chains, and drained effects stand.
+   No new instruction of the thread dispatches first.
+   The parent observes regenerated dispatch accepts in ordinal order.
+   Acceptance means dispatch admission takes the regenerated
+   uop. Acceptance includes an NSQ-parked store uop.
+   Acceptance does not mean NSQ promotion or STA issue.
+   Each regenerated accept carries the presented `attempt`.
+   The parent matches accepts by thread, `attempt`, and
+   expected ordinal sequence. Acceptance of ordinal
+   `sib_total − 1` clears `valid`.
+   Stale trace or IQ work cancels by `attempt` mismatch.
+   The attempt form matches the load continuation bound.
+   Neither PC plus length nor complete re-expansion is legal.
+3. **One disposition.** The instruction has one architectural disposition.
+   Prefix uop retirements are internal progress only.
+   Regenerated uop retirements are internal progress only.
+   Architectural retirement stands at the last sibling retirement.
+   The last sibling is ordinal `sib_total − 1`.
+   That sibling is original or regenerated, by the boundary.
+   The ROB `uop_idx` and `sib_total` form joins the disposition.
+   The parent register is not the disposition carrier.
+   The register may clear before the last sibling retires.
+   A later capture may then reuse the register.
+   A faulting sibling traps at the ROB head instead.
+   VSQ `state_fault_detail[tid]` holds the fault detail.
+   Trap `vstart` keeps the chunk form (VSQ §3.2 #3).
+   A suffix fault after regeneration traps by that form.
+   The trap boundary then kills the younger suffix.
+   No second architectural retirement or trap stands.
+   External conformance: Commit counts the disposition once.
+   Commit reads the ordinal form on original siblings.
+   Commit reads the same form on regenerated siblings.
+4. **Second nuke, whole kill, reset.** A second boundary may fall inside the suffix.
+   Before full suffix acceptance, capture re-runs at order 1b.
+   The new `next_ordinal` is the new first killed ordinal.
+   Segment rounding applies again at the new boundary.
+   The prefix then holds original and regenerated survivors.
+   `attempt` increments again at the re-capture.
+   After full suffix acceptance, a fresh capture runs instead.
+   The template source presents the facts at that nuke.
+   A boundary at or before sibling 0 is a whole kill.
+   The whole kill clears `valid` and regenerates nothing.
+   The frontend refetches the whole instruction.
+   No prefix entry holds `canWB` at a whole kill.
+   Retire, trap grant, and head grant each imply a later boundary.
+   Capture therefore never cancels a `canWB` entry.
+   Reset clears `valid` with no presentation.
+   Thread exit clears `valid` and cancels the frontend stream.
+   **External conformance.** ROB and Decode present capture facts.
+   The frontend regenerates from `next_ordinal`, not from PC.
+   Rename re-renames suffix sources at the restored boundary state.
+   Commit takes one disposition by the ordinal form.
+   No ROB, Decode, Rename, or Commit file changes here.
+   Those presentations and forms are owed on those sides.
+   The presentation tuple has no new LSQ port in this landing.
+   The frontend port form is owed with that conformance.
 
 ## 4. Timing and Layers
 

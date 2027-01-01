@@ -196,3 +196,24 @@ and absent external invalidation,
 acknowledgment only after LSQ
 acceptance, and mark visibility in
 the cycle after acceptance.
+
+## Clarity audit expansion (second audit)
+
+PL2 §5.4 now states the port edges in one place.
+L1D `evict_notify` and PL2 absent-line source are each
+valid-ready at most once in each cycle. CacheCtrl presents
+at most one `snoop_inv` in each cycle. LSQ address is
+`line_addr`. `space` does not enter matching. Plain
+departure owes no ack. Snoop ack returns only after LSQ
+acceptance, at most once in each cycle, in acceptance
+order, held stable until PL2 accepts. LSQ acceptance
+frees the release entry.
+
+Residue needing ruling or code confirmation: `snoop_id`
+width and no-ack encoding; `is_resp` values by event class;
+ack FIFO depth and stall form; same-cycle queue accounting
+and bypass; coincident departure admission priority and
+merged-cause identity; exhaustive departure-cause table
+including store CBO; fill reservation state machine;
+resident/absent races; starvation fairness; parameter
+legal ranges; reset ownership of queued events and acks.

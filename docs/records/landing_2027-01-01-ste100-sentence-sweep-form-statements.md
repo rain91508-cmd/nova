@@ -301,3 +301,21 @@ statements state existing forms.
 Code that differs from a stated
 form is a deviation to report,
 not a change this landing makes.
+
+## Clarity audit expansion (second audit)
+
+I23 now states per-key metrics and aggregate waive cover.
+Free and drop members produce no guard bit. I22 sites
+stand under I22 terms. Key-count growth reopens I23.
+PSQ preview count contradiction is fixed: `write_addr`
+previews and park previews have separate bounds in one
+aggregate. Dropped `write_addr` takes no offset. Park
+offset stands on Nack and confirms no slot. VSQ garbled
+cancel sentence is rewritten. StoreSet `free_store`
+trigger (a) fires at FREE/DEALLOC landing, not W20.
+
+Residue needing ruling: `release_owed` keys in each cycle;
+VectorLSQ drop slot-reuse timing; `write_addr` preview
+past bank free count fate or credit guarantee; RAR gate-read
+and MergeBuffer indexed-read pricing; StoreSet recency and
+VSQ `set_executed` aggregate pricing.

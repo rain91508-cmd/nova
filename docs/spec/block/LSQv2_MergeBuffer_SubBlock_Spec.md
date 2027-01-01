@@ -287,9 +287,10 @@ pending. The fault owner stays the fault record itself: stored `(tid, rob_idx)` 
    frees only under W46 after Commit consumes the disposition
    and the one free fires.
 4. **Scope.** This record exists only for vector loads. A split
-   vector store has no MergeBuffer record; its continuation home
-   stays queued (LSQ-12 residue), and no store clause here implies
-   one.
+   vector store has no MergeBuffer record and no `fs_idx`. Its
+   continuation home is the parent register (Parent §3.9,
+   LSQ-12 human-ruled 2027-01-01). No store clause here implies
+   MergeBuffer state for a store.
 
 ## 4. Timing
 
