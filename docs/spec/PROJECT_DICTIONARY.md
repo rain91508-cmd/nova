@@ -40,6 +40,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | cflow-resident | adjective | Of a store uop: every cflow of the uop is allocated in the PSQ. One of the two retire-gate facts. |
 | chain | noun | The sequence of one uop's PSQ entries, linked from the VSQ entry's `link_head` through each entry's `link_next`. |
 | chunk | noun | One uop's contiguous portion of a field, VLEN/SEW elements wide. |
+| chunk summary | noun | The 8-bit summary of a 64-byte bitmap. One bit names each 8-byte part. A set bit means the part holds a set byte bit (PSQ §3.3). |
 | class-pending bit | noun | A sticky bit that records that one violation class has a presentation waiting for the shared signal |
 | coalesce | verb | To group a vector uop's active flows by line into cflows at the coalesce stage. |
 | coalescing | noun | The merging of the flows that touch one line into one cflow. |
@@ -50,7 +51,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | committed-executed | adjective | Of a VLQ entry: executed, with the result valid (VLQ §0). The sense has no relation to ROB commit. |
 | committed-retired | adjective | Of an LRQ entry: marked by the parent commit walk at ROB retire (LRQ §2). The mark releases the commit gate. |
 | completion mark | noun | The VLQ uop completion edge that frees the uop's VLQ entry. |
-| completion record | noun | The record a clean completion enqueues at its slot's release, carrying the full completion payload to the fire. |
+| completion record | noun | The record a clean completion enqueues at its slot's release, carrying the VLQ identity, destination, and completion kind to the fire. |
 | convoy | noun | The promotion pattern under wait-behind: younger stores promote one per cycle at the grant rate while the parked head waits. |
 | covered retry | noun | A same-class violation retry whose anchor is at or behind an older pending anchor |
 | credit | noun | One unit of admission capacity. For PSQ this is the unit that a store uop reserves at dispatch. For Decode and Dispatch it reserves one FIFO position. |
@@ -70,15 +71,18 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | early-fired record | noun | The persistent record, per cflow on the scalar path and per uop on the vector path, that an early completion has fired and its compensating real is still owed. |
 | echo | noun | A response to an earlier request, tracked from the request until the response is matched or dropped. |
 | echo hold | noun | The hold on an entry's free until every echo issued under the entry's uop has landed and been matched or dropped. |
-| exec context | noun | The slot's mask and saved destination value, latched together by one call behind one flag. |
+| exec context | noun | The slot's mask, latched by one call behind one flag. |
 | fan-out | noun | The broadcast of one squash signal to every subscribing block. |
 | fate edge | noun | The s3 `enqueue` edge at which a pass ends: a complete fate frees the entry and a replay fate reuses the entry. |
-| fault record | noun | The per-instruction record that holds the first active element, the truncation point, and the context-arrival bits. |
+| fault detail | noun | The one detailed fault record for each thread. The oldest trap-class fault owns the record. |
+| fault record | noun | The per-instruction record that holds the truncation point and the sibling settlement counters. |
 | fault-only-first | adjective | Describing a load that commits the elements before its first faulting element and truncates there, instead of trapping for the whole instruction. |
+| fill read | noun | The on-demand read of the previous destination register that supplies a policy fill. At most one grant in each cycle. |
 | field | noun | One register-sized portion of a segment load's destination, served by its own sibling uops. |
 | fire | verb | To emit a call or a signal in one pass. |
 | fire site | noun | One of the two sites that present store cflows for the RAW check: the STA s1 site or the deferred-fire site. |
-| first-arrival initialisation | noun | The write, made by a slot's first arrival, that fills every remaining element from the policy value. |
+| first-arrival initialisation | noun | The fill, owed from the first arrival or earlier, that writes every non-participating element from the policy value. |
+| forward prefilter | noun | The first forwarding search stage. The stage tests line offset and chunk summary only (PSQ §3.3). |
 | flow | noun | One element-sized unit of a uop before cflow formation. The flow count of a uop is its `nsLsElem`. A store uop in unit-stride mode reserves a cflow bound instead. |
 | free edge | noun | The edge at which one uop's IQ entry residence ends and its tracking entry drops. |
 | frontier | noun | The published prefix key of one queue: every entry at or below the key satisfies the frontier's condition. The key is the oldest holding entry minus one. If no entry holds, the key is the enqueue tip. The published `visibility` frontier is the single frontier for RAW registration and release. |
@@ -125,7 +129,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | PhysRegFile | noun | The neighbouring physical register file block. Its write ports accept byte-key masked partial writes. |
 | PL2 | noun | The private level 2 cache and coherent request node for the core. |
 | placeholder | noun | A queue entry that occupies a program-order position for an instruction with no memory access of its own, such as a fence or an acquire-load anchor. |
-| policy value | noun | The value an undisturbed element takes: all-ones, or the saved destination value, per the tail and mask policies. |
+| policy value | noun | The value an undisturbed element takes: all-ones, or the previous register value, per the tail and mask policies. |
 | promotion | noun | The NSQ edge that takes credits for a parked head and makes the uop issuable |
 | promotion head | noun | The oldest parked entry of one owner, as the promotion candidate |
 | raw-check-complete | adjective | Of a store uop: the uop’s RAW check has settled. One of the two retire-gate facts. |
@@ -172,7 +176,7 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | stub | noun | A testbench surface that emits synthetic instructions or uops in place of an absent producer, conforming to the frozen payload that the real producer will carry. |
 | suffix truncate | noun | A drop of all entries of one owner from a range start to the end of the queue |
 | tail element | noun | An element at or after the vector length. |
-| tail policy | noun | The rule that selects the policy value for tail elements: undisturbed (saved value) for either `vta` value. |
+| tail policy | noun | The rule that selects the policy value for tail elements: undisturbed (previous register value) for either `vta` value. |
 | test probe | noun | A test-only read of DUT state with no functional reach: it observes a value and never drives or mutates the state it reads. |
 | tracking entry | noun | The per-uop latched record of the iq idx, `rob_idx`, and `tid` that the free edges and the squash drop use. |
 | trap grant | noun | The head walk’s `set_can_wb` grant to below-fault siblings at a store trap. Entry waits for settled cflows and the data condition (PSQ §3.4). |
