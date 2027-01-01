@@ -21,7 +21,8 @@ use nova::cl::lsq_v2::vlq::{
 };
 use nova::cl::lsq_v2::vsq::{
     pure as vsq_pure, VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp,
-    VsqEnqItem, VsqEntryRef, VsqExecItem, VsqFreeNotifyReq, VsqIdLookupReq, VsqIdLookupResp,
+    VsqConsumedHeadsReq, VsqEnqItem, VsqEntryRef, VsqExecItem, VsqFreeNotifyReq, VsqIdLookupReq,
+    VsqIdLookupResp,
     VsqRedirectCleanReq, VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
     VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE, VSQ_FREE_NOTIFY_EMPTY, VSQ_REDIRECT_CLEAN_EMPTY,
     VSQ_RETIRE_HEADS_MAX, VSQ_SET_CAN_WB_EMPTY,
@@ -51,6 +52,8 @@ pub struct VsqSinkCL {
     p_redirect: PendingBatch<VsqRedirectCleanReq, 4>,
     #[pending]
     p_free: PendingBatch<VsqFreeNotifyReq, 4>,
+    #[pending]
+    p_consumed: PendingBatch<VsqConsumedHeadsReq, 4>,
 }
 
 impl VsqSinkCL {
@@ -74,6 +77,10 @@ impl VsqSinkCL {
     #[callee]
     pub fn recv_free(&mut self, req: VsqFreeNotifyReq) {
         self.p_free.push(req);
+    }
+    #[callee]
+    pub fn recv_consumed(&mut self, req: VsqConsumedHeadsReq) {
+        self.p_consumed.push(req);
     }
 
     #[commit]
@@ -380,6 +387,7 @@ fn vsq_retire_vs_dealloc_placeholders_zero_part_and_cancel() {
             VsqSinkCL::recv_redirect_ref(),
         );
         bind(&mut v.out_free_notify, &sink, VsqSinkCL::recv_free_ref());
+        bind(&mut v.out_consumed_heads, &sink, VsqSinkCL::recv_consumed_ref());
     }
 
     let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
@@ -595,8 +603,7 @@ fn vsq_retire_vs_dealloc_placeholders_zero_part_and_cancel() {
 }
 
 #[test]
-#[should_panic(expected = "canWB entry")]
-fn vsq_cancel_on_can_wb_entry_panics_i4() {
+fn vsq_cancel_boundary_below_retire_safe_arm_i4() {
     let mut sim = Sim::new();
     let vsq = sim.add_named("vsq", VirtualStoreQueueCL::<32, 1>::construct());
     let sink = sim.add_named("sink", VsqSinkCL::construct());
@@ -609,6 +616,7 @@ fn vsq_cancel_on_can_wb_entry_panics_i4() {
             VsqSinkCL::recv_redirect_ref(),
         );
         bind(&mut v.out_free_notify, &sink, VsqSinkCL::recv_free_ref());
+        bind(&mut v.out_consumed_heads, &sink, VsqSinkCL::recv_consumed_ref());
     }
     let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
     let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -682,7 +690,9 @@ fn vsq_cancel_on_can_wb_entry_panics_i4() {
             data_ready_pos: 0,
         })
     })]);
-    // Now pos 0 has canWB = true; attempting to cancel pos 0 must panic (I4).
+    // Now pos 0 has canWB = true and is retired; a cancel
+    // boundary below the retire pointer marks zero retired
+    // entries (DEV2-S4 safe arm, VSQ §3.3).
     sim.tick_parts(&mut [(id_can, &mut || {
         cancel.call(VsqCancelAfterReq {
             tid: 0,
@@ -692,6 +702,9 @@ fn vsq_cancel_on_can_wb_entry_panics_i4() {
         })
     })]);
     sim.tick();
+    let v = vsq.borrow();
+    assert!(v.entries[0].can_wb, "canWB entry touched by cancel");
+    assert!(!v.entries[0].marked, "retired entry marked by cancel");
 }
 
 // ============================================================================

@@ -50,6 +50,7 @@ pub struct VsqEntry {
     pub barrier: bool,
     pub is_fence: bool,
     pub is_sc: bool,
+    pub is_atomic: bool,
     pub amo_op: u8,
     pub amo_pair_lq_idx: u32,
     pub force_virt: bool,
@@ -85,6 +86,7 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     barrier: false,
     is_fence: false,
     is_sc: false,
+    is_atomic: false,
     amo_op: 0,
     amo_pair_lq_idx: 0,
     force_virt: false,
@@ -119,6 +121,7 @@ pub struct VsqEnqItem {
     /// false for aq-load placeholder or normal store.
     pub is_fence: bool,
     pub is_sc: bool,
+    pub is_atomic: bool,
     pub amo_op: u8,
     pub amo_pair_lq_idx: u32,
     pub force_virt: bool,
@@ -138,6 +141,7 @@ pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
     barrier: false,
     is_fence: false,
     is_sc: false,
+    is_atomic: false,
     amo_op: 0,
     amo_pair_lq_idx: 0,
     force_virt: false,
@@ -373,12 +377,37 @@ pub struct VsqFreeNotifyItem {
     pub tid: usize,
     pub vsq_id: u32,
     pub pos: u64,
+    pub rob_idx: u32,
+    /// AMO store half (DEV2-S4 W38): the free edge releases
+    /// the paired load half's `amo_hold`.
+    pub is_atomic: bool,
+    pub amo_pair_lq_idx: u32,
 }
 
 pub const VSQ_FREE_NOTIFY_ITEM_EMPTY: VsqFreeNotifyItem = VsqFreeNotifyItem {
     tid: 0,
     vsq_id: 0,
     pos: 0,
+    rob_idx: 0,
+    is_atomic: false,
+    amo_pair_lq_idx: 0,
+};
+
+/// Consumed commit heads (DEV2-S4): rob heads the retire
+/// walk / grant / marked skip consumed this pass. Parent
+/// clears its latched heads on this edge, so a recycled
+/// rob_idx never inherits a stale head.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqConsumedHeadsReq {
+    pub tid: usize,
+    pub len: usize,
+    pub rob_heads: [u32; 16],
+}
+
+pub const VSQ_CONSUMED_HEADS_EMPTY: VsqConsumedHeadsReq = VsqConsumedHeadsReq {
+    tid: 0,
+    len: 0,
+    rob_heads: [0; 16],
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -489,12 +518,20 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     staged_free_notify: VsqFreeNotifyReq,
     #[next]
     staged_free_notify_next: Next<VsqFreeNotifyReq>,
+    #[state(default = VSQ_CONSUMED_HEADS_EMPTY)]
+    staged_consumed: VsqConsumedHeadsReq,
+    #[next]
+    staged_consumed_next: Next<VsqConsumedHeadsReq>,
+    #[state(default = [VSQ_CONSUMED_HEADS_EMPTY; 4])]
+    skid_consumed: [VsqConsumedHeadsReq; 4],
+    #[state(default = 0)]
+    skid_consumed_len: usize,
 
     // Layer-1 buffered callee inputs.
     #[pending]
-    pending_enq: Pending<VsqEnqAllocReq>,
+    pending_enq: PendingBatch<VsqEnqAllocReq, 4>,
     #[pending]
-    pending_retire: PendingBatch<VsqRetireWalkReq, 2>,
+    pending_retire: PendingBatch<VsqRetireWalkReq, 4>,
     #[pending]
     pending_cancel: Pending<VsqCancelAfterReq>,
     #[pending]
@@ -527,6 +564,8 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     pub out_redirect_clean: Caller<VsqRedirectCleanReq, ()>,
     #[caller]
     pub out_free_notify: Caller<VsqFreeNotifyReq, ()>,
+    #[caller]
+    pub out_consumed_heads: Caller<VsqConsumedHeadsReq, ()>,
 }
 
 impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
@@ -599,7 +638,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             i += 1;
         }
         if req.len > 0 {
-            self.pending_enq.set(req);
+            assert!(
+            !self.pending_enq.is_full(),
+            "VSQ::enq_alloc batch overflow: per-tid enq would be lost"
+        );
+        self.pending_enq.push(req);
         }
         resp
     }
@@ -952,6 +995,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 self.staged_free_notify_next.set(VSQ_FREE_NOTIFY_EMPTY);
             }
         }
+        if self.staged_consumed.len > 0 {
+            if self.out_consumed_heads.try_call(self.staged_consumed).is_some() {
+                self.staged_consumed_next.set(VSQ_CONSUMED_HEADS_EMPTY);
+            }
+        }
     }
 
     // ---- COMMIT: intra-pass order (VSQ §4.1: 1 cancel -> 2 retire -> 2a dealloc -> 3 enq) ----
@@ -978,87 +1026,31 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             }
             self.skid_redirect_len -= 1;
         }
+        if self.staged_consumed.len == 0 && self.skid_consumed_len > 0 {
+            self.staged_consumed = self.skid_consumed[0];
+            let mut i = 1;
+            while i < self.skid_consumed_len {
+                self.skid_consumed[i - 1] = self.skid_consumed[i];
+                i += 1;
+            }
+            self.skid_consumed_len -= 1;
+        }
         let pt = self.pt();
         let w = self.vsq_id_w();
 
         probe!(self.retire_per_cycle = [0; NT]);
         probe!(self.dealloc_per_cycle = [0; NT]);
 
-        // Apply per-entry side updates arriving this cycle before walk/dealloc.
-        if let Some(ex) = self.pending_exec.try_consume() {
-            let mut i = 0;
-            while i < ex.len {
-                let item = ex.items[i];
-                assert!(item.tid == ex.tid, "VSQ::set_executed element.tid != req.tid");
-                if item.pos >= self.dealloc_ptr[item.tid] && item.pos < self.enq_ptr[item.tid] {
-                    let idx = item.tid * pt + ((item.pos as usize) % pt);
-                    if self.entries[idx].allocated && !self.entries[idx].marked {
-                        assert!(
-                            self.entries[idx].uop_idx == item.uop_idx,
-                            "VSQ::set_executed uop_idx mismatch"
-                        );
-                        self.entries[idx].executed = true;
-                        self.entries[idx].zero_participation = item.zero_participation;
-                        if item.fault.valid {
-                            self.entries[idx].fault = item.fault;
-                        }
-                    }
-                }
-                i += 1;
-            }
-        }
-        for bp in self.pending_barrier_proc.drain() {
-            if bp.pos >= self.dealloc_ptr[bp.tid] && bp.pos < self.enq_ptr[bp.tid] {
-                let idx = bp.tid * pt + ((bp.pos as usize) % pt);
-                self.entries[idx].barrier_processed = true;
-                self.entries[idx].executed = true;
-            }
-        }
-        for s in self.pending_sc_pend_set.drain() {
-            if s.pos >= self.dealloc_ptr[s.tid] && s.pos < self.enq_ptr[s.tid] {
-                let idx = s.tid * pt + ((s.pos as usize) % pt);
-                self.entries[idx].sc_verdict_pending = true;
-            }
-        }
-        for s in self.pending_sc_pend_clr.drain() {
-            if s.pos >= self.dealloc_ptr[s.tid] && s.pos < self.enq_ptr[s.tid] {
-                let idx = s.tid * pt + ((s.pos as usize) % pt);
-                self.entries[idx].sc_verdict_pending = false;
-            }
-        }
-        for m in self.pending_dest_rel_mark.drain() {
-            if m.pos >= self.dealloc_ptr[m.tid] && m.pos < self.enq_ptr[m.tid] {
-                let idx = m.tid * pt + ((m.pos as usize) % pt);
-                self.entries[idx].dest_release_pending = true;
-            }
-        }
-        for r in self.pending_resp_set.drain() {
-            if r.pos >= self.dealloc_ptr[r.tid] && r.pos < self.enq_ptr[r.tid] {
-                let idx = r.tid * pt + ((r.pos as usize) % pt);
-                self.entries[idx].resp_pending = true;
-            }
-        }
-        for r in self.pending_resp_clr.drain() {
-            if r.pos >= self.dealloc_ptr[r.tid] && r.pos < self.enq_ptr[r.tid] {
-                let idx = r.tid * pt + ((r.pos as usize) % pt);
-                self.entries[idx].resp_pending = false;
-            }
-        }
-        for d in self.pending_uop_drained.drain() {
-            if d.pos >= self.dealloc_ptr[d.tid] && d.pos < self.enq_ptr[d.tid] {
-                let idx = d.tid * pt + ((d.pos as usize) % pt);
-                self.entries[idx].drained_armed = true;
-            }
-        }
-        for lu in self.pending_link_update.drain() {
-            if lu.pos >= self.dealloc_ptr[lu.tid] && lu.pos < self.enq_ptr[lu.tid] {
-                let idx = lu.tid * pt + ((lu.pos as usize) % pt);
-                self.entries[idx].link_head = lu.link_head;
-            }
-        }
-        for rec in self.pending_recovering.drain() {
-            self.recovering[rec.tid] = rec.recovering;
-        }
+        // DEV2-S4 intra-pass order (VSQ §4.1): cancel,
+        // retire, dealloc, enq. Walk-visible side updates
+        // (executed, barrier, dest-release, link) apply
+        // after enq and read next cycle (§4.2); dealloc-
+        // pacing updates (resp/sc/drained) apply at step
+        // 2a, which consumes this cycle's drained edge.
+        // Consumed commit heads collect here and stage at
+        // pass end (Parent latch clear, DEV2-S4).
+        let mut consumed_rob = [[0u32; 64]; NT];
+        let mut consumed_len = [0usize; NT];
 
         // Step 1: pending_cancel_after (one-cycle mark, forward-only, never touches canWB).
         let mut fresh_cancel_active = [false; NT];
@@ -1066,10 +1058,15 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         let mut fresh_cancel_end = [0u64; NT];
         if let Some(c) = self.pending_cancel.try_consume() {
             let tid = c.tid;
-            let start = if c.vsq_snap > self.dealloc_ptr[tid] {
+            // Cancel safe arm (DEV2-S4): a boundary below
+            // the retire pointer marks zero retired
+            // entries; retired canWB entries are never
+            // touched (VSQ §3.3). The canWB assert below
+            // then guards only the unretired range.
+            let start = if c.vsq_snap > self.retire_ptr[tid] {
                 c.vsq_snap
             } else {
-                self.dealloc_ptr[tid]
+                self.retire_ptr[tid]
             };
             let end = self.enq_ptr[tid];
             if start < end {
@@ -1123,6 +1120,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 let p = self.retire_ptr[tid_skip];
                 let idx = tid_skip * pt + ((p as usize) % pt);
                 if self.entries[idx].marked {
+                    if consumed_len[tid_skip] < 64 {
+                        consumed_rob[tid_skip][consumed_len[tid_skip]] =
+                            self.entries[idx].rob_idx;
+                        consumed_len[tid_skip] += 1;
+                    }
                     self.retire_ptr[tid_skip] += 1;
                 } else {
                     break;
@@ -1144,6 +1146,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     if self.entries[idx].allocated && !self.entries[idx].marked {
                         self.entries[idx].can_wb = true;
                         self.entries[idx].retired = true;
+                        if consumed_len[tid] < 64 {
+                            consumed_rob[tid][consumed_len[tid]] =
+                                self.entries[idx].rob_idx;
+                            consumed_len[tid] += 1;
+                        }
                         // DEV2-S3: a grant wider than the
                         // batch flushes into the skid and
                         // drains multi-cycle; positions past
@@ -1184,10 +1191,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         // DEV2-S3: one retire walk per thread per cycle;
         // every presented walk processes, none collapses
         // on a single pending slot.
-        let mut walks = [VSQ_RETIRE_WALK_EMPTY; 2];
+        let mut walks = [VSQ_RETIRE_WALK_EMPTY; 4];
         let mut walk_len = 0usize;
         for rw in self.pending_retire.drain() {
-            if walk_len < 2 {
+            if walk_len < 4 {
                 walks[walk_len] = rw;
                 walk_len += 1;
             }
@@ -1279,6 +1286,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     while i < ph_len {
                         let idx = tid * pt + ((ph_pos[i] as usize) % pt);
                         self.entries[idx].retired = true;
+                        if consumed_len[tid] < 64 {
+                            consumed_rob[tid][consumed_len[tid]] =
+                                self.entries[idx].rob_idx;
+                            consumed_len[tid] += 1;
+                        }
                         i += 1;
                     }
                     let mut i = 0usize;
@@ -1287,6 +1299,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         let idx = tid * pt + ((gp as usize) % pt);
                         self.entries[idx].can_wb = true;
                         self.entries[idx].retired = true;
+                        if consumed_len[tid] < 64 {
+                            consumed_rob[tid][consumed_len[tid]] =
+                                self.entries[idx].rob_idx;
+                            consumed_len[tid] += 1;
+                        }
                         if can_wb_batch.len >= VSQ_CAN_WB_MAX {
                             if self.staged_can_wb.len == 0 && self.skid_can_wb_len == 0 {
                                 self.staged_can_wb = can_wb_batch;
@@ -1378,6 +1395,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         break;
                     }
                     self.entries[idx].retired = true;
+                    if consumed_len[tid] < 64 {
+                        consumed_rob[tid][consumed_len[tid]] = e.rob_idx;
+                        consumed_len[tid] += 1;
+                    }
                     self.retire_ptr[tid] += 1;
                     retired_cnt += 1;
                 } else {
@@ -1393,6 +1414,10 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         break;
                     }
                     self.entries[idx].retired = true;
+                    if consumed_len[tid] < 64 {
+                        consumed_rob[tid][consumed_len[tid]] = e.rob_idx;
+                        consumed_len[tid] += 1;
+                    }
                     if !e.zero_participation {
                         self.entries[idx].can_wb = true;
                         if can_wb_batch.len < VSQ_CAN_WB_MAX {
@@ -1427,6 +1452,50 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         }
                     }
                 }
+
+        // Step 2a pacing side updates: setter guards
+        // allocated and not marked plus window;
+        // cancel-hole setters drop (DEV2-S4).
+        for s in self.pending_sc_pend_set.drain() {
+            if s.pos >= self.dealloc_ptr[s.tid] && s.pos < self.enq_ptr[s.tid] {
+                let idx = s.tid * pt + ((s.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].sc_verdict_pending = true;
+                }
+            }
+        }
+        for s in self.pending_sc_pend_clr.drain() {
+            if s.pos >= self.dealloc_ptr[s.tid] && s.pos < self.enq_ptr[s.tid] {
+                let idx = s.tid * pt + ((s.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].sc_verdict_pending = false;
+                }
+            }
+        }
+        for r in self.pending_resp_set.drain() {
+            if r.pos >= self.dealloc_ptr[r.tid] && r.pos < self.enq_ptr[r.tid] {
+                let idx = r.tid * pt + ((r.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].resp_pending = true;
+                }
+            }
+        }
+        for r in self.pending_resp_clr.drain() {
+            if r.pos >= self.dealloc_ptr[r.tid] && r.pos < self.enq_ptr[r.tid] {
+                let idx = r.tid * pt + ((r.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].resp_pending = false;
+                }
+            }
+        }
+        for d in self.pending_uop_drained.drain() {
+            if d.pos >= self.dealloc_ptr[d.tid] && d.pos < self.enq_ptr[d.tid] {
+                let idx = d.tid * pt + ((d.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].drained_armed = true;
+                }
+            }
+        }
 
         // Step 2a: Separate FREE/DEALLOC step (VSQ §3.2 #1a).
         let mut free_notify = VSQ_FREE_NOTIFY_EMPTY;
@@ -1477,6 +1546,9 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         tid: tid_d,
                         vsq_id: types::pure::age_key(p, w),
                         pos: p,
+                        rob_idx: e.rob_idx,
+                        is_atomic: e.is_atomic,
+                        amo_pair_lq_idx: e.amo_pair_lq_idx,
                     };
                     free_notify.len += 1;
                 }
@@ -1495,8 +1567,9 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             self.staged_free_notify = free_notify;
         }
 
-        // Step 3: pending_enq_alloc (22-field carve, VSQ §3.1 #2).
-        if let Some(enq) = self.pending_enq.try_consume() {
+        // Step 3: pending_enq_alloc (22-field carve, VSQ
+        // §3.1 #2), one batch per tid (DEV2-S4).
+        for enq in self.pending_enq.drain() {
             let tid = enq.tid;
             let mut i = 0;
             while i < enq.len {
@@ -1515,6 +1588,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier: item.barrier,
                     is_fence: item.is_fence,
                     is_sc: item.is_sc,
+                    is_atomic: item.is_atomic,
                     amo_op: item.amo_op,
                     amo_pair_lq_idx: item.amo_pair_lq_idx,
                     force_virt: item.force_virt,
@@ -1540,6 +1614,87 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 self.enq_ptr[tid] += 1;
                 i += 1;
             }
+        }
+
+        // Walk-visible side updates, visible next
+        // cycle (VSQ §4.2); same setter guards.
+        if let Some(ex) = self.pending_exec.try_consume() {
+            let mut i = 0;
+            while i < ex.len {
+                let item = ex.items[i];
+                assert!(item.tid == ex.tid, "VSQ::set_executed element.tid != req.tid");
+                if item.pos >= self.dealloc_ptr[item.tid] && item.pos < self.enq_ptr[item.tid] {
+                    let idx = item.tid * pt + ((item.pos as usize) % pt);
+                    if self.entries[idx].allocated && !self.entries[idx].marked {
+                        assert!(
+                            self.entries[idx].uop_idx == item.uop_idx,
+                            "VSQ::set_executed uop_idx mismatch"
+                        );
+                        self.entries[idx].executed = true;
+                        self.entries[idx].zero_participation = item.zero_participation;
+                        if item.fault.valid {
+                            self.entries[idx].fault = item.fault;
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+        for bp in self.pending_barrier_proc.drain() {
+            if bp.pos >= self.dealloc_ptr[bp.tid] && bp.pos < self.enq_ptr[bp.tid] {
+                let idx = bp.tid * pt + ((bp.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].barrier_processed = true;
+                self.entries[idx].executed = true;
+                }
+            }
+        }
+        for m in self.pending_dest_rel_mark.drain() {
+            if m.pos >= self.dealloc_ptr[m.tid] && m.pos < self.enq_ptr[m.tid] {
+                let idx = m.tid * pt + ((m.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].dest_release_pending = true;
+                }
+            }
+        }
+        for lu in self.pending_link_update.drain() {
+            if lu.pos >= self.dealloc_ptr[lu.tid] && lu.pos < self.enq_ptr[lu.tid] {
+                let idx = lu.tid * pt + ((lu.pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    self.entries[idx].link_head = lu.link_head;
+                }
+            }
+        }
+        for rec in self.pending_recovering.drain() {
+            self.recovering[rec.tid] = rec.recovering;
+        }
+
+
+        // Stage consumed heads in 16-wide batches behind
+        // the emit slot; never overwrite an unsent batch.
+        let mut ct = 0usize;
+        while ct < NT {
+            let mut off = 0usize;
+            while off < consumed_len[ct] {
+                let mut batch = VSQ_CONSUMED_HEADS_EMPTY;
+                batch.tid = ct;
+                while batch.len < 16 && off < consumed_len[ct] {
+                    batch.rob_heads[batch.len] = consumed_rob[ct][off];
+                    batch.len += 1;
+                    off += 1;
+                }
+                if self.staged_consumed.len == 0 && self.skid_consumed_len == 0 {
+                    self.staged_consumed = batch;
+                } else {
+                    assert!(
+                        self.skid_consumed_len < 4,
+                        "VSQ consumed-heads skid overflow: latch clear would be lost"
+                    );
+                    self.skid_consumed[self.skid_consumed_len] = batch;
+                    self.skid_consumed_len += 1;
+                }
+            }
+            ct += 1;
         }
     }
 }

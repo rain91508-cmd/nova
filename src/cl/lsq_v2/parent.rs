@@ -83,7 +83,8 @@ use crate::cl::lsq_v2::vlq::{
 use crate::cl::lsq_v2::vsq::{
     VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp,
     VsqEnqItem, VsqEntryRef, VsqExecItem, VsqFaultRec, VsqFreeNotifyReq, VsqHeldDests,
-    VsqRedirectCleanReq, VsqRetireWalkReq, VsqRobLookupResp, VsqSetCanWbReq, VsqSetExecutedReq,
+    VsqConsumedHeadsReq, VsqRedirectCleanReq, VsqRetireWalkReq, VsqRobLookupResp,
+    VsqSetCanWbReq, VsqSetExecutedReq,
     VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_EXEC_MAX, VSQ_FAULT_NONE,
     VSQ_HELD_DESTS_EMPTY, VSQ_RETIRE_HEADS_MAX,
 };
@@ -424,6 +425,24 @@ pub const PENDING_LQ_EMPTY: PendingLqRecord = PendingLqRecord {
     iq_local_id: 0,
     executed: false,
     completed: false,
+};
+
+/// Owed `lq_free_edge` (DEV2-S4): a cancelled load whose
+/// echo obligation stood at squash (LRQ residency, paired
+/// echo, or DTLB tracker) frees on the edge only when the
+/// obligation clears; the Parent holds the owed edge here,
+/// indexed by VLQ slot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OwedFreeEdge {
+    pub valid: bool,
+    pub tid: usize,
+    pub lq_pos: u64,
+}
+
+pub const OWED_FREE_EDGE_EMPTY: OwedFreeEdge = OwedFreeEdge {
+    valid: false,
+    tid: 0,
+    lq_pos: 0,
 };
 
 /// Per-thread sticky violation arbiter state (Parent §2, §3.5).
@@ -937,6 +956,15 @@ pub struct LsqV2ParentCL<
     #[state(default = [PENDING_LQ_EMPTY; VLQ_SZ])]
     pub state_pending_lq: [PendingLqRecord; VLQ_SZ],
 
+    #[state(default = [OWED_FREE_EDGE_EMPTY; VLQ_SZ])]
+    pub state_owed_free_edge: [OwedFreeEdge; VLQ_SZ],
+    #[pending]
+    next_owed_set: PendingBatch<OwedFreeEdge, 160>,
+    #[pending]
+    next_owed_clear: PendingBatch<OwedFreeEdge, 160>,
+    #[pending]
+    next_tlbi_sync_set: PendingBatch<usize, 4>,
+
     #[state(default = [false; NT])]
     pub state_redirect_active: [bool; NT],
     #[state(default = [0; NT])]
@@ -1238,6 +1266,8 @@ pub struct LsqV2ParentCL<
     #[pending(vis = bypass)]
     fb_vsq_free: PendingBatch<VsqFreeNotifyReq, 4>,
     #[pending(vis = bypass)]
+    fb_vsq_consumed: PendingBatch<VsqConsumedHeadsReq, 4>,
+    #[pending(vis = bypass)]
     fb_raw_p3: PendingBatch<RawP3Output<NT>, 4>,
     #[pending(vis = bypass)]
     fb_lrq_reissue: PendingBatch<LrqReissueOut, 4>,
@@ -1427,6 +1457,10 @@ pub struct LsqV2ParentCL<
     pub c_lrq_tlb_echo_issued: Caller<LrqEchoBatch<LOAD_PORTS>, ()>,
     #[caller]
     pub c_lrq_tlb_echo_landed: Caller<LrqEchoBatch<DTLB_PORTS>, ()>,
+    #[caller]
+    pub c_lrq_resident: Caller<(usize, u64), bool>,
+    #[caller]
+    pub c_lrq_any_resident: Caller<usize, bool>,
 
     #[caller]
     pub c_psq_resv: Caller<PsqReserveCreditsReq, ()>,
@@ -1750,13 +1784,28 @@ impl<
         self.dtlb_tracker_count + new_keys + reserve < DTLB_TRACKER_DEPTH
     }
 
+    /// Indexed NSQ walk (DEV2-S4 CAM removal): holders are
+    /// slot-indexed by position; walks visit the live
+    /// window positions in order, never the whole array
+    /// associatively.
+    fn nsq_window_start(&self, tid: usize) -> u64 {
+        let pt = (VSQ_SZ / NT) as u64;
+        if self.state_vsq_enq_ptr[tid] > pt {
+            self.state_vsq_enq_ptr[tid] - pt
+        } else {
+            0
+        }
+    }
+
     fn has_parked_nsq_head(&self, tid: usize) -> bool {
-        let mut i = 0;
-        while i < VSQ_SZ {
-            if self.state_nsq[i].valid && self.state_nsq[i].parked && self.state_nsq[i].tid == tid {
+        let pt = VSQ_SZ / NT;
+        let mut pos = self.nsq_window_start(tid);
+        while pos < self.state_vsq_enq_ptr[tid] {
+            let n = self.state_nsq[tid * pt + ((pos as usize) % pt)];
+            if n.valid && n.parked && n.tid == tid && n.vsq_pos == pos {
                 return true;
             }
-            i += 1;
+            pos += 1;
         }
         false
     }
@@ -1767,15 +1816,16 @@ impl<
             let mut oldest_pos = u64::MAX;
             let mut oldest_need = 0usize;
             let mut found = false;
-            let mut i = 0;
-            while i < VSQ_SZ {
-                let n = self.state_nsq[i];
-                if n.valid && n.parked && n.tid == t && n.vsq_pos < oldest_pos {
-                    oldest_pos = n.vsq_pos;
+            let pt = VSQ_SZ / NT;
+            let mut pos = self.nsq_window_start(t);
+            while pos < self.state_vsq_enq_ptr[t] {
+                let n = self.state_nsq[t * pt + ((pos as usize) % pt)];
+                if n.valid && n.parked && n.tid == t && n.vsq_pos == pos && pos < oldest_pos {
+                    oldest_pos = pos;
                     oldest_need = n.ns_ls_elem as usize;
                     found = true;
                 }
-                i += 1;
+                pos += 1;
             }
             if found && avail < oldest_need {
                 return true;
@@ -1798,6 +1848,42 @@ impl<
             t += 1;
         }
         avail_after >= other_unmet
+    }
+
+    /// Echo obligation for one cancelled load (DEV2-S4):
+    /// LRQ residency, a paired transaction with echo/TLB
+    /// owed or fate outstanding, or a DTLB tracker entry
+    /// for the load (fresh hint is the load age key; a
+    /// reissue hint carries the LRQ bit and is taken
+    /// conservatively for the tid).
+    fn echo_obligation(&self, acct: &PairedAccounting, tid: usize, lq_pos: u64, lrq_resident: bool) -> bool {
+        if lrq_resident {
+            return true;
+        }
+        let mut i = 0usize;
+        while i < 16 {
+            let t = acct.txns[i];
+            if t.valid
+                && t.tid == tid
+                && t.lq_pos == lq_pos
+                && ((t.echo_owed && !t.echo_landed)
+                    || (t.tlb_owed && !t.tlb_landed)
+                    || !t.fate_done)
+            {
+                return true;
+            }
+            i += 1;
+        }
+        let hint = types::pure::age_key(lq_pos, self.lq_id_w);
+        let mut j = 0usize;
+        while j < DTLB_TRACKER_DEPTH {
+            let e = self.dtlb_tracker[j];
+            if e.valid && !e.is_sq && e.tid == tid && (e.tlb_hint == hint || e.tlb_hint & (1 << 12) != 0) {
+                return true;
+            }
+            j += 1;
+        }
+        false
     }
 
     /// Store credit take for one insert request (Parent §3.1 #1/#2).
@@ -1849,7 +1935,7 @@ impl<
                 lq_pos: 0,
             };
         }
-        let pos = self.state_vlq_enq_ptr[req.tid] + (pending_cnt as u64);
+        let pos = self.state_vlq_enq_ptr[req.tid] + (pending_tid_cnt as u64);
         let lq_idx = types::pure::age_key(pos, self.lq_id_w);
         self.pending_ins_load.push(req);
         ParentInsertLoadResp {
@@ -1888,7 +1974,7 @@ impl<
                 vsq_pos: 0,
             };
         }
-        let pos = self.state_vsq_enq_ptr[req.tid] + (pending_cnt as u64);
+        let pos = self.state_vsq_enq_ptr[req.tid] + (pending_tid_cnt as u64);
         let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
         self.pending_ins_store.push(req);
         ParentInsertStoreResp {
@@ -2038,6 +2124,10 @@ impl<
     #[callee]
     pub fn fb_recv_vsq_free(&mut self, r: VsqFreeNotifyReq) {
         self.fb_vsq_free.push(r);
+    }
+    #[callee]
+    pub fn fb_recv_vsq_consumed(&mut self, r: VsqConsumedHeadsReq) {
+        self.fb_vsq_consumed.push(r);
     }
     #[callee]
     pub fn fb_recv_raw_p3(&mut self, r: RawP3Output<NT>) {
@@ -3197,12 +3287,11 @@ impl<
                             is_store: false,
                             is_sc: false,
                         }).is_some(), "DEV2-S3 exactly-once: ext_scalar_resp refused a payload (callee capacity below producer rate)");
-                        if s3.fire_amo_old_value || s3.fault.fault_valid {
-                            assert!(self.c_vlq_amo.try_call(VlqEntryRef {
-                                tid: s3.tid,
-                                pos: s3.lq_pos,
-                            }).is_some(), "DEV2-S3 exactly-once: c_vlq_amo refused a payload (callee capacity below producer rate)");
-                        }
+                        // DEV2-S4 W38: amo_hold releases at
+                        // the store half's VSQ drain-free
+                        // edge, not at load s3 (fault arm
+                        // included: a faulting AMO frees by
+                        // squash).
                         let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
                         marks[0] = VlqMarkItem {
                             tid: s3.tid,
@@ -3887,20 +3976,35 @@ if self.ext_dtlb_req.rdy()
                 boundary_pos: sq.lq_snap_pos,
                 include_inst: sq.include_inst,
             }).is_some(), "DEV2-S3 exactly-once: c_vlq_cancel refused a payload (callee capacity below producer rate)");
-            let mut pj = 0usize;
-            while pj < VLQ_SZ {
-                let rec = self.state_pending_lq[pj];
-                if rec.valid && rec.tid == sq.tid && rec.lq_pos >= sq.lq_snap_pos {
-                    assert!(self.c_vlq_fe.try_call(VlqEntryRef {
-                        tid: rec.tid,
-                        pos: rec.lq_pos,
-                    }).is_some(), "DEV2-S3 exactly-once: c_vlq_fe refused a payload (callee capacity below producer rate)");
+            // Echo hold (DEV2-S4): the vacuous free edge
+            // fires only for a cancelled load with no echo
+            // obligation; a resident/echo-owed load frees
+            // on the LRQ edge, with the owed edge held
+            // here until the obligation clears. Indexed
+            // position walk, no whole-window scan.
+            let vlq_pt_sq = VLQ_SZ / NT;
+            let mut pj = sq.lq_snap_pos;
+            while pj < self.state_vlq_enq_ptr[sq.tid] {
+                let rec = self.state_pending_lq[sq.tid * vlq_pt_sq + ((pj as usize) % vlq_pt_sq)];
+                if rec.valid && rec.tid == sq.tid && rec.lq_pos == pj {
+                    if self.echo_obligation(&acct, rec.tid, rec.lq_pos, self.c_lrq_resident.try_call((rec.tid, rec.lq_pos)).unwrap_or(false)) {
+                        self.next_owed_set.push(OwedFreeEdge {
+                            valid: true,
+                            tid: rec.tid,
+                            lq_pos: rec.lq_pos,
+                        });
+                    } else {
+                        assert!(self.c_vlq_fe.try_call(VlqEntryRef {
+                            tid: rec.tid,
+                            pos: rec.lq_pos,
+                        }).is_some(), "DEV2-S3 exactly-once: c_vlq_fe refused a payload (callee capacity below producer rate)");
+                    }
                     // CA-1: Unconditional MemIQ kill compensation for squashed in-flight loads.
                     if rec.executed && !rec.completed {
                         assert!(self.ext_kill_rc.try_call((rec.cluster_id, rec.iq_local_id)).is_some(), "DEV2-S3 exactly-once: ext_kill_rc refused a payload (callee capacity below producer rate)");
                     }
                 }
-                pj = pj.wrapping_add(1);
+                pj += 1;
             }
             assert!(self.c_vsq_cancel.try_call(VsqCancelAfterReq {
                 tid: sq.tid,
@@ -3950,6 +4054,119 @@ if self.ext_dtlb_req.rdy()
             }).is_some(), "DEV2-S3 exactly-once: c_su_squash refused a payload (callee capacity below producer rate)");
         }
 
+        // Owed free edges fire when the echo obligation
+        // clears (DEV2-S4); the LRQ edge may race it, the
+        // VLQ edge set is idempotent.
+        {
+            let vlq_pt_owed = VLQ_SZ / NT;
+            let mut ot = 0usize;
+            while ot < NT {
+                let start = if self.state_vlq_enq_ptr[ot] > vlq_pt_owed as u64 {
+                    self.state_vlq_enq_ptr[ot] - vlq_pt_owed as u64
+                } else {
+                    0
+                };
+                let mut op = start;
+                while op < self.state_vlq_enq_ptr[ot] {
+                    let owed = self.state_owed_free_edge[ot * vlq_pt_owed + ((op as usize) % vlq_pt_owed)];
+                    if owed.valid && owed.tid == ot && owed.lq_pos == op {
+                        if !self.echo_obligation(&acct, ot, op, self.c_lrq_resident.try_call((ot, op)).unwrap_or(false)) {
+                            assert!(self.c_vlq_fe.try_call(VlqEntryRef {
+                                tid: ot,
+                                pos: op,
+                            }).is_some(), "DEV2-S4 exactly-once: owed c_vlq_fe refused a payload");
+                            self.next_owed_clear.push(owed);
+                        }
+                    }
+                    op += 1;
+                }
+                ot += 1;
+            }
+        }
+
+        // TLBI sync, authoritative in Parent (DEV2-S4,
+        // Block §6.7): sync completes when the tid holds
+        // no uncommitted entry and no response echo for a
+        // squashed entry stands. Retired-but-undrained
+        // stores hold no NSQ holder (cmt-pass release) and
+        // do not block; with nothing uncommitted, sync
+        // completes without a squash.
+        {
+            let mut tt = 0usize;
+            while tt < NT {
+                if self.tlbi_pending[tt] && !self.tlbi_sync_comp_out[tt] {
+                    let mut blocked = false;
+                    let vlq_pt_t = VLQ_SZ / NT;
+                    let vstart = if self.state_vlq_enq_ptr[tt] > vlq_pt_t as u64 {
+                        self.state_vlq_enq_ptr[tt] - vlq_pt_t as u64
+                    } else {
+                        0
+                    };
+                    let mut vp = vstart;
+                    while vp < self.state_vlq_enq_ptr[tt] {
+                        let slot = tt * vlq_pt_t + ((vp as usize) % vlq_pt_t);
+                        let rec = self.state_pending_lq[slot];
+                        if rec.valid && rec.tid == tt && rec.lq_pos == vp {
+                            blocked = true;
+                        }
+                        let owed = self.state_owed_free_edge[slot];
+                        if owed.valid && owed.tid == tt && owed.lq_pos == vp {
+                            blocked = true;
+                        }
+                        vp += 1;
+                    }
+                    let mut np = self.nsq_window_start(tt);
+                    while np < self.state_vsq_enq_ptr[tt] {
+                        let n = self.state_nsq[tt * (VSQ_SZ / NT) + ((np as usize) % (VSQ_SZ / NT))];
+                        if n.valid && n.tid == tt && n.vsq_pos == np {
+                            blocked = true;
+                        }
+                        np += 1;
+                    }
+                    for ins in self.pending_ins_load.iter() {
+                        if ins.tid == tt {
+                            blocked = true;
+                        }
+                    }
+                    for ins in self.pending_ins_store.iter() {
+                        if ins.tid == tt {
+                            blocked = true;
+                        }
+                    }
+                    let mut ti = 0usize;
+                    while ti < 16 {
+                        let t = acct.txns[ti];
+                        if t.valid
+                            && t.tid == tt
+                            && ((t.echo_owed && !t.echo_landed)
+                                || (t.tlb_owed && !t.tlb_landed)
+                                || !t.fate_done)
+                        {
+                            blocked = true;
+                        }
+                        ti += 1;
+                    }
+                    let mut tj = 0usize;
+                    while tj < DTLB_TRACKER_DEPTH {
+                        let e = self.dtlb_tracker[tj];
+                        if e.valid && e.tid == tt {
+                            blocked = true;
+                        }
+                        tj += 1;
+                    }
+                    if let Some(resident) = self.c_lrq_any_resident.try_call(tt) {
+                        if resident {
+                            blocked = true;
+                        }
+                    }
+                    if !blocked {
+                        self.next_tlbi_sync_set.push(tt);
+                    }
+                }
+                tt += 1;
+            }
+        }
+
         // Forward child feedback notifications to their sibling targets.
         for cw in self.fb_vsq_can_wb.iter() {
             let mut pos = [0u64; 16];
@@ -3991,6 +4208,24 @@ if self.ext_dtlb_req.rdy()
                         .is_some(),
                     "Parent order 8c cancel_return dropped: listener not ready"
                 );
+                // W38 (DEV2-S4): VSQ entry free by drain
+                // releases the AMO load half's amo_hold.
+                // The pair key is the load age key; the
+                // held entry bounds enq-pos to the VLQ
+                // window, so the position recovers exactly.
+                if it.is_atomic {
+                    let enq = self.state_vlq_enq_ptr[it.tid];
+                    let mask = (1u32 << self.lq_id_w) - 1;
+                    let delta = types::pure::age_key(enq, self.lq_id_w)
+                        .wrapping_sub(it.amo_pair_lq_idx)
+                        & mask;
+                    if delta > 0 && (delta as usize) <= VLQ_SZ / NT {
+                        assert!(self.c_vlq_amo.try_call(VlqEntryRef {
+                            tid: it.tid,
+                            pos: enq - delta as u64,
+                        }).is_some(), "DEV2-S4 exactly-once: c_vlq_amo refused a payload");
+                    }
+                }
                 k += 1;
             }
         }
@@ -4273,6 +4508,9 @@ if self.ext_dtlb_req.rdy()
             }
         }
         let mut replay_search_fired = false;
+        let mut replay_retreat_valid = false;
+        let mut replay_retreat_tid = 0usize;
+        let mut replay_retreat_pos = 0u64;
         for std in self.pending_exec_std.iter() {
             assert!(self.c_su_std.try_call(*std).is_some(), "DEV2-S3 exactly-once: c_su_std refused a payload (callee capacity below producer rate)");
             if std.valid && std.is_vec {
@@ -4326,6 +4564,9 @@ if self.ext_dtlb_req.rdy()
                     });
                     replay_search_fired = true;
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
+                    replay_retreat_valid = true;
+                    replay_retreat_tid = std.tid;
+                    replay_retreat_pos = target_pos;
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
                         assert!(self.ext_store_replay.try_call((std.tid, std.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
@@ -4384,6 +4625,9 @@ if self.ext_dtlb_req.rdy()
                     });
                     replay_search_fired = true;
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { std.vsq_pos };
+                    replay_retreat_valid = true;
+                    replay_retreat_tid = std.tid;
+                    replay_retreat_pos = target_pos;
                     self.next_nsq_park.push((std.tid, target_pos));
                     if rsr.found {
                         assert!(self.ext_store_replay.try_call((std.tid, std.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
@@ -4620,6 +4864,9 @@ if self.ext_dtlb_req.rdy()
                     });
                     replay_search_fired = true;
                     let target_pos = if rsr.found { rsr.victim_vsq_pos } else { st.vsq_pos };
+                    replay_retreat_valid = true;
+                    replay_retreat_tid = st.tid;
+                    replay_retreat_pos = target_pos;
                     self.next_nsq_park.push((st.tid, target_pos));
                     if rsr.found {
                         assert!(self.ext_store_replay.try_call((st.tid, st.vsq_pos, false)).is_some(), "DEV2-S3 exactly-once: ext_store_replay refused a payload (callee capacity below producer rate)");
@@ -4939,15 +5186,17 @@ if self.ext_dtlb_req.rdy()
 
         // Forward buffered dispatch inserts to VLQ / VSQ / PSQ / StoreSet / MergeBuffer / VectorLSQ.
         if !self.pending_ins_load.is_empty() {
-            let mut vlq_items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+            // Per-tid insert routing (DEV2-S4): positions
+            // and VLQ batches are per tid; vec_meta keeps
+            // global admission order.
+            let mut vlq_items = [[VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS]; NT];
+            let mut vlq_len = [0usize; NT];
             let mut vec_meta = INS_VEC_META_EMPTY;
             let mut cur_fs = self.state_fs_idx_latch;
             let mut cur_fs_rob = self.state_fs_base_rob_latch;
-            let mut tid0 = 0usize;
             let mut cnt = 0usize;
             for il in self.pending_ins_load.iter() {
-                tid0 = il.tid;
-                let lq_pos = self.state_vlq_enq_ptr[il.tid].wrapping_add(cnt as u64);
+                let lq_pos = self.state_vlq_enq_ptr[il.tid].wrapping_add(vlq_len[il.tid] as u64);
                 let lq_idx = types::pure::age_key(lq_pos, self.lq_id_w);
                 // B-5 / Gap 2: Query StoreSetV2CL at load dispatch and latch MDP dependency.
                 let ss_chk = self.c_ss_check.call(SsCheckReq {
@@ -5040,22 +5289,29 @@ if self.ext_dtlb_req.rdy()
                     vec_meta.ss_dep_sq_idx[cnt] = ss_sq;
                     vec_meta.ss_dep_strict[cnt] = ss_strict;
                 }
-                vlq_items[cnt] = VlqEnqItem {
+                vlq_items[il.tid][vlq_len[il.tid]] = VlqEnqItem {
                     tid: il.tid,
                     rob_idx: il.rob_idx,
                     isvec: il.vec_uop.isvec,
                     is_amo: il.is_atomic,
                     fs_idx,
                 };
+                vlq_len[il.tid] += 1;
                 cnt = cnt.wrapping_add(1);
             }
             vec_meta.len = cnt;
             self.next_ins_vec_meta.set(vec_meta);
-            assert!(self.c_vlq_enq.try_call(VlqEnqAllocReq {
-                tid: tid0,
-                len: cnt,
-                items: vlq_items,
-            }).is_some(), "DEV2-S3 exactly-once: c_vlq_enq refused a payload (callee capacity below producer rate)");
+            let mut lt = 0usize;
+            while lt < NT {
+                if vlq_len[lt] > 0 {
+                    assert!(self.c_vlq_enq.try_call(VlqEnqAllocReq {
+                        tid: lt,
+                        len: vlq_len[lt],
+                        items: vlq_items[lt],
+                    }).is_some(), "DEV2-S3 exactly-once: c_vlq_enq refused a payload (callee capacity below producer rate)");
+                }
+                lt += 1;
+            }
         }
 
         let mut avail = self.c_psq_free_credits.call(());
@@ -5073,17 +5329,15 @@ if self.ext_dtlb_req.rdy()
         // Dispatch admissions first, NSQ promotion second
         // against the remaining avail (Parent §3.1 #2).
         if !self.pending_ins_store.is_empty() {
-            let mut vsq_items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
-            let mut ss_items = [SS_ALLOC_ITEM_EMPTY; STORE_INSERT_PORTS];
-            let mut resv_items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
-            let mut tid0 = 0usize;
-            let mut cnt = 0usize;
-            let mut resv_cnt = 0usize;
+            let mut vsq_items = [[VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS]; NT];
+            let mut ss_items = [[SS_ALLOC_ITEM_EMPTY; STORE_INSERT_PORTS]; NT];
+            let mut resv_items = [[PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS]; NT];
+            let mut cnt_tid = [0usize; NT];
+            let mut resv_cnt = [0usize; NT];
             let mut parked_tid = [false; NT];
 
             for is in self.pending_ins_store.iter() {
-                tid0 = is.tid;
-                let pos = self.state_vsq_enq_ptr[is.tid] + (cnt as u64);
+                let pos = self.state_vsq_enq_ptr[is.tid] + (cnt_tid[is.tid] as u64);
                 let vsq_id = types::pure::age_key(pos, self.vsq_id_w);
                 let ns_elem = if is.barrier && !is.is_release && !is.is_atomic && !is.is_cbo {
                     0u8
@@ -5092,7 +5346,7 @@ if self.ext_dtlb_req.rdy()
                 } else {
                     2u8
                 };
-                vsq_items[cnt] = VsqEnqItem {
+                vsq_items[is.tid][cnt_tid[is.tid]] = VsqEnqItem {
                     tid: is.tid,
                     rob_idx: is.rob_idx,
                     uop_idx: is.vec_uop.uop_idx,
@@ -5100,6 +5354,7 @@ if self.ext_dtlb_req.rdy()
                     barrier: is.barrier,
                     is_fence: is.is_fence,
                     is_sc: is.is_sc,
+                    is_atomic: is.is_atomic,
                     amo_op: is.amo_op,
                     amo_pair_lq_idx: is.amo_pair_lq_idx,
                     force_virt: is.force_virt,
@@ -5110,7 +5365,7 @@ if self.ext_dtlb_req.rdy()
                     cluster_id: is.cluster_id,
                     iq_local_id: is.iq_local_id,
                 };
-                ss_items[cnt] = SsAllocItem {
+                ss_items[is.tid][cnt_tid[is.tid]] = SsAllocItem {
                     tid: is.tid,
                     pc: is.pc,
                     vsq_id,
@@ -5127,14 +5382,14 @@ if self.ext_dtlb_req.rdy()
                     && self.floor_reserve_ok(is.tid, avail - take, outstanding)
                 {
                     avail -= take;
-                    resv_items[resv_cnt] = PsqReserveItem {
+                    resv_items[is.tid][resv_cnt[is.tid]] = PsqReserveItem {
                         vsq_id,
                         vsq_pos: pos,
                         ns_ls_elem: ns_elem,
                         ordered: is.vec_uop.ordered,
                         barrier: is.barrier,
                     };
-                    resv_cnt += 1;
+                    resv_cnt[is.tid] += 1;
                     self.next_ins_store_resv.push((is.tid, pos));
                 } else if take > 0 {
                     parked_tid[is.tid] = true;
@@ -5152,29 +5407,40 @@ if self.ext_dtlb_req.rdy()
                         fs_idx: VLSQ_FS_IDX_NONE,
                     }).is_some(), "DEV2-S3 exactly-once: c_vlsq_acc refused a payload (callee capacity below producer rate)");
                 }
-                cnt += 1;
+                cnt_tid[is.tid] += 1;
             }
-            assert!(self.c_vsq_enq.try_call(VsqEnqAllocReq {
-                tid: tid0,
-                len: cnt,
-                items: vsq_items,
-            }).is_some(), "DEV2-S3 exactly-once: c_vsq_enq refused a payload (callee capacity below producer rate)");
-            assert!(self.c_ss_alloc.try_call(SsAllocStoreReq {
-                tid: tid0,
-                len: cnt,
-                items: ss_items,
-            }).is_some(), "DEV2-S3 exactly-once: c_ss_alloc refused a payload (callee capacity below producer rate)");
-            if resv_cnt > 0 {
-                assert!(self.c_psq_resv.try_call(PsqReserveCreditsReq {
-                    tid: tid0,
-                    len: resv_cnt,
-                    items: resv_items,
-                }).is_some(), "DEV2-S3 exactly-once: c_psq_resv refused a payload (callee capacity below producer rate)");
+            let mut st_t = 0usize;
+            while st_t < NT {
+                if cnt_tid[st_t] > 0 {
+                    assert!(self.c_vsq_enq.try_call(VsqEnqAllocReq {
+                        tid: st_t,
+                        len: cnt_tid[st_t],
+                        items: vsq_items[st_t],
+                    }).is_some(), "DEV2-S3 exactly-once: c_vsq_enq refused a payload (callee capacity below producer rate)");
+                    assert!(self.c_ss_alloc.try_call(SsAllocStoreReq {
+                        tid: st_t,
+                        len: cnt_tid[st_t],
+                        items: ss_items[st_t],
+                    }).is_some(), "DEV2-S3 exactly-once: c_ss_alloc refused a payload (callee capacity below producer rate)");
+                }
+                if resv_cnt[st_t] > 0 {
+                    assert!(self.c_psq_resv.try_call(PsqReserveCreditsReq {
+                        tid: st_t,
+                        len: resv_cnt[st_t],
+                        items: resv_items[st_t],
+                    }).is_some(), "DEV2-S3 exactly-once: c_psq_resv refused a payload (callee capacity below producer rate)");
+                }
+                st_t += 1;
             }
         }
 
-        // NSQ credit promotion (Parent §3.6, round-robin across threads, 1 uop/cycle).
-        if !replay_search_fired {
+        // NSQ credit promotion (Parent §3.6, round-robin
+        // across threads, 1 uop/cycle). DEV2-S4: a replay
+        // search does not suppress promotion; only a
+        // candidate inside this cycle's retreat range
+        // waits, since the retreat re-parks it and a
+        // same-cycle reserve would double-count.
+        {
             let mut step = 1usize;
             while step <= NT {
                 let t_cand = (self.nsq_rr_last + step) % NT;
@@ -5182,14 +5448,22 @@ if self.ext_dtlb_req.rdy()
                 if !sq_t {
                     let mut best_slot = VSQ_SZ;
                     let mut best_pos = u64::MAX;
-                    let mut ni = 0usize;
-                    while ni < VSQ_SZ {
-                        let n = self.state_nsq[ni];
-                        if n.valid && n.parked && n.tid == t_cand && n.vsq_pos < best_pos {
-                            best_pos = n.vsq_pos;
-                            best_slot = ni;
+                    let vsq_pt_p = VSQ_SZ / NT;
+                    let mut np = self.nsq_window_start(t_cand);
+                    while np < self.state_vsq_enq_ptr[t_cand] {
+                        let slot = t_cand * vsq_pt_p + ((np as usize) % vsq_pt_p);
+                        let n = self.state_nsq[slot];
+                        if n.valid && n.parked && n.tid == t_cand && n.vsq_pos == np && np < best_pos {
+                            best_pos = np;
+                            best_slot = slot;
                         }
-                        ni = ni.wrapping_add(1);
+                        np += 1;
+                    }
+                    if replay_retreat_valid
+                        && replay_retreat_tid == t_cand
+                        && best_pos >= replay_retreat_pos
+                    {
+                        best_slot = VSQ_SZ;
                     }
                     if best_slot < VSQ_SZ {
                         let n = self.state_nsq[best_slot];
@@ -5779,14 +6053,15 @@ if self.ext_dtlb_req.rdy()
                 self.state_cmt_valid[sq.tid] = kept.rob_head_len > 0;
             }
 
-            // Order 7b: NSQ suffix truncate.
-            let mut i = 0;
-            while i < VSQ_SZ {
-                if self.state_nsq[i].valid
-                    && self.state_nsq[i].tid == sq.tid
-                    && self.state_nsq[i].vsq_pos >= sq.vsq_snap_pos
+            // Order 7b: NSQ suffix truncate (indexed walk).
+            let mut i = sq.vsq_snap_pos;
+            while i < self.state_vsq_enq_ptr[sq.tid] {
+                let slot = sq.tid * vsq_pt + ((i as usize) % vsq_pt);
+                if self.state_nsq[slot].valid
+                    && self.state_nsq[slot].tid == sq.tid
+                    && self.state_nsq[slot].vsq_pos == i
                 {
-                    self.state_nsq[i] = NSQ_ENTRY_EMPTY;
+                    self.state_nsq[slot] = NSQ_ENTRY_EMPTY;
                 }
                 i += 1;
             }
@@ -6337,15 +6612,16 @@ if self.ext_dtlb_req.rdy()
             }
         }
         for (p_tid, target_pos) in self.next_nsq_park.drain() {
-            let mut ni = 0usize;
-            while ni < VSQ_SZ {
-                if self.state_nsq[ni].valid
-                    && self.state_nsq[ni].tid == p_tid
-                    && self.state_nsq[ni].vsq_pos >= target_pos
+            let mut np = target_pos;
+            while np < self.state_vsq_enq_ptr[p_tid] {
+                let slot = p_tid * vsq_pt + ((np as usize) % vsq_pt);
+                if self.state_nsq[slot].valid
+                    && self.state_nsq[slot].tid == p_tid
+                    && self.state_nsq[slot].vsq_pos == np
                 {
-                    self.state_nsq[ni].parked = true;
+                    self.state_nsq[slot].parked = true;
                 }
-                ni = ni.wrapping_add(1);
+                np += 1;
             }
         }
         let mut resv_pairs = [(0usize, u64::MAX); STORE_INSERT_PORTS];
@@ -6394,6 +6670,28 @@ if self.ext_dtlb_req.rdy()
             }
             self.state_vsq_enq_ptr[is.tid] = pos.wrapping_add(1);
             st_ins_cnt[is.tid] = st_ins_cnt[is.tid].wrapping_add(1);
+        }
+        // NSQ release on psq_cmt_ptr pass (DEV2-S4,
+        // Parent §3.6 rule 6): an admitted holder drops
+        // once the commit frontier passes its position;
+        // the VSQ-free clear stays as the squash/cancel
+        // backstop. Parked holders hold the frontier and
+        // are never passed.
+        {
+            let mut rt = 0usize;
+            while rt < NT {
+                let cmt = self.published[rt].psq_cmt_ptr;
+                let mut rp = self.nsq_window_start(rt);
+                while rp < self.state_vsq_enq_ptr[rt] && rp < cmt {
+                    let slot = rt * vsq_pt + ((rp as usize) % vsq_pt);
+                    let n = self.state_nsq[slot];
+                    if n.valid && !n.parked && n.tid == rt && n.vsq_pos == rp {
+                        self.state_nsq[slot] = NSQ_ENTRY_EMPTY;
+                    }
+                    rp += 1;
+                }
+                rt += 1;
+            }
         }
         if let Some(fs) = self.next_bc_free.try_consume() {
             let mut ft = 0usize;
@@ -6509,6 +6807,36 @@ if self.ext_dtlb_req.rdy()
                 }
             }
         }
+        // Latched heads clear on retire (DEV2-S4): VSQ
+        // consumed-heads feedback removes each consumed
+        // rob from the latch before new heads merge, so a
+        // recycled rob_idx inherits no stale head.
+        for ch in self.fb_vsq_consumed.drain() {
+            if ch.tid < NT && self.state_cmt_valid[ch.tid] {
+                let cur = self.state_cmt_heads[ch.tid];
+                let mut kept = cur;
+                kept.rob_head_len = 0;
+                let mut hi = 0usize;
+                while hi < cur.rob_head_len {
+                    let head = cur.rob_heads[hi];
+                    let mut consumed = false;
+                    let mut ci = 0usize;
+                    while ci < ch.len {
+                        if ch.rob_heads[ci] == head {
+                            consumed = true;
+                        }
+                        ci += 1;
+                    }
+                    if !consumed {
+                        kept.rob_heads[kept.rob_head_len] = head;
+                        kept.rob_head_len += 1;
+                    }
+                    hi += 1;
+                }
+                self.state_cmt_heads[ch.tid] = kept;
+                self.state_cmt_valid[ch.tid] = kept.rob_head_len > 0;
+            }
+        }
         for cs in self.pending_cmt_stores.drain() {
             if cs.tid < NT {
                 // DEV2-S3: same-cycle batches union into the
@@ -6545,44 +6873,37 @@ if self.ext_dtlb_req.rdy()
             }
         }
         if let Some(tid) = self.pending_tlbi.try_consume() {
-            // Notice only: sync never asserts here. It asserts
-            // below when the squash has been seen and the queue
-            // holds no entry for the thread (MMU spec 4.14).
-            // A duplicate notice while one is pending
-            // coalesces: it never resets squash-seen (DEV2-S3).
+            // Notice only: sync never asserts here. The
+            // authoritative condition evaluates in the
+            // route pass (DEV2-S4, Block §6.7) and lands
+            // through next_tlbi_sync_set below. A duplicate
+            // notice while one is pending coalesces: it
+            // never resets squash-seen (DEV2-S3).
             if !self.tlbi_pending[tid] {
                 self.tlbi_pending[tid] = true;
                 self.tlbi_sync_comp_out[tid] = false;
                 self.tlbi_squash_seen[tid] = false;
             }
         }
-        {
-            let mut t = 0;
-            while t < NT {
-                if self.tlbi_pending[t] && self.tlbi_squash_seen[t] {
-                    let mut any_entry = false;
-                    let mut i = 0;
-                    while i < VLQ_SZ {
-                        if self.state_pending_lq[i].valid
-                            && self.state_pending_lq[i].tid == t
-                        {
-                            any_entry = true;
-                        }
-                        i += 1;
-                    }
-                    let mut i = 0;
-                    while i < VSQ_SZ {
-                        if self.state_nsq[i].valid && self.state_nsq[i].tid == t {
-                            any_entry = true;
-                        }
-                        i += 1;
-                    }
-                    if !any_entry {
-                        self.tlbi_pending[t] = false;
-                        self.tlbi_sync_comp_out[t] = true;
-                    }
+        for tid in self.next_tlbi_sync_set.drain() {
+            if tid < NT && self.tlbi_pending[tid] {
+                self.tlbi_pending[tid] = false;
+                self.tlbi_sync_comp_out[tid] = true;
+            }
+        }
+        // Owed free-edge state (DEV2-S4).
+        for owed in self.next_owed_set.drain() {
+            if owed.tid < NT {
+                let slot = owed.tid * vlq_pt + ((owed.lq_pos as usize) % vlq_pt);
+                self.state_owed_free_edge[slot] = owed;
+            }
+        }
+        for owed in self.next_owed_clear.drain() {
+            if owed.tid < NT {
+                let slot = owed.tid * vlq_pt + ((owed.lq_pos as usize) % vlq_pt);
+                if self.state_owed_free_edge[slot].lq_pos == owed.lq_pos {
+                    self.state_owed_free_edge[slot] = OWED_FREE_EDGE_EMPTY;
                 }
-                t += 1;
             }
         }
         for _ in self.pending_dc_load_resp.drain() {}
@@ -6917,6 +7238,16 @@ impl<
                 &mut p.c_lrq_tlb_echo_landed,
                 &lrq,
                 LoadQueueReplayCL::<LRQ_SZ, NT>::tlb_echo_landed_ref(),
+            );
+            bind(
+                &mut p.c_lrq_resident,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::resident_ref(),
+            );
+            bind(
+                &mut p.c_lrq_any_resident,
+                &lrq,
+                LoadQueueReplayCL::<LRQ_SZ, NT>::any_resident_ref(),
             );
 
             bind(
@@ -7305,6 +7636,11 @@ impl<
                 &mut v.out_free_notify,
                 &parent,
                 ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_free_ref(),
+            );
+            bind(
+                &mut v.out_consumed_heads,
+                &parent,
+                ParT::<VLQ_SZ, VSQ_SZ, PSQ_SZ, ORB_SZ, NT>::fb_recv_vsq_consumed_ref(),
             );
         }
         bind(

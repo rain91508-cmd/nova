@@ -650,10 +650,11 @@ pub struct LsqV2CoreBridgeCL<
     /// External TLBI sync state (MMU spec section 4.14).
     #[state(default = [false; NT])]
     pub tlbi_pending: [bool; NT],
-    #[state(default = [0; NT])]
-    tlbi_epoch_at_inv: [u64; NT],
-    #[state(default = [-1; NT])]
-    tlbi_cmt_alloc: [i64; NT],
+    /// DEV2-S4: notice forwarded to Parent in an earlier
+    /// cycle; only then may Parent's authoritative sync
+    /// report (never a stale prior sync).
+    #[state(default = [false; NT])]
+    tlbi_fwd_done: [bool; NT],
     #[state(default = [IEW_CMT_LSQ_SQ_EMPTY; NT])]
     state_viol_hold: [IEWCommitLsqSquash; NT],
     /// DEV2-S3: acks owed to Parent after a hold clears
@@ -899,6 +900,8 @@ pub struct LsqV2CoreBridgeCL<
     pub v2_squash: Caller<ParentSquashReq, ()>,
     #[caller]
     pub v2_tlbi_inv: Caller<usize, ()>,
+    #[caller]
+    pub v2_tlbi_sync_comp: Caller<usize, bool>,
     #[caller]
     pub v2_snoop: Caller<u64, bool>,
     #[caller]
@@ -1256,10 +1259,11 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             );
         }
 
-        // TLBI notice mirrors into the parent; the sync
-        // report fires only when the squash epoch has advanced
-        // past the notice, the queue holds no uncommitted entry
-        // for the thread, and no pre-squash response echo stands.
+        // TLBI notice mirrors into the parent; sync is
+        // authoritative in Parent (DEV2-S4, Block §6.7).
+        // The adapter holds no shadow condition: it
+        // reports only after the notice reached Parent in
+        // an earlier cycle and Parent sync reads true.
         if self.state_tlbi_fwd_len > 0
             && self.v2_tlbi_inv.try_call(self.state_tlbi_fwd_q[0]).is_some()
         {
@@ -1269,41 +1273,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             let mut t = 0;
             while t < NT {
                 if self.tlbi_pending[t]
-                    && self.state_epoch[t] != self.tlbi_epoch_at_inv[t]
+                    && self.tlbi_fwd_done[t]
                     && self.lsq_tlbi_sync_comp.rdy()
+                    && self.v2_tlbi_sync_comp.try_call(t) == Some(true)
                 {
-                    let mut any_uncommitted = false;
-                    let mut i = 0;
-                    while i < LQ_SZ {
-                        if self.lq[i].valid
-                            && self.lq[i].tid == t
-                            && self.lq[i].alloc_no > self.tlbi_cmt_alloc[t]
-                        {
-                            any_uncommitted = true;
-                        }
-                        i += 1;
-                    }
-                    let mut i = 0;
-                    while i < SQ_SZ {
-                        if self.sq[i].valid
-                            && self.sq[i].tid == t
-                            && self.sq[i].alloc_no > self.tlbi_cmt_alloc[t]
-                            && !self.sq[i].can_wb
-                        {
-                            any_uncommitted = true;
-                        }
-                        i += 1;
-                    }
-                    let mut any_echo = false;
-                    for tr in self.pending_xlate_res.iter() {
-                        if tr.epoch < self.state_epoch[t] {
-                            any_echo = true;
-                        }
-                    }
-                    if !any_uncommitted && !any_echo {
-                        self.lsq_tlbi_sync_comp.call(t);
-                        self.pending_tlbi_sync_sent.push(t);
-                    }
+                    self.lsq_tlbi_sync_comp.call(t);
+                    self.pending_tlbi_sync_sent.push(t);
                 }
                 t += 1;
             }
@@ -2588,6 +2563,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
                     at = at.wrapping_add(1);
                 }
                 if d.tlbi_fwd_sent && self.state_tlbi_fwd_len > 0 {
+                    self.tlbi_fwd_done[self.state_tlbi_fwd_q[0]] = true;
                     let mut qi = 1usize;
                     while qi < self.state_tlbi_fwd_len {
                         self.state_tlbi_fwd_q[qi - 1] = self.state_tlbi_fwd_q[qi];
@@ -3310,7 +3286,7 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
             if tid < NT {
                 if !self.tlbi_pending[tid] {
                     self.tlbi_pending[tid] = true;
-                    self.tlbi_epoch_at_inv[tid] = self.state_epoch[tid];
+                    self.tlbi_fwd_done[tid] = false;
                     assert!(
                         self.state_tlbi_fwd_len < 4,
                         "LsqV2CoreBridge: TLBI forward queue overflow"
@@ -3323,14 +3299,12 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
         for tid in self.pending_tlbi_sync_sent.drain() {
             if tid < NT {
                 self.tlbi_pending[tid] = false;
+                self.tlbi_fwd_done[tid] = false;
             }
         }
 
         // 8. Commit loads (pop LQ head entries with alloc_no <= up_to_alloc_no).
         if let Some(cl) = self.pending_cmt_loads.try_consume() {
-            if cl.tid < NT && cl.up_to_alloc_no > self.tlbi_cmt_alloc[cl.tid] {
-                self.tlbi_cmt_alloc[cl.tid] = cl.up_to_alloc_no;
-            }
             let tid = cl.tid;
             if tid < NT {
                 let base = tid.wrapping_mul(self.lq_pt);
@@ -3349,9 +3323,6 @@ impl<const LQ_SZ: usize, const SQ_SZ: usize, const NT: usize> LsqV2CoreBridgeCL<
 
         // 9. Commit stores (mark can_wb for entries with alloc_no <= up_to_alloc_no).
         if let Some(cs) = self.pending_cmt_stores.try_consume() {
-            if cs.tid < NT && cs.up_to_alloc_no > self.tlbi_cmt_alloc[cs.tid] {
-                self.tlbi_cmt_alloc[cs.tid] = cs.up_to_alloc_no;
-            }
             let tid = cs.tid;
             if tid < NT {
                 let base = tid.wrapping_mul(self.sq_pt);
@@ -3528,6 +3499,7 @@ impl<const NT: usize> LsqV2Core<NT> {
             bind(&mut b.v2_dtlb_resp, &sub.parent, ParT::<NT>::dtlb_result_ref());
             bind(&mut b.v2_squash, &sub.parent, ParT::<NT>::ic_squash_ref());
             bind(&mut b.v2_tlbi_inv, &sub.parent, ParT::<NT>::tlbi_inv_ref());
+            bind(&mut b.v2_tlbi_sync_comp, &sub.parent, ParT::<NT>::tlbi_sync_comp_ref());
             bind(&mut b.v2_snoop, &sub.parent, ParT::<NT>::snoop_inv_ref());
             bind(
                 &mut b.v2_psq_drained,

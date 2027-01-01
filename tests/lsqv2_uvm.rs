@@ -4851,6 +4851,10 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         #[callee]
         pub fn tlbi_inv(&mut self, _r: usize) {}
         #[callee]
+        pub fn tlbi_sync_comp(&mut self, _r: usize) -> bool {
+            false
+        }
+        #[callee]
         pub fn snoop(&mut self, _r: u64) -> bool {
             false
         }
@@ -4965,6 +4969,7 @@ fn replay_scenario_store_replay_no_duplicate_sta(sta_done_at_replay: bool, re_pr
         bind(&mut b.v2_dtlb_resp, &stub, ParentStubCL::dtlb_resp_ref());
         bind(&mut b.v2_squash, &stub, ParentStubCL::squash_ref());
         bind(&mut b.v2_tlbi_inv, &stub, ParentStubCL::tlbi_inv_ref());
+        bind(&mut b.v2_tlbi_sync_comp, &stub, ParentStubCL::tlbi_sync_comp_ref());
         bind(&mut b.v2_snoop, &stub, ParentStubCL::snoop_ref());
         bind(&mut b.v2_psq_drained, &stub, ParentStubCL::psq_drained_ref());
         bind(&mut b.v2_psq_sta_settled, &stub, ParentStubCL::psq_sta_done_ref());
@@ -6882,7 +6887,8 @@ mod dev2 {
         PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDcacheRespIn, PsqDeferredRawOut,
         PsqDrainPaReq, PsqForwardQueryReq, PsqForwardResp, PsqFwdQueryItem,
         PsqNcScVerdictOut, PsqRedirectCleanReq, PsqReissueTlbOut,
-        PsqReserveCreditsReq, PsqRespPendingOut, PsqSetCanWbReq, PsqTlbRespIn,
+        PsqReplaySearchReq, PsqReplaySearchResp, PsqReserveCreditsReq, PsqRespPendingOut,
+        PsqSetCanWbReq, PsqTlbRespIn,
         PsqAllocTlbTxnReq, PsqReserveItem, PsqUopDrainedOut, PsqUopKey, PsqWriteAddrReq, PsqWriteAddrResp,
         PsqWriteDataReq, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_MISS, PSQ_FWD_QUERY_ITEM_EMPTY,
         PSQ_IDX_NONE, PSQ_REISSUE_TLB_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
@@ -6899,7 +6905,8 @@ mod dev2 {
     };
     use nova::cl::lsq_v2::vsq::{
         VirtualStoreQueueCL, VsqBarrierHold, VsqCancelAfterReq, VsqEnqAllocReq,
-        VsqEnqAllocResp, VsqEntryRef, VsqFaultRec, VsqFreeNotifyReq, VsqRedirectCleanReq,
+        VsqConsumedHeadsReq, VsqEnqAllocResp, VsqEntryRef, VsqFaultRec, VsqFreeNotifyReq,
+        VsqRedirectCleanReq,
         VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
         VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE,
     };
@@ -7058,6 +7065,8 @@ mod dev2 {
         id_cancel: ExternalId,
         id_w1a: ExternalId,
         id_zero_part: ExternalId,
+        replay: Caller<PsqReplaySearchReq, PsqReplaySearchResp>,
+        id_replay: ExternalId,
     }
 
     impl PsqEnv {
@@ -7097,6 +7106,8 @@ mod dev2 {
                 &psq,
                 PsqSmall::zero_participation_release_ref(),
             );
+            let mut replay: Caller<PsqReplaySearchReq, PsqReplaySearchResp> = Caller::unbound();
+            bind(&mut replay, &psq, PsqSmall::replay_search_ref());
             let mut fwd: Caller<PsqForwardQueryReq, ()> = Caller::unbound();
             bind(&mut fwd, &psq, PsqSmall::forward_query_ref());
             let id_fwd = sim.declare_external(&fwd);
@@ -7107,6 +7118,7 @@ mod dev2 {
             let id_cancel = sim.declare_external(&cancel_ret);
             let id_w1a = sim.declare_external(&w1a);
             let id_zero_part = sim.declare_external(&zero_part);
+            let id_replay = sim.declare_external(&replay);
             let mut can_wb: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
             let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
             bind(&mut can_wb, &psq, PsqSmall::set_can_wb_ref());
@@ -7153,6 +7165,8 @@ mod dev2 {
                 id_cancel,
                 id_w1a,
                 id_zero_part,
+                replay,
+                id_replay,
             }
         }
 
@@ -7175,6 +7189,20 @@ mod dev2 {
             let (sim, resv, id) = (&mut self.sim, &mut self.resv, self.id_resv);
             sim.tick_parts(&mut [(id, &mut || resv.call(req))]);
             sim.tick();
+        }
+
+        fn replay_search(&mut self, waiting: u64, from_park: bool) -> PsqReplaySearchResp {
+            let mut resp = PsqReplaySearchResp::default();
+            let (sim, replay, id) = (&mut self.sim, &mut self.replay, self.id_replay);
+            sim.tick_parts(&mut [(id, &mut || {
+                resp = replay.call(PsqReplaySearchReq {
+                    tid: 0,
+                    waiting_vsq_pos: waiting,
+                    waiting_vsq_id: waiting as u32,
+                    from_park,
+                });
+            })]);
+            resp
         }
 
         fn wa_req(id: u32, pos: u64) -> PsqWriteAddrReq {
@@ -7508,6 +7536,8 @@ mod dev2 {
         #[pending]
         p_free: PendingBatch<VsqFreeNotifyReq, 4>,
         #[pending]
+        p_consumed: PendingBatch<VsqConsumedHeadsReq, 4>,
+        #[pending]
         p_ready: Pending<bool>,
     }
     impl Dev2VsqSinkCL {
@@ -7528,6 +7558,10 @@ mod dev2 {
         #[callee]
         pub fn recv_free(&mut self, r: VsqFreeNotifyReq) {
             self.p_free.push(r);
+        }
+        #[callee]
+        pub fn recv_consumed(&mut self, r: VsqConsumedHeadsReq) {
+            self.p_consumed.push(r);
         }
         #[callee]
         pub fn set_ready(&mut self, v: bool) {
@@ -7564,6 +7598,7 @@ mod dev2 {
             bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
             bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
             bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
         }
         let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
         let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -8144,6 +8179,7 @@ mod dev2 {
             bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
             bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
             bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
         }
         let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
         let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
@@ -9537,5 +9573,613 @@ mod dev2 {
                 .any(|e| e.allocated && e.no_valid_translation),
             "fresh answer did not clear the mark"
         );
+    }
+
+    // ---- DEV2-S4 lifetime / echo hold / queue order ----
+    // UVM bins: echo hold arms {resident-held, vacuous},
+    // cancel shapes {below-deq, canWB-in-range}, pass-order
+    // visibility {side-update next cycle}, AMO W38 point,
+    // stale latched head, TLBI authoritative sync, replay
+    // victim {data-only, canWB retreat range}, per-tid insert.
+
+    #[test]
+    fn dev2_s4_squash_free_edge_echo_hold_vs_vacuous() {
+        // VLQ §3.3 + Parent §3.2: deliver_lq_free_edge only
+        // for a cancelled record with no LRQ residency; an
+        // LRQ-resident load frees on the LRQ echo edge.
+        use super::*;
+        // Resident arm: executed load, DTLB answer withheld,
+        // squash covers it. The VLQ hole must stop deq while
+        // the echo stands.
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let ins = env.insert_load(5, false);
+        env.exec_load(5, ins, false, None);
+        for _ in 0..6 {
+            env.tick(vec![]);
+        }
+        assert!(
+            env.sink.borrow().mmu_cnt >= 1,
+            "load translate not outstanding before squash (stimulus)"
+        );
+        let caller = env.squash.1.clone();
+        env.tick(vec![(
+            env.squash.0,
+            Box::new(move || {
+                caller.call(ParentSquashReq {
+                    tid: 0,
+                    boundary_rob_idx: 5,
+                    vsq_snap_pos: 0,
+                    lq_snap_pos: 0,
+                    include_inst: true,
+                })
+            }),
+        )]);
+        for _ in 0..4 {
+            env.tick(vec![]);
+        }
+        assert_eq!(
+            env.sub.vlq.borrow().deq_ptr[0],
+            0,
+            "squash free-edge freed LRQ-resident load before its echo landed"
+        );
+        // Echo lands: LRQ edge releases the hole.
+        let mut freed = false;
+        for _ in 0..80 {
+            env.service_tick();
+            if env.sub.vlq.borrow().deq_ptr[0] >= 1 {
+                freed = true;
+                break;
+            }
+        }
+        assert!(freed, "VLQ hole never freed after echo landed");
+        // Vacuous arm: dispatched, never executed, no LRQ
+        // residency: the squash edge frees next pass.
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let _ins = env.insert_load(5, false);
+        env.service(2);
+        let caller = env.squash.1.clone();
+        env.tick(vec![(
+            env.squash.0,
+            Box::new(move || {
+                caller.call(ParentSquashReq {
+                    tid: 0,
+                    boundary_rob_idx: 5,
+                    vsq_snap_pos: 0,
+                    lq_snap_pos: 0,
+                    include_inst: true,
+                })
+            }),
+        )]);
+        for _ in 0..6 {
+            env.tick(vec![]);
+        }
+        assert_eq!(
+            env.sub.vlq.borrow().deq_ptr[0],
+            1,
+            "vacuous squash edge did not free non-resident load"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_amo_hold_past_s3_to_drain_free() {
+        // VLQ §3.3 W38: amo_hold releases when the store
+        // half's VSQ entry is freed by drain, not at load s3.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        // AMO load half.
+        let out = Rc::new(Cell::new(ParentInsertLoadResp::default()));
+        let o2 = out.clone();
+        let caller = env.ins_ld.1.clone();
+        env.tick(vec![(
+            env.ins_ld.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertLoadReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(1005),
+                    pc: 0x8000_3014,
+                    rob_idx: 5,
+                    sre_id: 5,
+                    mem_size: 8,
+                    dest_phys_reg: 25,
+                    is_atomic: true,
+                    ..ParentInsertLoadReq::default()
+                }));
+            }),
+        )]);
+        let ld = out.get();
+        assert!(ld.accepted, "AMO load insert rejected");
+        // AMO store half naming the load half.
+        let out = Rc::new(Cell::new(ParentInsertStoreResp::default()));
+        let o2 = out.clone();
+        let caller = env.ins_st.1.clone();
+        let pair = ld.lq_idx;
+        env.tick(vec![(
+            env.ins_st.0,
+            Box::new(move || {
+                o2.set(caller.call(ParentInsertStoreReq {
+                    tid: 0,
+                    seqnum: ProbeVal::new(2005),
+                    pc: 0x8000_2014,
+                    rob_idx: 5,
+                    mem_size: 8,
+                    is_atomic: true,
+                    amo_op: 1,
+                    amo_pair_lq_idx: pair,
+                    ..ParentInsertStoreReq::default()
+                }));
+            }),
+        )]);
+        let st = out.get();
+        assert!(st.accepted, "AMO store insert rejected");
+        env.service(2);
+        // Execute the load half as AMO half.
+        let caller = env.ex_ld.1.clone();
+        env.tick(vec![(
+            env.ex_ld.0,
+            Box::new(move || {
+                caller.call(ScalarExecLoadReq {
+                    valid: true,
+                    tid: 0,
+                    rob_idx: 5,
+                    sre_id: 5,
+                    pc: 0x8000_3014,
+                    lq_idx: ld.lq_idx,
+                    lq_pos: ld.lq_pos,
+                    vaddr: 0x6000,
+                    size: 8,
+                    dest_phys_reg: 25,
+                    is_amo_half: true,
+                    ..SCALAR_EXEC_LOAD_EMPTY
+                });
+            }),
+        )]);
+        let mut done = false;
+        for _ in 0..80 {
+            env.service_tick();
+            if env.scalar_resp_seen(5) {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "AMO load half never completed at s3");
+        env.service(4);
+        assert!(
+            env.sub.vlq.borrow().entries[0].amo_hold,
+            "amo_hold released at load s3, before store drain (W38)"
+        );
+        assert_eq!(
+            env.sub.vlq.borrow().deq_ptr[0],
+            0,
+            "VLQ dequeued AMO load half before W38"
+        );
+        // Store half executes, commits, drains, frees.
+        env.sta_std(5, st);
+        env.non_spec(5);
+        env.commit_store(5);
+        let mut freed = false;
+        for _ in 0..120 {
+            env.service_tick();
+            if env.sub.vsq.borrow().dealloc_ptr[0] > st.vsq_pos {
+                freed = true;
+                break;
+            }
+        }
+        assert!(freed, "AMO store half never drained/freed");
+        env.service(6);
+        assert!(
+            !env.sub.vlq.borrow().entries[0].amo_hold,
+            "amo_hold not released at VSQ drain-free (W38)"
+        );
+        assert!(
+            env.sub.vlq.borrow().deq_ptr[0] >= 1,
+            "VLQ did not dequeue AMO load half after W38"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_stale_latched_head_recycled_rob() {
+        // Parent §3.3: latched commit heads clear on retire;
+        // a recycled rob_idx must not inherit a stale head.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let st = env.insert_store(7);
+        env.sta_std(7, st);
+        env.non_spec(7);
+        env.commit_store(7);
+        let mut retired = false;
+        for _ in 0..80 {
+            env.service_tick();
+            if env.sub.vsq.borrow().retire_ptr[0] > st.vsq_pos {
+                retired = true;
+                break;
+            }
+        }
+        assert!(retired, "store rob7 never retired (stimulus)");
+        env.service(6);
+        assert_eq!(
+            env.sub.parent.borrow().state_cmt_heads[0].rob_head_len,
+            0,
+            "latched commit head not cleared on retire"
+        );
+        // Recycled rob7 store, executed, no commit head.
+        let st2 = env.insert_store(7);
+        env.sta_std(7, st2);
+        env.service(30);
+        let v = env.sub.vsq.borrow();
+        let idx = (st2.vsq_pos as usize) % 32;
+        assert!(
+            !v.entries[idx].retired && !v.entries[idx].can_wb,
+            "stale latched head retired recycled rob7 store"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_cancel_boundary_below_deq_safe_arm() {
+        // VLQ §3.4 / VSQ §3.3: a cancel boundary below the
+        // dequeue/dealloc pointer marks zero entries there;
+        // retired canWB entries are never touched.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let st = env.insert_store(7);
+        env.sta_std(7, st);
+        env.non_spec(7);
+        env.commit_store(7);
+        // Retire to canWB but withhold the drain response so
+        // dealloc stays behind retire.
+        let mut canwb = false;
+        for _ in 0..80 {
+            env.service_tick();
+            if env.sub.vsq.borrow().entries[0].can_wb {
+                canwb = true;
+                break;
+            }
+        }
+        assert!(canwb, "store never reached canWB (stimulus)");
+        // Squash with boundary below dealloc (vsq_snap 0
+        // covers the canWB entry): safe arm, no mark, no
+        // panic, entry untouched.
+        let caller = env.squash.1.clone();
+        env.tick(vec![(
+            env.squash.0,
+            Box::new(move || {
+                caller.call(ParentSquashReq {
+                    tid: 0,
+                    boundary_rob_idx: 0,
+                    vsq_snap_pos: 0,
+                    lq_snap_pos: 0,
+                    include_inst: true,
+                })
+            }),
+        )]);
+        for _ in 0..4 {
+            env.tick(vec![]);
+        }
+        let v = env.sub.vsq.borrow();
+        assert!(
+            v.entries[0].can_wb && !v.entries[0].marked,
+            "cancel below dealloc touched retired canWB entry"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_tlbi_authoritative_parent_sync() {
+        // Block §6.7 / Parent W16: sync asserts only when
+        // squash done, no uncommitted entries, and no
+        // in-flight echo stands. The Parent condition is
+        // authoritative.
+        use super::*;
+        let mut env = CensusEnv::new();
+        env.service(2);
+        let ins = env.insert_load(5, false);
+        env.exec_load(5, ins, false, None);
+        for _ in 0..6 {
+            env.tick(vec![]);
+        }
+        let caller = env.tlbi.1.clone();
+        env.tick(vec![(env.tlbi.0, Box::new(move || caller.call(0usize)))]);
+        let caller = env.squash.1.clone();
+        env.tick(vec![(
+            env.squash.0,
+            Box::new(move || {
+                caller.call(ParentSquashReq {
+                    tid: 0,
+                    boundary_rob_idx: 5,
+                    vsq_snap_pos: 0,
+                    lq_snap_pos: 0,
+                    include_inst: true,
+                })
+            }),
+        )]);
+        for _ in 0..4 {
+            env.tick(vec![]);
+        }
+        assert!(
+            !env.sub.parent.borrow().tlbi_sync_comp_out[0],
+            "TLBI sync asserted while response echo still stands"
+        );
+        let mut synced = false;
+        for _ in 0..100 {
+            env.service_tick();
+            if env.sub.parent.borrow().tlbi_sync_comp_out[0] {
+                synced = true;
+                break;
+            }
+        }
+        assert!(synced, "TLBI sync never asserted after echo dropped");
+    }
+
+    #[test]
+    fn dev2_s4_replay_search_data_only_victim_and_canwb_range() {
+        // PSQ §3.1: a data-only park is an eligible victim
+        // by its own entry; retreat window-cancel cancels
+        // non-draining granted (canWB) entries in range.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1)]);
+        // Data-only park at pos1, no STA chain.
+        let nacks = env.tick_wd(&[PsqEnv::wd_req(WD_FORM_PARK, 1, 1, 0x5A)]);
+        assert_eq!(nacks, vec![false], "park pos1 nacked (stimulus)");
+        env.sim.tick();
+        let resp = env.replay_search(0, true);
+        assert!(
+            resp.found && resp.victim_vsq_pos == 1,
+            "data-only park victim not selected: found={} pos={}",
+            resp.found,
+            resp.victim_vsq_pos
+        );
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        assert!(
+            !env.psq.borrow().entries.iter().any(|e| e.allocated && e.data_only),
+            "data-only park slot not freed by replay-free"
+        );
+        // canWB retreat range: pos0..2 STA chains, pos2
+        // granted canWB but not draining (drain order holds
+        // it behind pos0/pos1), search from W=pos0.
+        let mut env = PsqEnv::new();
+        env.reserve(&[(0, 0), (1, 1), (2, 2)]);
+        env.tick_wa(&[
+            PsqEnv::wa_req(0, 0),
+            PsqEnv::wa_req(1, 1),
+            PsqEnv::wa_req(2, 2),
+        ]);
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        {
+            let mut positions = [0u64; 16];
+            positions[0] = 2;
+            let (sim, can_wb, id) = (&mut env.sim, &mut env.can_wb, env.id_can_wb);
+            sim.tick_parts(&mut [(id, &mut || {
+                can_wb.call(PsqSetCanWbReq { tid: 0, len: 1, positions })
+            })]);
+        }
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        assert!(
+            env.psq.borrow().uop_meta[2].can_wb,
+            "pos2 not granted canWB (stimulus)"
+        );
+        let resp = env.replay_search(0, false);
+        assert!(
+            resp.found && resp.victim_vsq_pos == 1,
+            "victim must be youngest canWB-clear pos1: found={} pos={}",
+            resp.found,
+            resp.victim_vsq_pos
+        );
+        for _ in 0..4 {
+            env.sim.tick();
+        }
+        let p = env.psq.borrow();
+        assert!(
+            !p.uop_meta[2].live || !p.uop_meta[2].can_wb,
+            "canWB entry in retreat range survived window cancel"
+        );
+        assert!(
+            !p.entries.iter().any(|e| e.allocated && e.vsq_pos == 2),
+            "canWB entry chain in retreat range not freed"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_vsq_side_update_next_cycle_setter_guards() {
+        // VSQ §4.1/§4.2: order cancel, retire, dealloc,
+        // enq; set_executed is visible to the walk next
+        // cycle. Setters guard allocated and not marked.
+        let mut sim = Sim::new();
+        let vsq = sim.add_named("dev2_s4_vsq", VsqSmall::construct());
+        let sink = sim.add_named("dev2_s4_vsq_sink", Dev2VsqSinkCL::construct());
+        {
+            let mut v = vsq.borrow_mut();
+            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
+            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
+            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
+        }
+        let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
+        let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
+        let mut retire: Caller<VsqRetireWalkReq, ()> = Caller::unbound();
+        let mut cancel: Caller<VsqCancelAfterReq, ()> = Caller::unbound();
+        let mut ready: Caller<bool, ()> = Caller::unbound();
+        bind(&mut enq, &vsq, VsqSmall::enq_alloc_ref());
+        bind(&mut exec, &vsq, VsqSmall::set_executed_ref());
+        bind(&mut retire, &vsq, VsqSmall::retire_walk_ref());
+        bind(&mut cancel, &vsq, VsqSmall::cancel_after_ref());
+        bind(&mut ready, &sink, Dev2VsqSinkCL::set_ready_ref());
+        let id_enq = sim.declare_external(&enq);
+        let id_exec = sim.declare_external(&exec);
+        let id_retire = sim.declare_external(&retire);
+        let id_cancel = sim.declare_external(&cancel);
+        let id_ready = sim.declare_external(&ready);
+        sim.elaborate().expect("elaborate dev2 s4 VSQ");
+        sim.tick_parts(&mut [(id_ready, &mut || ready.call(true))]);
+        let mut items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0].rob_idx = 9;
+        items[0].ns_ls_elem = 1;
+        items[1].rob_idx = 10;
+        items[1].ns_ls_elem = 1;
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            let _ = enq.call(VsqEnqAllocReq { tid: 0, len: 2, items });
+        })]);
+        sim.tick();
+        // Same cycle: set_executed pos0 + retire walk head
+        // rob9. Walk must not see the side update yet.
+        let mut exec_items = [VSQ_EXEC_ITEM_EMPTY; 5];
+        exec_items[0].tid = 0;
+        exec_items[0].pos = 0;
+        let mut rob_heads = [0u32; 8];
+        rob_heads[0] = 9;
+        let walk = VsqRetireWalkReq {
+            tid: 0,
+            youngest_seqnum: ProbeVal::new(0),
+            retire_pos: 0,
+            rob_head_len: 1,
+            rob_heads,
+            retire_ready_pos: 2,
+            resp_frontier_pos: 2,
+            rob_head: 9,
+            blocked_pos: u64::MAX,
+            data_ready_pos: 2,
+        };
+        sim.tick_parts(&mut [
+            (id_exec, &mut || {
+                exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: exec_items })
+            }),
+            (id_retire, &mut || retire.call(walk)),
+        ]);
+        sim.tick();
+        assert!(
+            !vsq.borrow().entries[0].retired,
+            "set_executed visible to retire walk in the same pass"
+        );
+        sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk))]);
+        sim.tick();
+        assert!(
+            vsq.borrow().entries[0].retired,
+            "set_executed not visible to retire walk next cycle"
+        );
+        // Setter guard: cancel pos1, then set_executed on
+        // the cancel hole drops.
+        sim.tick_parts(&mut [(id_cancel, &mut || {
+            cancel.call(VsqCancelAfterReq {
+                tid: 0,
+                boundary_rob_idx: 10,
+                vsq_snap: 1,
+                include: true,
+            })
+        })]);
+        sim.tick();
+        assert!(vsq.borrow().entries[1].marked, "pos1 not marked (stimulus)");
+        let mut exec_items = [VSQ_EXEC_ITEM_EMPTY; 5];
+        exec_items[0].tid = 0;
+        exec_items[0].pos = 1;
+        sim.tick_parts(&mut [(id_exec, &mut || {
+            exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: exec_items })
+        })]);
+        sim.tick();
+        assert!(
+            !vsq.borrow().entries[1].executed,
+            "setter landed on cancel hole"
+        );
+    }
+
+    #[test]
+    fn dev2_s4_per_tid_insert_pos_routing() {
+        // Parent §3.1: insert position and routing are
+        // per-tid; NT=1 is the degenerate case.
+        use super::*;
+        type Par2 = LsqV2ParentCL<120, 128, 64, 16, 2>;
+        let mut sim = Sim::new();
+        let sub = nova::cl::lsq_v2::parent::LsqV2Parity2T::build(&mut sim, "dev2_s4_2t", 9);
+        let sink = sim.add_named("dev2_s4_2t_sink", LsqV2UvmSinkCL::construct());
+        {
+            let mut p = sub.parent.borrow_mut();
+            bind(&mut p.ext_scalar_resp, &sink, LsqV2UvmSinkCL::recv_scalar_ref());
+            bind(&mut p.ext_vec_resp, &sink, LsqV2UvmSinkCL::recv_vec_ref());
+            bind(&mut p.ext_vrf_write, &sink, LsqV2UvmSinkCL::recv_vrf_ref());
+            bind(&mut p.ext_violation, &sink, LsqV2UvmSinkCL::recv_viol_ref());
+            bind(&mut p.ext_dcache_load_pa, &sink, LsqV2UvmSinkCL::recv_load_pa_ref());
+            bind(&mut p.ext_dcache_store_pa, &sink, LsqV2UvmSinkCL::recv_store_pa_ref());
+            bind(&mut p.ext_async_fault, &sink, LsqV2UvmSinkCL::recv_afault_ref());
+            bind(&mut p.ext_kill_rc, &sink, LsqV2UvmSinkCL::recv_kill_rc_ref());
+            bind(&mut p.ext_store_replay, &sink, LsqV2UvmSinkCL::recv_store_replay_ref());
+            bind(&mut p.ext_dtlb_req, &sink, LsqV2UvmSinkCL::recv_mmu_ref());
+            bind(&mut p.ext_sbuf_empty, &sink, LsqV2UvmSinkCL::sbuf_empty_query_ref());
+        }
+        let mut ins_ld: Caller<ParentInsertLoadReq, ParentInsertLoadResp> = Caller::unbound();
+        let mut ins_st: Caller<ParentInsertStoreReq, ParentInsertStoreResp> = Caller::unbound();
+        bind(&mut ins_ld, &sub.parent, Par2::insert_load_ref());
+        bind(&mut ins_st, &sub.parent, Par2::insert_store_ref());
+        let id_ld = sim.declare_external(&ins_ld);
+        let id_st = sim.declare_external(&ins_st);
+        sim.elaborate().expect("elaborate dev2 s4 2T");
+        sim.tick();
+        // Same-cycle mixed-tid load inserts.
+        let mut r0 = ParentInsertLoadResp::default();
+        let mut r1 = ParentInsertLoadResp::default();
+        sim.tick_parts(&mut [(id_ld, &mut || {
+            r0 = ins_ld.call(ParentInsertLoadReq {
+                tid: 0,
+                seqnum: ProbeVal::new(1),
+                pc: 0x8000_3000,
+                rob_idx: 1,
+                sre_id: 1,
+                mem_size: 8,
+                dest_phys_reg: 20,
+                ..ParentInsertLoadReq::default()
+            });
+            r1 = ins_ld.call(ParentInsertLoadReq {
+                tid: 1,
+                seqnum: ProbeVal::new(2),
+                pc: 0x8000_3000,
+                rob_idx: 1,
+                sre_id: 1,
+                mem_size: 8,
+                dest_phys_reg: 20,
+                ..ParentInsertLoadReq::default()
+            });
+        })]);
+        assert!(r0.accepted && r1.accepted, "mixed-tid load insert rejected");
+        assert_eq!(r0.lq_pos, 0, "tid0 load pos");
+        assert_eq!(r1.lq_pos, 0, "tid1 load pos must be per-tid, not global pending count");
+        // Same-cycle mixed-tid store inserts, tid1 first.
+        let mut s1 = ParentInsertStoreResp::default();
+        let mut s0 = ParentInsertStoreResp::default();
+        sim.tick_parts(&mut [(id_st, &mut || {
+            s1 = ins_st.call(ParentInsertStoreReq {
+                tid: 1,
+                seqnum: ProbeVal::new(3),
+                pc: 0x8000_2000,
+                rob_idx: 2,
+                mem_size: 8,
+                ..ParentInsertStoreReq::default()
+            });
+            s0 = ins_st.call(ParentInsertStoreReq {
+                tid: 0,
+                seqnum: ProbeVal::new(4),
+                pc: 0x8000_2000,
+                rob_idx: 2,
+                mem_size: 8,
+                ..ParentInsertStoreReq::default()
+            });
+        })]);
+        assert!(s0.accepted && s1.accepted, "mixed-tid store insert rejected");
+        assert_eq!(s1.vsq_pos, 0, "tid1 store pos");
+        assert_eq!(s0.vsq_pos, 0, "tid0 store pos must be per-tid");
+        for _ in 0..4 {
+            sim.tick();
+        }
+        assert_eq!(sub.vlq.borrow().enq_ptr, [1, 1], "VLQ per-tid enqueue");
+        assert_eq!(sub.vsq.borrow().enq_ptr, [1, 1], "VSQ per-tid enqueue");
+        assert!(sub.vlq.borrow().entries[0].allocated, "tid0 VLQ entry");
+        assert!(sub.vlq.borrow().entries[60].allocated, "tid1 VLQ entry");
+        assert!(sub.vsq.borrow().entries[0].allocated, "tid0 VSQ entry");
+        assert!(sub.vsq.borrow().entries[64].allocated, "tid1 VSQ entry");
     }
 }

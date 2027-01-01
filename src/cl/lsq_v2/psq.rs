@@ -796,7 +796,7 @@ pub struct PhysicalStoreQueueCL<
 
     // Layer-1 buffered callee inputs.
     #[pending]
-    pending_reserve: PendingBatch<PsqReserveCreditsReq, 2>,
+    pending_reserve: PendingBatch<PsqReserveCreditsReq, 8>,
     #[pending(vis = bypass)]
     pending_waddr: PendingBatch<(PsqWriteAddrReq, usize), PSQ_STA_PORTS>,
     #[pending]
@@ -1107,13 +1107,31 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         let mut best_pos = 0u64;
         let mut best_id = 0u32;
 
-        // Scan youngest-first in (waiting_vsq_pos, psq_resv_ptr[tid]].
+        // Scan youngest-first in (waiting_vsq_pos,
+        // psq_resv_ptr[tid]] (PSQ §3.1): W itself is not a
+        // victim; the empty arm self-replays W. A data-only
+        // park is eligible by its own entry, with no chain
+        // to test; the canWB term is vacuous for a park.
         let mut p = self.psq_resv_ptr[req.tid];
-        while p > req.waiting_vsq_pos {
+        while p > req.waiting_vsq_pos + 1 {
             let cand_pos = p - 1;
             let mi = req.tid * pt + ((cand_pos as usize) % pt);
             let m = self.uop_meta[mi];
-            if m.live && m.vsq_pos == cand_pos && !m.can_wb && m.link_head != PSQ_IDX_NONE {
+            let mut has_park = false;
+            let mut pi = 0usize;
+            while pi < PSQ_SZ {
+                let pe = self.entries[pi];
+                if pe.allocated && pe.data_only && pe.tid == req.tid && pe.vsq_pos == cand_pos {
+                    has_park = true;
+                    break;
+                }
+                pi += 1;
+            }
+            if m.live
+                && m.vsq_pos == cand_pos
+                && !m.can_wb
+                && (m.link_head != PSQ_IDX_NONE || has_park)
+            {
                 best_found = true;
                 best_pos = cand_pos;
                 best_id = m.vsq_id;
@@ -2607,21 +2625,56 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         if let Some(rs) = self.pending_replay_search.try_consume() {
             let mut victim_mi = VSQ_SZ;
             let mut p = self.psq_resv_ptr[rs.tid];
-            while p > rs.waiting_vsq_pos {
+            while p > rs.waiting_vsq_pos + 1 {
                 let cand_pos = p - 1;
                 let mi = rs.tid * pt + ((cand_pos as usize) % pt);
                 let m = self.uop_meta[mi];
-                if m.live && m.vsq_pos == cand_pos && !m.can_wb && m.link_head != PSQ_IDX_NONE {
+                let mut has_park = false;
+                let mut pi = 0usize;
+                while pi < PSQ_SZ {
+                    let pe = self.entries[pi];
+                    if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == cand_pos {
+                        has_park = true;
+                        break;
+                    }
+                    pi += 1;
+                }
+                if m.live
+                    && m.vsq_pos == cand_pos
+                    && !m.can_wb
+                    && (m.link_head != PSQ_IDX_NONE || has_park)
+                {
                     victim_mi = mi;
                     break;
                 }
                 p -= 1;
             }
-            let target_pos = if victim_mi < VSQ_SZ {
+            let mut target_pos = if victim_mi < VSQ_SZ {
                 self.uop_meta[victim_mi].vsq_pos
             } else {
                 rs.waiting_vsq_pos
             };
+            // Retreat floor (PSQ §3.1): retreat stops at
+            // psq_cmt_ptr; a draining entry (canWB with an
+            // outstanding beat) sits below the floor and is
+            // excluded by construction. Floor form here:
+            // one past the youngest draining position.
+            let mut floor_pos = 0u64;
+            let mut oi = 0usize;
+            while oi < PSQ_SZ {
+                let ob = self.outstanding_beats[oi];
+                if ob.valid && ob.tid == rs.tid && ob.vsq_pos + 1 > floor_pos {
+                    floor_pos = ob.vsq_pos + 1;
+                }
+                oi += 1;
+            }
+            assert!(
+                rs.waiting_vsq_pos + 1 >= floor_pos,
+                "PSQ::replay_search window assert: W below psq_cmt_ptr floor"
+            );
+            if target_pos < floor_pos {
+                target_pos = floor_pos;
+            }
             // Retreat psq_resv_ptr & debit eorn for canceled uops in [target_pos, old_resv_ptr).
             let old_resv = self.psq_resv_ptr[rs.tid];
             let mut debit = 0usize;
@@ -2629,7 +2682,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             while cur_p < old_resv {
                 let mi = rs.tid * pt + ((cur_p as usize) % pt);
                 let m = self.uop_meta[mi];
-                if m.live && m.vsq_pos == cur_p && !m.can_wb {
+                // Window cancel (PSQ §3.1): every
+                // non-draining granted entry in the retreat
+                // range cancels, canWB included; draining
+                // entries are below the floor above.
+                if m.live && m.vsq_pos == cur_p {
                     let rem = m.ns_ls_elem_resv as usize;
                     debit += rem;
                     // Free all PSQ entries in chain.
@@ -2644,12 +2701,24 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         node = nxt;
                         hops += 1;
                     }
+                    // Data-only park in range frees its slot
+                    // only; no credit moves for the park.
+                    let mut pi = 0usize;
+                    while pi < PSQ_SZ {
+                        let pe = self.entries[pi];
+                        if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == cur_p {
+                            self.entries[pi].allocated = false;
+                            free_mask = lq_support::pure::mask_set(free_mask, pi);
+                        }
+                        pi += 1;
+                    }
                     self.free_credits += rem;
                     self.outstanding_credits[rs.tid] -= rem;
                     self.uop_meta[mi].ns_ls_elem_resv = 0;
                     self.uop_meta[mi].link_head = PSQ_IDX_NONE;
                     self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
                     self.uop_meta[mi].sta_done = false;
+                    self.uop_meta[mi].can_wb = false;
                     self.uop_meta[mi].addr_arrived_cnt = 0;
                     self.uop_meta[mi].replay_freed = true;
                 }

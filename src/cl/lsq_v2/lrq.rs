@@ -434,15 +434,21 @@ pub struct LrqFreeEdgeItem {
 
 pub const LRQ_FREE_EDGE_ITEM_EMPTY: LrqFreeEdgeItem = LrqFreeEdgeItem { tid: 0, lq_pos: 0 };
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct LrqFreeEdgeOut {
     pub len: usize,
-    pub items: [LrqFreeEdgeItem; 16],
+    pub items: [LrqFreeEdgeItem; 128],
+}
+
+impl Default for LrqFreeEdgeOut {
+    fn default() -> Self {
+        LRQ_FREE_EDGE_OUT_EMPTY
+    }
 }
 
 pub const LRQ_FREE_EDGE_OUT_EMPTY: LrqFreeEdgeOut = LrqFreeEdgeOut {
     len: 0,
-    items: [LRQ_FREE_EDGE_ITEM_EMPTY; 16],
+    items: [LRQ_FREE_EDGE_ITEM_EMPTY; 128],
 };
 
 #[cl_component]
@@ -699,6 +705,39 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
     pub fn write_resolved_addr(&mut self, req: LrqWriteAddrReq) {
         assert!(req.len <= LOAD_PORTS, "LRQ::write_resolved_addr len exceeds LOAD_PORTS");
         self.pending_waddr.set(req);
+    }
+
+        /// LRQ residency query (DEV2-S4): true while any entry
+    /// for `(tid, lq_pos)` is allocated, echo-held entries
+    /// included. Parent squash delivers the vacuous
+    /// `lq_free_edge` only when this reads false.
+    #[callee]
+    pub fn resident(&self, req: (usize, u64)) -> bool {
+        let (tid, lq_pos) = req;
+        let mut i = 0;
+        while i < LRQ_SZ {
+            let e = self.entries[i];
+            if e.allocated && e.uop.tid == tid && e.uop.lq_pos == lq_pos {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Any-resident query for the TLBI sync condition
+    /// (Block §6.7): true while the tid holds any LRQ entry.
+    #[callee]
+    pub fn any_resident(&self, tid: usize) -> bool {
+        let mut i = 0;
+        while i < LRQ_SZ {
+            let e = self.entries[i];
+            if e.allocated && e.uop.tid == tid {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     #[callee]
@@ -976,7 +1015,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             kills: [LRQ_KILL_ITEM_EMPTY; 32],
         };
         let mut freed_lqs_len = 0usize;
-        let mut freed_lqs = [LRQ_FREE_EDGE_ITEM_EMPTY; 16];
+        let mut freed_lqs = [LRQ_FREE_EDGE_ITEM_EMPTY; 128];
 
         let sq_opt = self.pending_squash.try_consume();
         if let Some(sq) = sq_opt {
@@ -1062,7 +1101,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 let lq_pos = e.uop.lq_pos;
                 self.entries[e_i].allocated = false;
                 free_mask = lq_support::pure::mask_set(free_mask, e_i);
-                if freed_lqs_len < 16 {
+                if freed_lqs_len < 128 {
                     freed_lqs[freed_lqs_len] = LrqFreeEdgeItem { tid, lq_pos };
                     freed_lqs_len += 1;
                 }
@@ -1093,7 +1132,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                                 let lq_pos = e.uop.lq_pos;
                                 self.entries[it.lrq_idx].allocated = false;
                                 free_mask = lq_support::pure::mask_set(free_mask, it.lrq_idx);
-                                if freed_lqs_len < 16 {
+                                if freed_lqs_len < 128 {
                                     freed_lqs[freed_lqs_len] = LrqFreeEdgeItem { tid, lq_pos };
                                     freed_lqs_len += 1;
                                 }
@@ -1146,7 +1185,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                     }
                     d += 1;
                 }
-                if !dup && fe_out.len < 16 {
+                if !dup && fe_out.len < 128 {
                     fe_out.items[fe_out.len] = cand;
                     fe_out.len += 1;
                 }
@@ -1154,7 +1193,20 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             f_i += 1;
         }
         if fe_out.len > 0 {
-            self.staged_free_edge = fe_out;
+            // Merge behind an unsent staged batch, never
+            // overwrite it (DEV2-S4 echo hold: a lost edge
+            // wedges the VLQ hole).
+            let mut f_i = 0;
+            while f_i < fe_out.len {
+                assert!(
+                    self.staged_free_edge.len < 128,
+                    "LRQ free-edge staged overflow: edge would be lost"
+                );
+                let at = self.staged_free_edge.len;
+                self.staged_free_edge.items[at] = fe_out.items[f_i];
+                self.staged_free_edge.len += 1;
+                f_i += 1;
+            }
         }
         if kill_out.len > 0 {
             self.staged_kill = kill_out;

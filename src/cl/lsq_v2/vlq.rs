@@ -185,7 +185,7 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     pub cancel_dropped_marks: ProbeState<[u64; NT]>,
 
     #[pending]
-    pending_enq: Pending<VlqEnqAllocReq>,
+    pending_enq: PendingBatch<VlqEnqAllocReq, 4>,
     #[pending]
     pending_mark: PendingBatch<VlqMarkCommittedReq, 4>,
     #[pending]
@@ -284,7 +284,13 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
             i += 1;
         }
         if req.len > 0 {
-            self.pending_enq.set(req);
+            // Per-tid routing (DEV2-S4): one enq call per
+            // tid in a cycle; the batch holds every tid.
+            assert!(
+                !self.pending_enq.is_full(),
+                "VLQ::enq_alloc batch overflow: per-tid enq would be lost"
+            );
+            self.pending_enq.push(req);
         }
         resp
     }
@@ -483,6 +489,18 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                 "VLQ::pop_by_retire_pos watermark moved backward"
             );
             if r.retire_pos > old_wm {
+                // DEV2-S4 retire-jump / retire-past-enqueue
+                // asserts (VLQ §3.5 item 1): one call spans
+                // at most the partition depth, and the
+                // watermark names an enqueued position.
+                assert!(
+                    r.retire_pos - old_wm <= pt as i64,
+                    "VLQ::pop_by_retire_pos retire jump past partition depth"
+                );
+                assert!(
+                    r.retire_pos < self.enq_ptr[tid] as i64,
+                    "VLQ::pop_by_retire_pos retire past enqueue pointer"
+                );
                 let mut p = (old_wm + 1) as u64;
                 let end = r.retire_pos as u64;
                 while p <= end {
@@ -551,22 +569,32 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
 
         // Step 4b: Apply dst_initialised_set, release_amo_hold, commit_gated, and lq_free_edge
         // (lq_free_edge applied AFTER Step 2 scan so it is visible from the NEXT pass, VLQ §3.3).
+        // Setter guards (DEV2-S4, VLQ §1.1): allocated and
+        // in-window; a cancel hole (allocated clear) drops
+        // the setter. The free edge below is the exception:
+        // it releases the cancel hole itself.
         for d in self.pending_dst_init.drain() {
             if d.pos >= self.deq_ptr[d.tid] && d.pos < self.enq_ptr[d.tid] {
                 let idx = d.tid * pt + ((d.pos as usize) % pt);
-                self.entries[idx].dst_initialised = true;
+                if self.entries[idx].allocated {
+                    self.entries[idx].dst_initialised = true;
+                }
             }
         }
         for a in self.pending_amo_rel.drain() {
             if a.pos >= self.deq_ptr[a.tid] && a.pos < self.enq_ptr[a.tid] {
                 let idx = a.tid * pt + ((a.pos as usize) % pt);
-                self.entries[idx].amo_hold = false;
+                if self.entries[idx].allocated {
+                    self.entries[idx].amo_hold = false;
+                }
             }
         }
         for g in self.pending_commit_gated.drain() {
             if g.pos >= self.deq_ptr[g.tid] && g.pos < self.enq_ptr[g.tid] {
                 let idx = g.tid * pt + ((g.pos as usize) % pt);
-                self.entries[idx].commit_gated = g.gated;
+                if self.entries[idx].allocated {
+                    self.entries[idx].commit_gated = g.gated;
+                }
             }
         }
         for fe in self.pending_free_edge.drain() {
@@ -579,8 +607,9 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
             self.recovering[rec.tid] = rec.recovering;
         }
 
-        // Step 5: Apply pending_enq_alloc (VLQ §3.1).
-        if let Some(enq) = self.pending_enq.try_consume() {
+        // Step 5: Apply pending_enq_alloc (VLQ §3.1), one
+        // batch per tid (DEV2-S4 per-tid routing).
+        for enq in self.pending_enq.drain() {
             let tid = enq.tid;
             let mut i = 0;
             while i < enq.len {
