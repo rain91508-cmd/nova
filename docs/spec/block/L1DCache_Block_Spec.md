@@ -97,11 +97,11 @@ The LSQ sets `excl` for a noncacheable exclusive read. The system monitor suppli
 
 ### 1.5 LSQ input `lsq_dcache_store_pa_req`
 
-`(space, tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl)`
+`(space, tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl, amo_op)`
 
 The PSQ supplies stores in program order after the store issue gates permit them.
 The address is physical. The field `barrier` marks a store with release order. The field `order` is the per-hart order position. The field `tid` is the hart identity. The order position identifies an operation across the load and store streams.
-The field `excl` selects a system monitor operation.
+The field `excl` selects an exclusive store (cacheable coherent SC or NC system-monitor SC). The 4-bit field `amo_op` (`0 = none`) selects a ROB-head coherent atomic RMW at the coherence serialization point. Older overlapping Sbuffer bytes drain or merge before an atomic or exclusive transaction.
 
 ### 1.6 LSQ output `lsq_dcache_load_resp`
 
@@ -118,9 +118,9 @@ The LSQ reissues a live retry after the old echo returns. The LSQ discards the e
 
 ### 1.7 LSQ output `lsq_dcache_store_resp`
 
-`(tid, idx, is_frag1, fault, exok)`
+`(tid, idx, is_frag1, fault, exok, amo_old_data)`
 
-Each accepted store has one response. Section §3.2 defines the completion event.
+Each accepted store has one response. Section §3.2 defines the completion event. For an atomic request (`amo_op != 0`), `amo_old_data` carries the 64-bit pre-update value from the coherence serialization point.
 A store response does not certify that all prior writes reached PL2.
 
 ### 1.8 PL2 output `l1d_pl2_load_req`
@@ -393,7 +393,7 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before returning PL2 miss bytes to the LSQ, L1DCache checks the line address against the pending departure notice queue and CacheCtrl release queue. A matching miss response holds delivery until that older departure notice reaches LSQ acceptance plus one cycle for RAR mark visibility. Departure drain never waits on demand sinks.
+Before returning PL2 miss bytes to the LSQ, L1DCache checks the line address against pending departure notices and CacheCtrl release events. If a matching departure stood queued during the demand, L1DCache holds the response until LSQ acceptance plus one cycle. It then returns `retry = 1` with no usable data (§1.6). The LSQ then reissues with a fresh RAR check after the mark is visible. Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.
 
 L1DCache passes through the PL2 fault and exclusive verdict. It never converts a fault into a hit.

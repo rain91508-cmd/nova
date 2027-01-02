@@ -415,10 +415,14 @@ backpressure alone is not a progress proof. Prove bounded progress across
 ROB, PRF, VLQ/VSQ, PSQ, MB and checkpoints without assuming larger capacities.
 An individual transport completion or MB slot recycle does not publish a
 partial architectural data register as ready, or lose repair metadata.
-Commit enforces a chunk-atomic commit gate on segment loads: `field_idx == 0`
-retires only when all `nf + 1` fields of the chunk are `can_commit` and
-fault-free, deferring interrupts across the chunk retirement so the
-committed prefix is always a whole chunk boundary.
+Commit enforces a chunk-atomic commit gate on segment loads with two exits at
+`field_idx == 0` head: clean retirement of all `nf + 1` fault-free `can_commit`
+fields (deferring interrupts and younger violations until `field_idx == nf`,
+and updating `committed_vec_vstart = max(incoming_vstart, next_chunk_elem)` at
+`field_idx == nf`), or definitive chunk trap at `field_idx == 0` head after
+prefix repair. For ordered device loads (`nf >= 0`), Commit and the LSQ share
+a qualified non-speculative element commitment (`ord_dev_granted`) after
+pre-validating all participating fields of the element fault-free.
 
 Reuse the qualified MergeBuffer instruction-fault record for precise fault
 element, truncated VL, alias-old and repair disposition. Keep the instruction
@@ -459,9 +463,12 @@ restarts at PC so retired chunks execute as below-VSTART no-ops (MergeBuffer §3
 protecting legal RVV source/destination overlap without preserving old source
 registers. Every restarted execution allocates one contiguous ROB run (`rob_idx
 == base + uop_idx`, closing R2) with its own fresh `fs_idx` (closing R3). A
-1-bit `vec_retry_ordered[tid]` flag executes the restarted vector load ordered
-at ROB head (`C_SO`) until `is_last_uop` commits, preventing livelock under
-repeated violations. Vector stores never take RAR or RAW squashes and rely on
+1-bit `vec_retry_ordered[tid]` flag routes the restarted vector load through
+the element-major `state_ord_seq[tid]` cursor across the head chunk (exempt
+from per-uop `C_SO` so field 1 never deadlocks on field 0, while later chunks
+wait), clearing on `is_last_uop` commit, trap, or older squash. On Regime B
+squash, `state_w46_pending[tid].release_rob_idx` clamps to `squash_tail_rob_idx`
+so unborn cancelled streaming siblings never strand W46. Vector stores never take RAR or RAW squashes and rely on
 chunk-indivisible authorization (Parent §3.9) plus architectural VSTART.
 
 The detailed segment, transport, restart, repair and progress contracts

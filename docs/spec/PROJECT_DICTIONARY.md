@@ -232,7 +232,8 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `chunk-atomic commit` | noun | The Commit rule that retires `field_idx == 0` of a segment load chunk only when all `nf + 1` fields are `can_commit` and fault-free (Block §3.5(a) #4). |
 | `vec_retry_ordered` | noun | The per-thread 1-bit flag that runs a restarted vector load ordered at ROB head (`C_SO`) until `is_last_uop` commits (Block §3.5(a) #4, LoadUnit §3.3 #1). |
 | `detached_free_cursor` | noun | The PSQ cursor that drains any remaining tail of a replay-freed chain exceeding `PsqCleanNodesPerCycle` nodes (PSQ §2, §3.1). |
-| `fill_throttle_s2` | noun | The 1-bit MergeBuffer signal that caps s2 vector launches to `LoadPorts - 1` when all three s3 lanes hold vector hits and a policy fill is owed (MergeBuffer §3.1 #2, LoadUnit §3.1a #4). |
+| `fill_throttle_s2` | noun | The 1-bit MergeBuffer signal that caps s1/C1 vector admission to `LoadPorts - 1` when all three s3 lanes hold vector hits and a policy fill is owed (MergeBuffer §3.1 #2, LoadUnit §3.1a #4). |
+| `is_fence_wait` | noun | The 1-bit LRQ entry flag selecting `¬state_fence_hold[tid].valid` as the `C_ST` wake predicate for a fence-parked load (LRQ §2, §3.2). |
 
 ## Frontend terms
 

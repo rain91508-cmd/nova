@@ -181,7 +181,7 @@ A Nacked cflow replays in the LRQ with `C_RAR`. It wakes on `available[bank] > 0
 - **Querying:** a query scanned at `Q` (its presentation cycle) sees `R` if and only if `Q ≥ C`. The scan reads this cycle's release mask (§3.4). A query sees `E` if and only if `Q ≥ N + 1`.
 - **Same-cycle query vs. allocation (`Q = N`):** a younger load registered at `N` is invisible to a query at `N`. Two arms close this window for same-thread, same-line-key pairs:
   - **Parked arm:** if the querying load's PA read is not accepted at `N`, it parks and re-queries every park cycle (§3.4), seeing `E` from `N + 1`.
-  - **Non-parked arm:** if the querying load's PA read is accepted at `N`, both reads issue at s2 in cycle `N`. Both read the same cycle-`N` L1DCache line view (L1DCache I9/P4), so no inversion occurs.
+  - **Non-parked arm:** paired C1 continuations and independent s2 reads that observe the same L1DCache line view cannot invert. A line can depart between an older load's s2 query and its PL2 miss return. L1DCache §3.5 then returns `retry = 1` after LSQ acceptance plus one cycle. The older load re-queries RAR against the marked younger entry.
 
 ## 5. Simplifications and Explicitly Out of Scope
 
