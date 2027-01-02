@@ -207,7 +207,6 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | stale arrival | noun | An arrival for a slot's earlier occupant, identified by a mismatched entry identity. |
 | strict | adjective | Describing a load that waits for all older stores' addresses, not only a predicted producer. |
 | stub | noun | A testbench surface that emits synthetic instructions or uops in place of an absent producer, conforming to the frozen payload that the real producer will carry. |
-| store continuation | noun | The parent register and frontend regeneration form for a split vector store whose suffix a squash boundary killed. The register holds the template, expansion context, and first regenerated ordinal for one thread. Segment capture rounds that ordinal down to the chunk start (Parent §3.9). |
 | suffix truncate | noun | A drop of all entries of one owner from a range start to the end of the queue |
 | tail element | noun | An element at or after the vector length. |
 | tail policy | noun | The rule that selects the policy value for tail elements: undisturbed (previous register value) for either `vta` value. |
@@ -230,6 +229,8 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `c3_status_sink` | noun | The per-lane LoadUnit register that unconditionally captures L1DCache C3 status even when s2 stalls on RAR denial or forwarding overflow (LoadUnit §2). |
 | `disposition_return` | noun | The fused W3 return bus carrying both `revoke` (`is_revoke = True`) and `disposition_done` (`is_revoke = False`) over one `LoadPorts`-wide decoder set (RAW §1.1, RAR §1.1). |
 | `PsqCleanNodesPerCycle` | noun | The per-cycle physical PSQ cflow-node cleanup cap for redirect clean and window cancel walks, default `free_width` (Block §2.3, PSQ §3.1, §3.7). |
+| `chunk-atomic commit` | noun | The Commit rule that retires `field_idx == 0` of a segment load chunk only when all `nf + 1` fields are `can_commit` and fault-free (Block §3.5(a) #4). |
+| `vec_retry_ordered` | noun | The per-thread 1-bit flag that runs a restarted vector load ordered at ROB head (`C_SO`) until `is_last_uop` commits (Block §3.5(a) #4, LoadUnit §3.3 #1). |
 
 ## Frontend terms
 

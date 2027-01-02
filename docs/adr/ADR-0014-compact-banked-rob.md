@@ -83,7 +83,7 @@ Price all shared state separately: immutable BB origins and exact successor
 metadata (including terminal owner); overflow base records (address,
 valid/ownership, references and reservations); LSQ row sidecar including
 expiry and wrap shadow; independent queue age and physical cursors;
-generation/attempt state and queues; fault, vector fault/continuation and
+generation/attempt state and queues; fault, vector fault and
 serialized records; per-class FIPs; WB buffers and upstream reservations;
 checkpoint table, head windows, and read/write/arbiter circuitry.
 Re-derive vector storage from configured widths: the LSQ-10 95-bit fault
@@ -243,8 +243,9 @@ on successor BB allocation or use a predicted target as a resolved target.
 If not taken, use exact fall-through.
 At an actual instruction boundary inclusive replay starts at the original
 instruction PC and exclusive replay uses its exact successor (including
-16/32-bit length). A boundary inside a split instruction uses the qualified
-suffix continuation below, not a scalar PC increment. Empty ROB commit PC
+16/32-bit length). An interior vector load violation snaps to the chunk
+boundary (`max_age(rob_head, rob_idx - uop_idx)`, inclusive) and restarts
+from PC under architectural VSTART below; no suffix continuation exists. Empty ROB commit PC
 and interrupt EPC reflect the precise architectural boundary. Protect BB rows and both
 types of PC-base record against recycle until buffered head windows,
 lookup replies, branch resolves, training companions, trace stamps and
@@ -414,6 +415,10 @@ backpressure alone is not a progress proof. Prove bounded progress across
 ROB, PRF, VLQ/VSQ, PSQ, MB and checkpoints without assuming larger capacities.
 An individual transport completion or MB slot recycle does not publish a
 partial architectural data register as ready, or lose repair metadata.
+Commit enforces a chunk-atomic commit gate on segment loads: `field_idx == 0`
+retires only when all `nf + 1` fields of the chunk are `can_commit` and
+fault-free, deferring interrupts across the chunk retirement so the
+committed prefix is always a whole chunk boundary.
 
 Reuse the qualified MergeBuffer instruction-fault record for precise fault
 element, truncated VL, alias-old and repair disposition. Keep the instruction
@@ -438,21 +443,26 @@ through speculative redirects; do not confuse retry with trap resume.
 Reconcile current first-active wording, restart units, segment hold,
 grant/cancel, and W46 homes with these rules; verify against golden Sail.
 
-**Split-instruction replay.** The per-uop squash boundary and preserved
-older result of ADR-0011 remain. For RAR flush-after or RAW inclusive nuke
-inside a split instruction, use a qualified dynamic-instruction continuation
-(from the original template and expansion context, next missing ordinal,
-surviving mappings and fault owner). Regenerate only the killed suffix with
-fresh qualified slot identities, re-run Rename consistently, repair the
-sibling join across killed positions/wrap, and cancel stale trace work.
-Neither PC+length (skips missing siblings) nor ordinary complete re-expansion
-(duplicates the surviving prefix) is sufficient. One original architectural
-retirement or trap disposition, independent of uop retirement. Retain the
-continuation/owner even if older siblings already retired; price the
-non-dense state. This is a correctness dependency, not a new dense ROB
-field or architectural VSTART write. The latest orphan-sibling ring-key
-fix corrects contiguous key encoding at wrap; it does not prove suffix
-continuation on a real redirect.
+**Split-instruction recovery (supersedes continuation, closes audit R1–R3).**
+Split-instruction suffix continuation (`state_continuation`, `state_store_continuation`,
+W51/W52, and functional template retention) is eliminated. Scalar loads retain
+ADR-0011 `rar_flush_after` (`include_inst = False`). Any RAR or RAW violation
+inside a multi-uop vector load snaps the squash boundary to
+`max_age(rob_head, rob_idx - uop_idx)` with `include_inst = True`, killing all
+unretired uops of the instruction so every killed slot drains cleanly out of
+the forward-only ROB (closing R1 with zero spare ROB credits, including `C = 8`).
+When no prefix chunk has retired (Regime A), Fetch restarts at PC with original
+architectural VSTART unchanged. When earlier chunks have retired (Regime B),
+Commit latches `vstart = committed_vec_vstart[tid]` (exact chunk boundary,
+guaranteed for segment loads by the chunk-atomic commit gate above) and Fetch
+restarts at PC so retired chunks execute as below-VSTART no-ops (MergeBuffer §3.5),
+protecting legal RVV source/destination overlap without preserving old source
+registers. Every restarted execution allocates one contiguous ROB run (`rob_idx
+== base + uop_idx`, closing R2) with its own fresh `fs_idx` (closing R3). A
+1-bit `vec_retry_ordered[tid]` flag executes the restarted vector load ordered
+at ROB head (`C_SO`) until `is_last_uop` commits, preventing livelock under
+repeated violations. Vector stores never take RAR or RAW squashes and rely on
+chunk-indivisible authorization (Parent §3.9) plus architectural VSTART.
 
 The detailed segment, transport, restart, repair and progress contracts
 and all LSQ restatement corrections are owned by the LSQ spec owner (LSQ-11,
@@ -539,7 +549,7 @@ stages preserve IPC. Measure pressure with one and multiple threads.
 Keep full original PC, sequence, word, execution status, memory classification,
 uop ordinal and duplicate CSR/fflags data as Ratchet ProbeVal or observation
 only when no remaining hardware reader exists. Functional identity in LSQ,
-transport ordinal and qualified continuation/fault owner, type, length,
+transport ordinal and qualified fault owner, type, length,
 mapping and real flags remain. Explicit Commit retirement
 observation records report reconstructed functional PC, register/CSR effects,
 trap/interrupt, successful FOF and partial-vector outcomes including absence
@@ -576,7 +586,7 @@ ruled streaming expansion 2026-12-31. LSQ-11 tracks vector trap/FOF/alias
 conformance and must incorporate the second-round chunk-major and
 chunk-group rules above. The LSQ spec owner owns the operative updates;
 ROB-1 owns the compact layout, frontier and retirement interfaces,
-continuation integration, NOPs, RAS, and independent observation.
+chunk-boundary restart integration, NOPs, RAS, and independent observation.
 Current LSQ formulas, field-major and segment-hold wording, stale
 watermark/zero-mark clauses, grant/cancel, W46 and width census are
 explicit dependent-site obligations, not changed by this ADR. Resolve
