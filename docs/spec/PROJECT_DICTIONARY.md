@@ -226,6 +226,10 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | willRevoke mask | noun | The same-cycle P0 exclusion of entries that this cycle's `revoke` call names, whose registrations are thereby declared void. |
 | wrap-aware | adjective | Comparing extended indices so the order stays correct across ring wraps. |
 | zero-participation | adjective | Describing a uop whose participation set is empty. |
+| `winner_pin` | noun | The per-lane pin bit that holds a single verified s3 forwarding hit entry stable through its s4 data read (PSQ §2, §3.3). |
+| `c3_status_sink` | noun | The per-lane LoadUnit register that unconditionally captures L1DCache C3 status even when s2 stalls on RAR denial or forwarding overflow (LoadUnit §2). |
+| `disposition_return` | noun | The fused W3 return bus carrying both `revoke` (`is_revoke = True`) and `disposition_done` (`is_revoke = False`) over one `LoadPorts`-wide decoder set (RAW §1.1, RAR §1.1). |
+| `PsqCleanNodesPerCycle` | noun | The per-cycle physical PSQ cflow-node cleanup cap for redirect clean and window cancel walks, default `free_width` (Block §2.3, PSQ §3.1, §3.7). |
 
 ## Frontend terms
 

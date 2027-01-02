@@ -665,6 +665,7 @@ The queue depth is a throughput value. Sustained departures above one in each cy
 
 On a local replacement PL2 also waits for each required L1 withdrawal.
 A D-cache departure supplies its own release event. An absent D-cache copy creates no synthetic external event for local replacement.
+CacheCtrl exposes the pending release-queue line addresses to L1DCache fill publication. A refill matching a queued departure holds publication until LSQ accepts that older release event plus one cycle (L1DCache §3.4).
 
 ## 6. Uncached transactions
 

@@ -388,6 +388,8 @@ The fill writes the physical tag to all replicas under one grant. The valid bit 
 
 A suppressed fill releases its slot without publication. No unmodified victim leaves because of a suppressed selection.
 
+Before tag publication, a refill compares its line address against pending entries in the departure notice queue and CacheCtrl release queue. A matching refill holds publication until that older departure notice reaches LSQ acceptance plus one cycle for RAR mark visibility. Departure drain never waits on demand sinks.
+
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
