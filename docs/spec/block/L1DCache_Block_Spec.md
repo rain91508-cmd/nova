@@ -393,6 +393,7 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
+Before returning PL2 miss bytes to the LSQ, L1DCache checks the line address against the pending departure notice queue and CacheCtrl release queue. A matching miss response holds delivery until that older departure notice reaches LSQ acceptance plus one cycle for RAR mark visibility. Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.
 
 L1DCache passes through the PL2 fault and exclusive verdict. It never converts a fault into a hit.
