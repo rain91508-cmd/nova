@@ -422,17 +422,19 @@ Commit enforces a chunk-atomic commit gate on segment loads with two exits at
 fields (deferring interrupts and younger violations until `field_idx == nf`,
 and updating `committed_vec_vstart = max(incoming_vstart, next_chunk_elem)` at
 `field_idx == nf`), or definitive chunk trap at `field_idx == 0` head after
-prefix repair. For ordered device loads (`nf >= 0`), Commit and the LSQ share a persistent
+prefix repair. For ordered device loads and restarted unsequenced device vector loads
+(`retry_mode = 1`, `nf >= 0`), Commit and the LSQ share a persistent
 element-level commitment phase (`state_ord_seq[tid].dev_phase == ELEM_COMMITTED`)
 plus 1-bit `chunk_dev_committed` after pre-validating all participating fields of
 element `e` fault-free. This is
 a narrow exception to the general head-authorize rule above:
 once the first element enters `ELEM_COMMITTED`, `chunk_dev_committed` defers
 asynchronous interrupts, TLBI, and inclusive replays across the irreversible prefix
-until Commit accepts the final-field retirement (cursor end stops issue only;
-nonfinal chunks advance `committed_vec_vstart` and re-qualify the next chunk head
-at that handshake) or takes a synchronous pre-validation trap at element `e`
-(with `vstart = e` and elements `0..e-1` preserved in `dest_vec_reg`). Fields
+until Commit accepts the final-field retirement (including positive-index FOF
+truncation retirement at `vl_new = e`; cursor end stops issue only, and nonfinal
+chunks advance `committed_vec_vstart` and re-qualify the next chunk head at that
+handshake) or takes a synchronous pre-validation trap at element `e` (with
+`vstart = e` and elements `0..e-1` preserved in `dest_vec_reg`). Fields
 `0..nf` reuse the latched PA pair without re-translation or paired C1, and the
 transient LRQ grant rebinds per field while overriding both `head_gated` and
 `C_SO`.
