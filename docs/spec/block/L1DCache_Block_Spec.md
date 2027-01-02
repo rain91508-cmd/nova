@@ -151,9 +151,9 @@ PL2 accepts the selected bytes as one write. It returns no store response for th
 
 ### 1.11 PL2 input `l1d_pl2_store_resp`
 
-`(tid, idx, is_frag1, fault, exok)`
+`(tid, idx, is_frag1, fault, exok, amo_old_data)`
 
-PL2 returns one result for each ordered store or maintenance transfer on §1.10.
+PL2 returns one result for each ordered store, coherent atomic, or maintenance transfer on §1.10. For an atomic request (`amo_op != 0`), `amo_old_data` holds the 64-bit pre-update value from PL2.
 
 ### 1.12 PL2 input `pl2_refill_push`
 
@@ -259,6 +259,8 @@ The pipeline records the predicted way, verified way, sector mask and hazards fo
 The status pipeline is independent of load and store results.
 The load result pool has `ResponseBufferDepth` entries. Each lane can reserve one entry per cycle.
 A reservation covers the demand through a bank retry, a PL2 access and output backpressure.
+Each live cacheable miss reservation stores its 6-bit `set_idx` (`paddr[11:6]`) and a 1-bit `dep_seen` flag.
+Every LSQ acceptance on `evict_notify` (§1.15) compares its 6-bit set index against live pool entries and sets `dep_seen` on a match.
 Store results have independent storage. No status waits for space in either result path.
 
 ### 2.6 Control storage
@@ -329,13 +331,15 @@ The LSQ checks dependencies and order before use. A fully forwarded load still c
 
 ### 3.2 Store acceptance
 
-A cacheable data store requires space for its response and an eligible entry in §3.9.
+An ordinary cacheable data store (`amo_op == 0`, `excl == 0`) requires space for its response and an eligible entry in §3.9.
 Acceptance absorbs the bytes and completes the store locally with zero fault.
 The first response opportunity is the next cycle. Absorption writes no data RAM.
 
-An NC or IO data store bypasses the Sbuffer and arrays. It waits for all older Sbuffer entries to drain.
-L1DCache sends the ordered operation once. Its response comes from §3.5.
-An exclusive operation uses the ordered path only after the LSQ permits it.
+An NC, IO, exclusive (`excl == 1`), or atomic (`amo_op != 0`) store bypasses local Sbuffer completion.
+It waits for older conflicting Sbuffer entries to drain, and an NC or IO store waits for all older Sbuffer entries to drain.
+L1DCache sends the ordered operation once on §1.10. Its response comes from §3.5.
+A cacheable exclusive store checks hart reservation exclusion before commit and returns `exok = 0` without a write if broken.
+An exclusive or atomic operation uses the ordered path only after the LSQ permits it.
 Cache block operations follow §3.6.
 
 ### 3.3 VA prologue and PA continuation
@@ -393,7 +397,10 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before returning PL2 miss bytes to the LSQ, L1DCache checks the line address against pending departure notices and CacheCtrl release events. If a matching departure stood queued during the demand, L1DCache holds the response until LSQ acceptance plus one cycle. It then returns `retry = 1` with no usable data (§1.6). The LSQ then reissues with a fresh RAR check after the mark is visible. Departure drain never waits on demand sinks.
+Before L1DCache returns PL2 miss bytes to the LSQ, it checks `dep_seen` (§2.5) and compares `set_idx` against pending departure notices and CacheCtrl release entries.
+If `dep_seen` is set or a pending entry matches, L1DCache holds the response until that notice reaches LSQ acceptance plus one cycle.
+It then returns `retry = 1` with no usable data (§1.6). The LSQ reissues with a fresh RAR check after the mark is visible.
+Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.
 
 L1DCache passes through the PL2 fault and exclusive verdict. It never converts a fault into a hit.

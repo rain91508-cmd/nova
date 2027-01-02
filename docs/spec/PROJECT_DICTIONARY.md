@@ -232,8 +232,16 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `chunk-atomic commit` | noun | The Commit rule that retires `field_idx == 0` of a segment load chunk only when all `nf + 1` fields are `can_commit` and fault-free (Block §3.5(a) #4). |
 | `vec_retry_ordered` | noun | The per-thread 1-bit flag that runs a restarted vector load ordered at ROB head (`C_SO`) until `is_last_uop` commits (Block §3.5(a) #4, LoadUnit §3.3 #1). |
 | `detached_free_cursor` | noun | The PSQ cursor that drains any remaining tail of a replay-freed chain exceeding `PsqCleanNodesPerCycle` nodes (PSQ §2, §3.1). |
-| `fill_throttle_s2` | noun | The 1-bit MergeBuffer signal that caps s1/C1 vector admission to `LoadPorts - 1` when all three s3 lanes hold vector hits and a policy fill is owed (MergeBuffer §3.1 #2, LoadUnit §3.1a #4). |
-| `is_fence_wait` | noun | The 1-bit LRQ entry flag selecting `¬state_fence_hold[tid].valid` as the `C_ST` wake predicate for a fence-parked load (LRQ §2, §3.2). |
+| `s4_write_throttle_c1` | noun | The 1-bit MergeBuffer signal that caps C1 vector admission to `LoadPorts - 1` when all three s3 lanes hold vector hits and a policy fill or delayed PL2 miss is pending (MergeBuffer §3.1 #2, LoadUnit §3.1a #4). |
+| `C_SMF_SNAP` | noun | The folded LRQ cause encoding (value 12) for snapshot-form `C_SMF` entries waking on `resp_frontier` (LRQ §0, §3.2). |
+| `C_ST_FENCE` | noun | The folded LRQ cause encoding (value 13) for fence-parked loads waking on `¬state_fence_hold[tid].valid ∨ is_not_before(state_fence_hold[tid].vsq_id, block_ref)` (LRQ §0, §3.2). |
+| `retry_mode` | noun | The 1-bit mode flag in `state_ord_seq[tid]` that runs a restarted multi-uop vector load in element-field order across any vector mode (LoadUnit §2, §3.1a #5). |
+| `ELEM_COMMITTED` | noun | The persistent element-level commitment phase in `state_ord_seq[tid].dev_phase` held from pre-validation pass through field `nf` terminal fate on ordered device loads (LoadUnit §2, §3.1a #5). |
+| `ord_store_active` | noun | The per-thread 1-bit qualification `state_ord_store_seq.valid ∧ (owner_tid == tid)` distributed from the core-wide ordered store sequencer (StoreUnit §2, §3.5a, LoadUnit §3.3 #1). |
+| `drain_deny_cnt` | noun | The 3-bit saturating PSQ counter tracking consecutive bank-read denials of drain by s4 forwarding to trigger one-cycle `drain_reserve_bank` fairness (PSQ §2, §3.3). |
+| `atomic_head_ready` | noun | The unified PSQ drain eligibility term authorizing a ROB-head coherent AMO, coherent SC, or NC SC to issue once on `dcache_store_pa_req` (PSQ §3.5). |
+| `dep_seen` | noun | The 1-bit flag per L1DCache `ResponseBuffer` entry set when an accepted `evict_notify` matches the entry's 6-bit `set_idx` during an outstanding PL2 miss (L1DCache §2.5, §3.5). |
+| `amo_old_data` | noun | The 64-bit pre-update atomic result returned from the PL2 coherence serialization point on `l1d_pl2_store_resp` and `lsq_dcache_store_resp` (L1DCache §1.7, §1.11, PL2 §1.2). |
 
 ## Frontend terms
 
