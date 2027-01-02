@@ -53,7 +53,7 @@ fn config_tiers_and_derived_widths() {
     assert_eq!(p1.lq_idx_w(), 7);
     assert_eq!(p1.lq_id_w(), 9);
     assert_eq!(p1.req_tag_w(), 9);
-    assert_eq!(p1.tlb_hint_w(), 7);
+    assert_eq!(p1.tlb_hint_w(), 6);
 
     // Block §2.4a legal multi-thread parity tiers: N in {1, 2, 4} (N=8 needs PSQCredits >= 128).
     let p2 = LsqV2Config::parity(2);
@@ -63,7 +63,12 @@ fn config_tiers_and_derived_widths() {
     assert_eq!(p2.vsq_id_w(), 8);
     assert_eq!(p2.lq_id_w(), 8);
 
-    let p4 = LsqV2Config::parity(4);
+    // Default parity(4) violates LRQ(60<64), MB(16<32), CQ(32<36); scaled parity(4) passes.
+    assert!(LsqV2Config::parity(4).validate().is_err());
+    let mut p4 = LsqV2Config::parity(4);
+    p4.lrq_size = 64;
+    p4.merge_buffer_size = 32;
+    p4.completion_queue_entries = 64;
     assert!(p4.validate().is_ok());
 }
 
@@ -86,9 +91,9 @@ fn config_sweep_rejects_invalid_configurations() {
     bad_orb.orb_size = 4;
     assert!(bad_orb.validate().is_err());
 
-    // Non-divisible by free_width.
+    // Zero free_width rejected (LSQ-56 removed divisibility rule for banked RAW/RAR).
     let mut bad_fw = LsqV2Config::parity(1);
-    bad_fw.lrq_size = 122;
+    bad_fw.free_width = 0;
     assert!(bad_fw.validate().is_err());
 
     // MergeBufferSize < uopNum_max (8).
@@ -123,7 +128,7 @@ fn config_sweep_rejects_invalid_configurations() {
             PARITY_LRQ_SIZE,
             PARITY_PSQ_SIZE
         ),
-        (24, 12, 24, 16, 96, 56, 120, 64)
+        (24, 12, 24, 16, 96, 56, 60, 64)
     );
 }
 
@@ -659,4 +664,115 @@ fn paddr_cam_same_cycle_double_write_panics() {
         });
     })]);
     sim.tick();
+}
+
+
+// ============================================================================
+// 5. DEV3-S1 tests (config.rs, types.rs, lq_support.rs vs 2eafc5e)
+// ============================================================================
+
+#[test]
+fn dev3_s1_config_params_and_block26_constraints() {
+    use nova::cl::lsq_v2::config::{
+        ALLOC_GEN_W, COMPLETION_QUEUE_ENTRIES, DTLB_TRACKER_ENTRIES, FAULT_RECORD_ENTRIES,
+        FORWARD_HASH_BITS, FORWARD_SELECT_WIDTH, LFST_BANKS, LFST_BANK_PORTS, MAX_DEP_RETRIES,
+        MAX_DRAIN_DENIALS, MERGE_BUFFER_WALK_CHUNK, NSQ_WALK_CHUNK, PSQ_BANKS,
+        PSQ_CLEAN_NODES_PER_CYCLE, PSQ_DATA_READ_PORTS_PER_BANK, PSQ_WALK_CHUNK, RAR_BANKS,
+        RAR_BANK_PORTS, RAW_BANKS, RAW_BANK_PORTS, RAW_SETTLE_GROUP_DEPTH, SLOW_WALK_CHANNELS,
+        SSIT_BANKS, SSIT_BANK_PORTS, STORE_SET_WALK_CHUNK, UOP_NUM_MAX, VLQ_WALK_CHUNK,
+        VSQ_WALK_CHUNK,
+    };
+    assert_eq!(UOP_NUM_MAX, 64);
+    assert_eq!(PARITY_LRQ_SIZE, 60);
+    assert_eq!((PSQ_BANKS, PSQ_DATA_READ_PORTS_PER_BANK), (2, 2));
+    assert_eq!((RAW_BANKS, RAW_BANK_PORTS, RAW_SETTLE_GROUP_DEPTH), (4, 2, 8));
+    assert_eq!((RAR_BANKS, RAR_BANK_PORTS), (4, 2));
+    assert_eq!((SSIT_BANKS, SSIT_BANK_PORTS, LFST_BANKS, LFST_BANK_PORTS), (4, 4, 4, 4));
+    assert_eq!(
+        (
+            PSQ_WALK_CHUNK,
+            PSQ_CLEAN_NODES_PER_CYCLE,
+            VSQ_WALK_CHUNK,
+            VLQ_WALK_CHUNK,
+            NSQ_WALK_CHUNK,
+            MERGE_BUFFER_WALK_CHUNK,
+            STORE_SET_WALK_CHUNK,
+        ),
+        (16, 4, 16, 16, 16, 16, 16)
+    );
+    assert_eq!((FORWARD_HASH_BITS, FORWARD_SELECT_WIDTH), (10, 8));
+    assert_eq!(
+        (
+            FAULT_RECORD_ENTRIES,
+            COMPLETION_QUEUE_ENTRIES,
+            DTLB_TRACKER_ENTRIES,
+            SLOW_WALK_CHANNELS,
+            MAX_DRAIN_DENIALS,
+            MAX_DEP_RETRIES,
+            ALLOC_GEN_W,
+        ),
+        (32, 32, 16, 1, 4, 4, 4)
+    );
+
+    // Non-power-of-two CompletionQueueEntries rejected (LSQ-91/92).
+    let mut bad_cq = LsqV2Config::parity(1);
+    bad_cq.completion_queue_entries = 36;
+    assert!(bad_cq.validate().is_err());
+
+    // RawSettleGroupDepth < P0Slots + 4 rejected (LSQ-73).
+    let mut bad_sg = LsqV2Config::parity(1);
+    bad_sg.raw_settle_group_depth = 7;
+    assert!(bad_sg.validate().is_err());
+
+    // PsqBanks not dividing PSQSize rejected.
+    let mut bad_pb = LsqV2Config::parity(1);
+    bad_pb.psq_banks = 3;
+    assert!(bad_pb.validate().is_err());
+
+    // Walk chunk below floor rejected.
+    let mut bad_wc = LsqV2Config::parity(1);
+    bad_wc.psq_walk_chunk = 2;
+    assert!(bad_wc.validate().is_err());
+}
+
+#[test]
+#[should_panic(expected = "4 KB page-aligned")]
+fn dev3_s1_pma_rejects_unaligned_region() {
+    let _ = PmaTable::from_slice(&[PmaRegion {
+        valid: true,
+        base: 0x1040,
+        size: 0x1000,
+        is_device_region: true,
+        cacheable: false,
+    }]);
+}
+
+#[test]
+fn dev3_s1_freelist_non_divisible_bank_and_partial_drain_mask() {
+    let mut fl14 = nova::cl::lsq_v2::lq_support::FreeListState::<14>::initialized();
+    assert_eq!(sup_pure::fl_free_count(&fl14), 14);
+    sup_pure::fl_commit_step(&mut fl14, 3, ENTRY_MASK_EMPTY, 3);
+    sup_pure::fl_commit_step(&mut fl14, 3, ENTRY_MASK_EMPTY, 3);
+    let mut fm = ENTRY_MASK_EMPTY;
+    for i in 0..6 {
+        fm = sup_pure::mask_set(fm, i);
+    }
+    let drained0 = sup_pure::fl_commit_step_ex(&mut fl14, 0, fm, 3);
+    assert!(sup_pure::mask_is_empty(drained0), "FL-2: no same-cycle drain");
+    let drained1 = sup_pure::fl_commit_step_ex(&mut fl14, 0, ENTRY_MASK_EMPTY, 3);
+    assert_eq!(sup_pure::mask_count(drained1), 4);
+    let drained2 = sup_pure::fl_commit_step_ex(&mut fl14, 0, ENTRY_MASK_EMPTY, 3);
+    assert_eq!(sup_pure::mask_count(drained2), 2);
+    assert!(sup_pure::mask_get(drained2, 4) && sup_pure::mask_get(drained2, 5));
+
+    let fl3 = nova::cl::lsq_v2::lq_support::FreeListState::<3>::initialized();
+    assert_eq!(sup_pure::fl_free_count(&fl3), 3);
+}
+
+#[test]
+#[should_panic(expected = "newborn")]
+fn dev3_s1_freelist_rejects_same_cycle_newborn_free() {
+    let mut fl = nova::cl::lsq_v2::lq_support::FreeListState::<8>::initialized();
+    let fm = sup_pure::mask_set(ENTRY_MASK_EMPTY, 0);
+    sup_pure::fl_commit_step(&mut fl, 1, fm, 3);
 }

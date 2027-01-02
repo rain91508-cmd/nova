@@ -8,7 +8,6 @@
 //!   `LqPAddrModuleCL`, `LqMaskModuleCL`) for per-block verification, FST
 //!   tracing, and schedule-seed invariance testing.
 
-use crate::cl::lsq_v2::config::FREE_WIDTH;
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
 /// 128-bit entry bitset supporting queue sizes up to 128 (`RAR <= 96`,
@@ -65,10 +64,7 @@ impl<const SIZE: usize> FreeListState<SIZE> {
     /// Construct-time initialized state (`0..SIZE` free, `boot = false`).
     pub fn initialized() -> Self {
         assert!(SIZE > 0 && SIZE <= 128, "FreeListState: SIZE must be in 1..=128");
-        assert!(
-            SIZE % FREE_WIDTH == 0,
-            "FreeListState: SIZE ({SIZE}) must divide evenly by FREE_WIDTH ({FREE_WIDTH})"
-        );
+
         let mut s = Self {
             list: [0; SIZE],
             head: 0,
@@ -280,12 +276,23 @@ pub mod pure {
         incoming_free: EntryMask,
         alloc_width: usize,
     ) {
+        let _ = fl_commit_step_ex(s, do_alloc_count, incoming_free, alloc_width);
+    }
+
+    /// Commit one cycle and return the `EntryMask` of drained slots (partial group legal, LSQ-56).
+    /// Rejects freeing a same-cycle newborn allocation (DEV2-S10).
+    pub fn fl_commit_step_ex<const SIZE: usize>(
+        s: &mut FreeListState<SIZE>,
+        do_alloc_count: usize,
+        incoming_free: EntryMask,
+        alloc_width: usize,
+    ) -> EntryMask {
         fl_ensure_init(s);
 
         // 1. Capture pre-commit count for pre-alloc registered window.
         s.reg_count = s.count;
 
-        // 2. Apply confirmed allocations.
+        // 2. Apply confirmed allocations and track newborn mask.
         assert!(
             do_alloc_count <= alloc_width,
             "FreeList: do_allocate count exceeds alloc_width"
@@ -294,6 +301,7 @@ pub mod pure {
             s.head + (do_alloc_count as u64) <= s.tail,
             "FreeList: allocation underflow"
         );
+        let mut newborn = ENTRY_MASK_EMPTY;
         let mut a = 0;
         while a < do_alloc_count {
             let slot = s.list[((s.head + a as u64) as usize) % SIZE];
@@ -302,6 +310,7 @@ pub mod pure {
                 "FreeList FL-1: double allocation of live slot"
             );
             s.allocated = mask_set(s.allocated, slot);
+            newborn = mask_set(newborn, slot);
             a += 1;
         }
         s.head += do_alloc_count as u64;
@@ -309,6 +318,7 @@ pub mod pure {
 
         // 3. Drain up to FREE_WIDTH previously pending free bits (ascending index, det=1).
         let mut drained = 0usize;
+        let mut drained_mask = ENTRY_MASK_EMPTY;
         let mut idx = 0usize;
         while idx < SIZE && drained < FREE_WIDTH {
             if mask_get(s.free_mask, idx) {
@@ -317,6 +327,7 @@ pub mod pure {
                 s.tail += 1;
                 s.count += 1;
                 s.free_mask = mask_clear(s.free_mask, idx);
+                drained_mask = mask_set(drained_mask, idx);
                 drained += 1;
             }
             idx += 1;
@@ -328,6 +339,10 @@ pub mod pure {
             while b < 128 {
                 if mask_get(incoming_free, b) {
                     assert!(b < SIZE, "FreeList free: index out of range");
+                    assert!(
+                        !mask_get(newborn, b),
+                        "FreeList FL-1: cannot free newborn slot in same cycle"
+                    );
                     assert!(
                         !mask_get(s.free_mask, b),
                         "FreeList FL-1: duplicate free while pending"
@@ -342,6 +357,7 @@ pub mod pure {
                 b += 1;
             }
         }
+        drained_mask
     }
 
     // ---- CAM match helpers (LQSupport §3.3) ----

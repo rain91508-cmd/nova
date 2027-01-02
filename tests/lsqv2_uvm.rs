@@ -12884,4 +12884,131 @@ mod dev2 {
         cov.sample_s8_clause("mergebuffer_3_4_vl_new_single_conversion").unwrap();
     }
 
+
+    // ========================================================================
+    // DEV3-S1 UVM tests: banked non-divisible FreeList scoreboard, config sweep,
+    // 4 KB PMA invariant, and prior_confirmed forwarding.
+    // ========================================================================
+
+    #[test]
+    fn dev3_s1_uvm_freelist_banked_scoreboard() {
+        use nova::cl::lsq_v2::config::FREE_WIDTH;
+        use nova::cl::lsq_v2::lq_support::{
+            pure as sup_pure, FreeListState, ENTRY_MASK_EMPTY,
+        };
+
+        // Spec-derived reference scoreboard over non-divisible banked depth 14 (RAW parity bank).
+        const DEPTH: usize = 14;
+        let mut dut = FreeListState::<DEPTH>::initialized();
+        let mut ref_live = [false; DEPTH];
+        let mut ref_pending = [false; DEPTH];
+        let mut ref_free_cnt = DEPTH;
+        let mut rng: u64 = 0x5EED_D351_CAFE_BABEu64;
+
+        let mut hit_partial_drain = false;
+        let mut hit_full_pool = false;
+        let mut hit_prior_confirmed = false;
+
+        for _cycle in 0..200 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let want_alloc = ((rng >> 32) as usize) % 4; // 0..=3
+            let mut granted = 0usize;
+            let mut newborn = [false; DEPTH];
+            for _ in 0..want_alloc {
+                if sup_pure::fl_can_allocate(&dut, 0, granted, false, 3) {
+                    let slot = sup_pure::fl_allocate_slot(&dut, 0, granted);
+                    assert!(!ref_live[slot] && !ref_pending[slot], "FL-1 violation on slot {slot}");
+                    if granted > 0 {
+                        hit_prior_confirmed = true;
+                    }
+                    newborn[slot] = true;
+                    granted += 1;
+                } else {
+                    hit_full_pool = true;
+                    break;
+                }
+            }
+
+            // Pick a subset of previously live (non-newborn) slots to free this cycle.
+            let mut incoming_free = ENTRY_MASK_EMPTY;
+            for s in 0..DEPTH {
+                if ref_live[s] && !newborn[s] {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    if ((rng >> 60) & 3) == 0 {
+                        incoming_free = sup_pure::mask_set(incoming_free, s);
+                    }
+                }
+            }
+
+            // Reference step: drain up to FREE_WIDTH existing pending bits in ascending order.
+            let mut exp_drained = ENTRY_MASK_EMPTY;
+            let mut drained_n = 0usize;
+            for s in 0..DEPTH {
+                if ref_pending[s] && drained_n < FREE_WIDTH {
+                    ref_pending[s] = false;
+                    exp_drained = sup_pure::mask_set(exp_drained, s);
+                    drained_n += 1;
+                    ref_free_cnt += 1;
+                }
+            }
+            if drained_n > 0 && drained_n < FREE_WIDTH {
+                hit_partial_drain = true;
+            }
+
+            let got_drained = sup_pure::fl_commit_step_ex(&mut dut, granted, incoming_free, 3);
+            assert_eq!(got_drained, exp_drained, "partial free-group drain mask mismatch");
+
+            // Update reference live/pending after commit.
+            for s in 0..DEPTH {
+                if newborn[s] {
+                    ref_live[s] = true;
+                    ref_free_cnt -= 1;
+                }
+                if sup_pure::mask_get(incoming_free, s) {
+                    ref_live[s] = false;
+                    ref_pending[s] = true;
+                }
+            }
+            assert_eq!(sup_pure::fl_free_count(&dut), ref_free_cnt);
+        }
+
+        assert!(hit_partial_drain, "coverage: partial drain group (< FREE_WIDTH)");
+        assert!(hit_full_pool, "coverage: full-pool backpressure");
+        assert!(hit_prior_confirmed, "coverage: prior_confirmed multi-alloc");
+    }
+
+    #[test]
+    fn dev3_s1_uvm_config_and_pma_sweep() {
+        use nova::cl::lsq_v2::config::LsqV2Config;
+        use nova::cl::lsq_v2::types::{PmaRegion, PmaTable};
+
+        // Legal baseline tiers.
+        assert!(LsqV2Config::minimal().validate().is_ok());
+        assert!(LsqV2Config::parity(1).validate().is_ok());
+        assert!(LsqV2Config::parity(2).validate().is_ok());
+
+        // Illegal bins: SMT floors, non-pow2 CQ, invalid banks, settle-group floor.
+        assert!(LsqV2Config::parity(4).validate().is_err());
+        let mut c = LsqV2Config::parity(1);
+        c.completion_queue_entries = 18;
+        assert!(c.validate().is_err());
+        let mut c = LsqV2Config::parity(1);
+        c.psq_banks = 3;
+        assert!(c.validate().is_err());
+        let mut c = LsqV2Config::parity(1);
+        c.raw_settle_group_depth = 7;
+        assert!(c.validate().is_err());
+
+        // Legal 4 KB-aligned platform PMA table.
+        let plat = PmaTable::platform();
+        assert!(plat.len == 4);
+        let custom = PmaTable::from_slice(&[PmaRegion {
+            valid: true,
+            base: 0x1000_0000,
+            size: 0x0001_0000,
+            is_device_region: true,
+            cacheable: false,
+        }]);
+        assert_eq!(custom.len, 1);
+    }
 }

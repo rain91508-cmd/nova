@@ -2,7 +2,7 @@
 //! `instr_fault_state` first-fault tracking, vacuous/vstart-resume completion,
 //! and `state_completion_q` arbitration (`docs/spec/block/LSQv2_MergeBuffer_SubBlock_Spec.md`).
 
-use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, UOP_NUM_MAX, VLENB, VLOAD_PORTS};
+use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, VLENB, VLOAD_PORTS};
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch, ProbeVal};
@@ -604,7 +604,7 @@ pub struct MergeBufferCL<
 
 impl<const MB_SZ: usize, const VLQ_SZ: usize, const NT: usize> MergeBufferCL<MB_SZ, VLQ_SZ, NT> {
     pub fn construct(rob_id_w: u32, lq_id_w: u32) -> Self {
-        assert!(MB_SZ >= UOP_NUM_MAX, "MergeBufferSize must be >= uopNum_max (8)");
+        assert!(MB_SZ >= 8 * NT, "MergeBufferSize must be >= 8 * NumEnabledThreads");
         Self::cl_new(rob_id_w, lq_id_w)
     }
 }

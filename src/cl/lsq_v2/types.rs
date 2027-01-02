@@ -103,6 +103,12 @@ impl PmaTable {
                 r.base,
                 r.size
             );
+            assert!(
+                (r.base & 0xFFF) == 0 && (r.size & 0xFFF) == 0,
+                "PmaTable: PMA region must be 4 KB page-aligned (base {:#x}, size {:#x})",
+                r.base,
+                r.size
+            );
             t.regions[i] = src[i];
             t.regions[i].valid = true;
             i += 1;

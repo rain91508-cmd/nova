@@ -346,11 +346,21 @@ pub struct VsqRecoveringReq {
     pub recovering: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct VsqGrantReq {
     pub tid: usize,
     pub len: usize,
     pub positions: [u64; UOP_NUM_MAX],
+}
+
+impl Default for VsqGrantReq {
+    fn default() -> Self {
+        Self {
+            tid: 0,
+            len: 0,
+            positions: [0; UOP_NUM_MAX],
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
