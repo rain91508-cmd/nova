@@ -410,7 +410,9 @@ writes or cover/repair transfers are accepted. Do not hold all segment
 slots until full instruction finality. Reserve admission resources for a
 complete chunk group (up to the supported field count, eight) and guarantee
 at least one group progresses under SMT and streaming. At parity a legal
-24-transport-uop segment load cannot all reside in a 16-slot MergeBuffer;
+multi-chunk segment load (bounded by `MaxDataUops = 8` data uops per chunk/LMUL
+group, distinct from `MaxIndexBeats = 64` index operand beats) cannot all reside
+in a 16-slot MergeBuffer;
 backpressure alone is not a progress proof. Prove bounded progress across
 ROB, PRF, VLQ/VSQ, PSQ, MB and checkpoints without assuming larger capacities.
 An individual transport completion or MB slot recycle does not publish a

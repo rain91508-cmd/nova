@@ -125,7 +125,7 @@ A store response does not certify that all prior writes reached PL2.
 
 ### 1.8 PL2 output `l1d_pl2_load_req`
 
-`R × (tid, order, idx, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
+`R × (tid, order, idx, is_split, is_frag1, cflow_hint, phys_addr, size, use_bank_map, bank_map, memory_type, excl, want_refill)`
 
 The ordinary port carries the physical demand and its original byte selection.
 For a paired load, the demand carries the `order` of the §1.1 prologue.
@@ -400,7 +400,7 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before L1DCache returns PL2 miss bytes to the LSQ, it snapshots two bounded pending counts. A 4-bit count (`0..8`) snapshots CacheCtrl's release queue and a 3-bit count (`0..4`) snapshots L1DCache's departure notice queue (eliminating 3-bit full/empty aliasing and covering upstream notices). L1DCache checks `dep_seen` (§2.5) and compares `set_idx` against pending entries within those counts. If a pending entry matches, L1DCache holds the response until LSQ acceptance of that notice plus one cycle. When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6). A 3-bit saturating `head_dep_retries` counter persists across retries of the oldest demand and resets on owner change or success. Once `head_dep_retries` reaches `MaxDepRetries` (default 4), L1DCache applies exact 44-bit line-address comparison to both pending entries and `snoop_inv` `dep_seen` updates for that demand.
+Before L1DCache returns PL2 miss bytes to the LSQ, it snapshots one 4-bit combined pending count (`0..12`): `evict_notify_count + release_queue_count`. That count decrements only on actual LSQ `snoop_inv` acceptance (never on internal `evict_notify` to `ReleaseQueue` transfer), so no upstream notice escapes during transfer. L1DCache checks `dep_seen` (§2.5) and compares `set_idx` against all pending entries within that count. If any matches, L1DCache holds the response until LSQ accepts that notice plus one cycle. When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6). A 3-bit saturating `head_dep_retries` counter persists across retries of the oldest demand and resets on owner change or success. Once `head_dep_retries` reaches `MaxDepRetries` (default 4), L1DCache applies exact 44-bit line-address comparison to both pending entries and `snoop_inv` `dep_seen` updates for that demand.
 The LSQ reissues with a fresh RAR check after the mark is visible.
 Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.
