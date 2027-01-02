@@ -2639,6 +2639,7 @@ fn run_breaker_scenario() -> Coverage {
         raw_full: false,
         dcache_load_pa_rdy: [true; LOAD_PORTS],
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
+        ..LrqStatusTick::empty()
     };
     // Fill all 24 LRQ entries in two generation batches; entry
     // rob 5 is the uncommitted IO/device victim.
@@ -13482,5 +13483,116 @@ mod dev2 {
         q1[0] = SsCheckReq { tid: 0, pc: ld_pc };
         sim.tick_parts(&mut [(id_b, &mut || br = chk_b.call(SsCheckBundleReq { len: 1, items: q1 }))]);
         assert!(br.resps[0].ssit_hit && br.resps[0].lfst_valid, "live LFST must exempt SSIT row from chunked sweep");
+    }
+
+
+    #[test]
+    fn dev3_s4_uvm_lrq60_ord_dev_grant_and_cdm_drop_on_ready_fall() {
+        use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM};
+        use nova::cl::lsq_v2::lrq::{
+            LoadQueueReplayCL, LrqBreakerOut, LrqFreeEdgeOut, LrqGenAllocReq, LrqGenAllocResp,
+            LrqGenItem, LrqKillCflowReq, LrqReissueOut, LrqResolvedAddr, LrqStatusTick,
+            LrqUopInfo, C_DM, C_SO, LRQ_GEN_ITEM_EMPTY, LRQ_REISSUE_OUT_EMPTY,
+            LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
+        };
+        use nova::cl::lsq_v2::types::MEM_TYPE_DEVICE_IO;
+        use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
+
+        #[cl_component]
+        struct LrqUvmSink {
+            #[state(default = [LRQ_REISSUE_OUT_EMPTY; 8])]
+            log: [LrqReissueOut; 8],
+            #[state(default = 0)]
+            cnt: usize,
+            #[pending]
+            p_r: PendingBatch<LrqReissueOut, 4>,
+            #[pending]
+            p_k: PendingBatch<LrqKillCflowReq<32>, 4>,
+            #[pending]
+            p_b: PendingBatch<LrqBreakerOut, 4>,
+            #[pending]
+            p_f: PendingBatch<LrqFreeEdgeOut, 4>,
+        }
+        #[cl_impl]
+        impl LrqUvmSink {
+            #[callee] pub fn r(&mut self, v: LrqReissueOut) { self.p_r.push(v); }
+            #[callee] pub fn k(&mut self, v: LrqKillCflowReq<32>) { self.p_k.push(v); }
+            #[callee] pub fn b(&mut self, v: LrqBreakerOut) { self.p_b.push(v); }
+            #[callee] pub fn f(&mut self, v: LrqFreeEdgeOut) { self.p_f.push(v); }
+            #[commit]
+            pub fn commit(&mut self) {
+                for v in self.p_r.drain() {
+                    if self.cnt < 8 {
+                        self.log[self.cnt] = v;
+                        self.cnt += 1;
+                    }
+                }
+                for _ in self.p_k.drain() {}
+                for _ in self.p_b.drain() {}
+                for _ in self.p_f.drain() {}
+            }
+        }
+
+        let mut sim = Sim::new();
+        let lrq = sim.add(LoadQueueReplayCL::<60, 1>::construct(9, 9));
+        let sink = sim.add(LrqUvmSink::cl_new());
+        {
+            let mut l = lrq.borrow_mut();
+            bind(&mut l.out_reissue, &sink, LrqUvmSink::r_ref());
+            bind(&mut l.out_kill_cflow, &sink, LrqUvmSink::k_ref());
+            bind(&mut l.out_breaker, &sink, LrqUvmSink::b_ref());
+            bind(&mut l.out_free_edge, &sink, LrqUvmSink::f_ref());
+        }
+
+        let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+        let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+        bind(&mut gen, &lrq, LoadQueueReplayCL::<60, 1>::generation_alloc_ref());
+        bind(&mut status, &lrq, LoadQueueReplayCL::<60, 1>::update_status_ref());
+        let id_gen = sim.declare_external(&gen);
+        let id_st = sim.declare_external(&status);
+        sim.elaborate().expect("elaborate LRQ60 UVM");
+
+        // Slot 0 (bank 0): uncommitted DEVICE_IO + C_SO (not at rob_head=1) -> blocked by BOTH C_SO and head_gated.
+        // Slot 1 (bank 1): C_DM -> preselected while ready=true, then ready falls before fire -> MUST drop!
+        let mut st = LrqStatusTick::empty();
+        st.rob_head = [1];
+        st.dcache_load_pa_rdy = [true; LOAD_PORTS];
+
+        let mut g_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+        g_items[0] = LrqGenItem {
+            valid: true, tid: 0, already_replay: true, cause: C_SO,
+            uop: LrqUopInfo { tid: 0, rob_idx: 5, lq_idx: 1, lq_pos: 1, sq_snap: 2, ..LRQ_UOP_INFO_EMPTY },
+            resolved_addr: LrqResolvedAddr { paddr_valid: true, line_paddr: 0x1000, ..LRQ_RESOLVED_ADDR_EMPTY },
+            memory_type: MEM_TYPE_DEVICE_IO,
+            ..LRQ_GEN_ITEM_EMPTY
+        };
+        g_items[1] = LrqGenItem {
+            valid: true, tid: 0, already_replay: true, cause: C_DM,
+            uop: LrqUopInfo { tid: 0, rob_idx: 6, lq_idx: 2, lq_pos: 2, sq_snap: 2, ..LRQ_UOP_INFO_EMPTY },
+            ..LRQ_GEN_ITEM_EMPTY
+        };
+        sim.tick_parts(&mut [
+            (id_st, &mut || status.call(st)),
+            (id_gen, &mut || assert_eq!(gen.call(LrqGenAllocReq { len: 2, items: g_items }).accepted_len, 2)),
+        ]);
+        sim.tick(); // commits gen_alloc (step 5)
+        // Preselects slot 1 (bank 1) under old status (ready=true), while queuing ready=false + ord_dev_grant for next cycle's fire recheck!
+        st.dcache_load_pa_rdy[1] = false;
+        st.ord_dev_grant_valid = [true];
+        st.ord_dev_lrq_idx = [0];
+        sim.tick_parts(&mut [(id_st, &mut || status.call(st))]);
+        assert!(lrq.borrow().state_reissue_candidate[1].valid);
+        assert!(!lrq.borrow().state_reissue_candidate[0].valid);
+
+        // Fire-recheck tick: C_DM candidate MUST drop on ready fall (not hold bank 1), while slot 0 preselects under ord_dev_grant!
+        sim.tick();
+        assert!(!lrq.borrow().state_reissue_candidate[1].valid, "C_DM candidate must drop on ready fall");
+        assert!(lrq.borrow().state_reissue_candidate[0].valid, "slot 0 must preselect under ord_dev_grant");
+        assert_eq!(sink.borrow().cnt, 0, "dropped C_DM must not fire");
+
+        // Next ticks: slot 0 (preselected under ord_dev_grant) fires and sink commits!
+        sim.tick();
+        sim.tick();
+        assert!(sink.borrow().cnt >= 1 && sink.borrow().log[0].items[0].valid && sink.borrow().log[0].items[0].lrq_idx == 0);
     }
 }

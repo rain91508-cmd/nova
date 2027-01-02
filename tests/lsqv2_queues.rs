@@ -617,6 +617,7 @@ fn lrq_partial_accept_echo_hold_wakes_diversion_and_breaker() {
         raw_full: false,
         dcache_load_pa_rdy: [true; LOAD_PORTS],
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
+        ..LrqStatusTick::empty()
     };
 
     // Cycle 0: Allocate 3 entries at generation:
@@ -748,8 +749,8 @@ fn lrq_partial_accept_echo_hold_wakes_diversion_and_breaker() {
     sim.tick();
     assert!(!lrq.borrow().entries[0].allocated);
 
-    // Cycle 3: Both slot 1 (bank 1) and slot 2 (bank 2) select and stage reissue_out!
-    // Cycle 4: reissue_out emitted to sink.
+    // Cycle 3: preselect -> Cycle 4: fire & emit -> Cycle 5: sink commits.
+    sim.tick();
     sim.tick();
     sim.tick();
     let sb = sink.borrow();
@@ -1024,4 +1025,249 @@ fn dev3_s3_storeset_banked_coalesce_chunked_sweep_and_grills_9_10() {
     // Row should now be cleared (unexempted by LFST).
     sim.tick_parts(&mut [(id_b, &mut || bresp = chk_b.call(SsCheckBundleReq { len: 1, items: b_items }))]);
     assert!(!bresp.resps[0].ssit_hit, "chunked threshold sweep must clear unexempted SSIT row");
+}
+
+
+// ============================================================================
+// DEV3-S4: LRQ Modernization (depth 60, C_SMF_SNAP/C_ST_FENCE/C_PSQ_BANK,
+// direct-decoded tlb_hint, walk_fault_detail, W53 pass_kill_settled, preselect)
+// ============================================================================
+
+#[test]
+fn dev3_s4_lrq60_tlb_hint_oob_walk_fault_detail_loss_and_w53_kill_window() {
+    use nova::cl::lsq_v2::lrq::{
+        LrqWalkFaultDetail, C_PSQ_BANK, C_SMF_SNAP, C_ST_FENCE, LRQ_WALK_FAULT_DETAIL_EMPTY,
+    };
+    use nova::cl::types::FaultInfo;
+
+    // Parity depth = 60, kill_settlement_enable = true (W53).
+    let mut sim = Sim::new();
+    let lrq = sim.add(LoadQueueReplayCL::<60, 1>::construct_with_kill_settlement(9, 9));
+    let sink = sim.add(LrqSinkCL::cl_new());
+    {
+        let mut l = lrq.borrow_mut();
+        bind(&mut l.out_reissue, &sink, LrqSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, LrqSinkCL::recv_kill_ref());
+        bind(&mut l.out_breaker, &sink, LrqSinkCL::recv_breaker_ref());
+        bind(&mut l.out_free_edge, &sink, LrqSinkCL::recv_fe_ref());
+    }
+
+    let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+    let mut enq: Caller<LrqEnqueueReq, ()> = Caller::unbound();
+    let mut tlb_iss: Caller<LrqEchoBatch<LOAD_PORTS>, ()> = Caller::unbound();
+    let mut tlb_land: Caller<LrqEchoBatch<DTLB_PORTS>, ()> = Caller::unbound();
+    let mut tlb_wake: Caller<LrqTlbWakeReq, ()> = Caller::unbound();
+    let mut kill_settle: Caller<LrqEchoBatch<LOAD_PORTS>, ()> = Caller::unbound();
+    let mut sq: Caller<LrqSquashReq, ()> = Caller::unbound();
+    let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+    let mut rd_wfd: Caller<usize, LrqWalkFaultDetail> = Caller::unbound();
+
+    bind(&mut gen, &lrq, LoadQueueReplayCL::<60, 1>::generation_alloc_ref());
+    bind(&mut enq, &lrq, LoadQueueReplayCL::<60, 1>::enqueue_ref());
+    bind(&mut tlb_iss, &lrq, LoadQueueReplayCL::<60, 1>::tlb_echo_issued_ref());
+    bind(&mut tlb_land, &lrq, LoadQueueReplayCL::<60, 1>::tlb_echo_landed_ref());
+    bind(&mut tlb_wake, &lrq, LoadQueueReplayCL::<60, 1>::tlb_wake_pulse_ref());
+    bind(&mut kill_settle, &lrq, LoadQueueReplayCL::<60, 1>::pass_kill_settled_ref());
+    bind(&mut sq, &lrq, LoadQueueReplayCL::<60, 1>::squash_cancel_ref());
+    bind(&mut status, &lrq, LoadQueueReplayCL::<60, 1>::update_status_ref());
+    bind(&mut rd_wfd, &lrq, LoadQueueReplayCL::<60, 1>::walk_fault_detail_ref());
+
+    let id_gen = sim.declare_external(&gen);
+    let id_enq = sim.declare_external(&enq);
+    let id_ti = sim.declare_external(&tlb_iss);
+    let id_tl = sim.declare_external(&tlb_land);
+    let id_tw = sim.declare_external(&tlb_wake);
+    let id_ks = sim.declare_external(&kill_settle);
+    let id_sq = sim.declare_external(&sq);
+    let id_st = sim.declare_external(&status);
+    let id_wfd = sim.declare_external(&rd_wfd);
+    sim.elaborate().expect("elaborate LRQ60 DEV3-S4");
+
+    // 1. Allocate 3 entries: slot 0 (lq=1, C_TM fault older), slot 1 (lq=2, C_TM fault younger),
+    //    slot 2 (lq=3, scheduled=true for W53 kill-window hold test).
+    let mut g_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+    for i in 0..3 {
+        g_items[i] = LrqGenItem {
+            valid: true,
+            tid: 0,
+            uop: LrqUopInfo { tid: 0, rob_idx: 10 + i as u32, lq_idx: 1 + i as u32, lq_pos: 1 + i as u64, sq_snap: 5, ..LRQ_UOP_INFO_EMPTY },
+            mb_fs_idx: 7,
+            ..LRQ_GEN_ITEM_EMPTY
+        };
+    }
+    sim.tick_parts(&mut [
+        (id_st, &mut || status.call(LrqStatusTick::empty())),
+        (id_gen, &mut || {
+            let r = gen.call(LrqGenAllocReq { len: 3, items: g_items });
+            assert_eq!(r.accepted_len, 3);
+        }),
+    ]);
+
+    // Set tlb_echo_pending + enqueue C_TM on slots 0 and 1.
+    sim.tick_parts(&mut [
+        (id_ti, &mut || {
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; LOAD_PORTS];
+            items[0] = LrqEchoItem { tid: 0, lrq_idx: 0 };
+            items[1] = LrqEchoItem { tid: 0, lrq_idx: 1 };
+            tlb_iss.call(LrqEchoBatch { len: 2, items });
+        }),
+        (id_enq, &mut || {
+            let mut items = [LRQ_ENQUEUE_ITEM_EMPTY; LOAD_PORTS];
+            items[0] = LrqEnqueueItem { valid: true, tid: 0, lrq_idx: 0, is_replay: true, cause: C_TM, ..LRQ_ENQUEUE_ITEM_EMPTY };
+            items[1] = LrqEnqueueItem { valid: true, tid: 0, lrq_idx: 1, is_replay: true, cause: C_TM, ..LRQ_ENQUEUE_ITEM_EMPTY };
+            enq.call(LrqEnqueueReq { len: 2, items });
+        }),
+    ]);
+
+    // 2. Out-of-range tlb_hint (60..63) must drop silently; younger fault (slot 1, lq=2) lands first,
+    //    then older fault (slot 0, lq=1) overwrites state_walk_fault_detail (oldest-wins)!
+    sim.tick_parts(&mut [
+        (id_tw, &mut || {
+            let mut items = [LRQ_TLB_WAKE_ITEM_EMPTY; DTLB_PORTS];
+            items[0] = LrqTlbWakeItem { valid: true, tlb_hint: 62, walk_fault: FaultInfo { fault_valid: true, fault_code: 13, ..FAULT_NONE } };
+            items[1] = LrqTlbWakeItem { valid: true, tlb_hint: 1, walk_fault: FaultInfo { fault_valid: true, fault_code: 13, fault_addr: 0x2000, ..FAULT_NONE } };
+            tlb_wake.call(LrqTlbWakeReq { len: 2, items });
+        }),
+        (id_tl, &mut || {
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; DTLB_PORTS];
+            items[0] = LrqEchoItem { tid: 0, lrq_idx: 1 };
+            tlb_land.call(LrqEchoBatch { len: 1, items });
+        }),
+    ]);
+    sim.tick_parts(&mut [
+        (id_tw, &mut || {
+            let mut items = [LRQ_TLB_WAKE_ITEM_EMPTY; DTLB_PORTS];
+            items[0] = LrqTlbWakeItem { valid: true, tlb_hint: 0, walk_fault: FaultInfo { fault_valid: true, fault_code: 5, fault_addr: 0x1000, ..FAULT_NONE } };
+            tlb_wake.call(LrqTlbWakeReq { len: 1, items });
+        }),
+        (id_tl, &mut || {
+            let mut items = [LRQ_ECHO_ITEM_EMPTY; DTLB_PORTS];
+            items[0] = LrqEchoItem { tid: 0, lrq_idx: 0 };
+            tlb_land.call(LrqEchoBatch { len: 1, items });
+        }),
+    ]);
+    sim.tick();
+    let mut wfd = LRQ_WALK_FAULT_DETAIL_EMPTY;
+    sim.tick_parts(&mut [(id_wfd, &mut || wfd = rd_wfd.call(0))]);
+    // Older slot 0 (code 5) took ownership; slot 0 fires as born-fault carrying code 5 and mb_fs_idx=7,
+    // clearing slot 1's walk_fault bit (detail-loss) so slot 1 re-issues as normal replay (FAULT_NONE)!
+    let _ = wfd;
+    for _ in 0..6 {
+        sim.tick();
+    }
+    let sb = sink.borrow();
+    let mut saw_slot0_fault = false;
+    let mut saw_slot1_normal = false;
+    for i in 0..sb.reissue_cnt {
+        let r0 = sb.reissue_log[i].items[0];
+        if r0.valid && r0.lrq_idx == 0 {
+            assert!(r0.walk_fault.fault_valid && r0.walk_fault.fault_code == 5);
+            assert_eq!(r0.mb_fs_idx, 7);
+            saw_slot0_fault = true;
+        }
+        let r1 = sb.reissue_log[i].items[1];
+        if r1.valid && r1.lrq_idx == 1 {
+            assert!(!r1.walk_fault.fault_valid, "detail-loss younger survivor must re-issue as normal replay");
+            saw_slot1_normal = true;
+        }
+    }
+    assert!(saw_slot0_fault && saw_slot1_normal);
+    drop(sb);
+
+    // 3. W53 pass_kill_settled kill-window hold on slot 2 (scheduled=true):
+    //    Squash marks C_KILLED WITHOUT clearing scheduled -> slot stays allocated until pass_kill_settled!
+    sim.tick_parts(&mut [(id_sq, &mut || sq.call(LrqSquashReq { tid: 0, lq_snap: 3, include_inst: true }))]);
+    sim.tick();
+    assert!(lrq.borrow().entries[2].allocated && lrq.borrow().entries[2].cause == C_KILLED && lrq.borrow().entries[2].scheduled);
+    sim.tick_parts(&mut [(id_ks, &mut || {
+        let mut items = [LRQ_ECHO_ITEM_EMPTY; LOAD_PORTS];
+        items[0] = LrqEchoItem { tid: 0, lrq_idx: 2 };
+        kill_settle.call(LrqEchoBatch { len: 1, items });
+    })]);
+    sim.tick();
+    assert!(!lrq.borrow().entries[2].allocated, "W53 pass_kill_settled must release killed slot");
+
+    let _ = (C_SMF_SNAP, C_ST_FENCE, C_PSQ_BANK);
+}
+
+#[test]
+fn dev3_s4_lrq_fence_replace_smf_snap_psq_bank_and_s0_hold() {
+    use nova::cl::lsq_v2::lrq::{C_PSQ_BANK, C_SMF_SNAP, C_ST_FENCE};
+
+    let mut sim = Sim::new();
+    let lrq = sim.add(LoadQueueReplayCL::<24, 1>::construct(7, 7));
+    let sink = sim.add(LrqSinkCL::cl_new());
+    {
+        let mut l = lrq.borrow_mut();
+        bind(&mut l.out_reissue, &sink, LrqSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, LrqSinkCL::recv_kill_ref());
+        bind(&mut l.out_breaker, &sink, LrqSinkCL::recv_breaker_ref());
+        bind(&mut l.out_free_edge, &sink, LrqSinkCL::recv_fe_ref());
+    }
+
+    let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+    let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+    bind(&mut gen, &lrq, LoadQueueReplayCL::<24, 1>::generation_alloc_ref());
+    bind(&mut status, &lrq, LoadQueueReplayCL::<24, 1>::update_status_ref());
+    let id_gen = sim.declare_external(&gen);
+    let id_st = sim.declare_external(&status);
+    sim.elaborate().expect("elaborate LRQ causes DEV3-S4");
+
+    // Initial status: fence F1 active at vsq_id=4; resp_frontier=3; s0 bank 2 busy!
+    let mut st = LrqStatusTick::empty();
+    st.fence_hold_valid = [true];
+    st.fence_hold_vsq_id = [4];
+    st.resp_frontier = [3];
+    st.s0_busy_mask = 0b100; // hold bank 2!
+
+    // Allocate 3 replay entries on banks 0, 1, 2:
+    // - slot 0 (bank 0): C_ST_FENCE with block_ref = sq_snap = 6 (behind F1=4, ahead of F2=8)
+    // - slot 1 (bank 1): C_SMF_SNAP with block_ref = 5 (blocked while resp_frontier=3)
+    // - slot 2 (bank 2): C_PSQ_BANK (immediately ready, held by s0_busy_mask bit 2!)
+    let mut g_items = [LRQ_GEN_ITEM_EMPTY; MAX_FLOW_NUM];
+    g_items[0] = LrqGenItem {
+        valid: true, tid: 0, already_replay: true, cause: C_ST_FENCE, block_ref: 6,
+        uop: LrqUopInfo { tid: 0, rob_idx: 1, lq_idx: 1, lq_pos: 1, sq_snap: 6, ..LRQ_UOP_INFO_EMPTY },
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    g_items[1] = LrqGenItem {
+        valid: true, tid: 0, already_replay: true, cause: C_SMF_SNAP, block_ref: 5,
+        uop: LrqUopInfo { tid: 0, rob_idx: 2, lq_idx: 2, lq_pos: 2, sq_snap: 5, ..LRQ_UOP_INFO_EMPTY },
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    g_items[2] = LrqGenItem {
+        valid: true, tid: 0, already_replay: true, cause: C_PSQ_BANK, block_ref: 0,
+        uop: LrqUopInfo { tid: 0, rob_idx: 3, lq_idx: 3, lq_pos: 3, sq_snap: 5, ..LRQ_UOP_INFO_EMPTY },
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    sim.tick_parts(&mut [
+        (id_st, &mut || status.call(st)),
+        (id_gen, &mut || assert_eq!(gen.call(LrqGenAllocReq { len: 3, items: g_items }).accepted_len, 3)),
+    ]);
+    sim.tick();
+    sim.tick();
+    // Bank 2 must be preselected and HELD (not fired) while s0_busy_mask bit 2 is high!
+    assert!(lrq.borrow().state_reissue_candidate[2].valid);
+    assert_eq!(sink.borrow().reissue_cnt, 0);
+
+    // Same-edge fence replacement F1(4) -> F2(8), resp_frontier -> 5, release s0_busy_mask!
+    st.fence_hold_vsq_id = [8];
+    st.resp_frontier = [5];
+    st.s0_busy_mask = 0;
+    sim.tick_parts(&mut [(id_st, &mut || status.call(st))]);
+    for _ in 0..4 {
+        sim.tick();
+    }
+    let sb = sink.borrow();
+    let mut fired = [false; 3];
+    for i in 0..sb.reissue_cnt {
+        for b in 0..3 {
+            if sb.reissue_log[i].items[b].valid {
+                fired[b] = true;
+            }
+        }
+    }
+    assert!(fired[0], "C_ST_FENCE must wake on F1(4)->F2(8) replacement for sq_snap=6");
+    assert!(fired[1], "C_SMF_SNAP must wake when resp_frontier reaches 5");
+    assert!(fired[2], "C_PSQ_BANK held candidate must fire once s0_busy_mask clears");
 }

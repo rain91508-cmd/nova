@@ -3341,6 +3341,7 @@ impl<
                             already_replay: true,
                             mb_index: s3.mb_index,
                             mb_valid: s3.mb_valid,
+                            mb_fs_idx: crate::cl::lsq_v2::lrq::LRQ_FS_IDX_NONE,
                             cluster_id: s3.cluster_id,
                             iq_local_id: s3.iq_local_id,
                         },
@@ -3725,7 +3726,15 @@ impl<
             // The composed Parent boundary carries one
             // load-PA port; its ready is every bank's
             // C_DM ready (LRQ §1.2 port-ready form).
+            resp_frontier: [0; NT],
+            fence_hold_valid: [false; NT],
+            fence_hold_vsq_id: [0; NT],
+            ord_dev_grant_valid: [false; NT],
+            ord_dev_lrq_idx: [0; NT],
+            rar_bank_full: [false; crate::cl::lsq_v2::config::RAR_BANKS],
+            raw_bank_full: [false; crate::cl::lsq_v2::config::RAW_BANKS],
             dcache_load_pa_rdy: [self.ext_dcache_load_pa.rdy(); LOAD_PORTS],
+            s0_busy_mask: 0,
             stale_block_ref_mask: lrq_stale,
         }).is_some(), "DEV2-S3 exactly-once: c_lrq_status refused a payload (callee capacity below producer rate)");
         if rar_viol_out.valid {
@@ -3843,6 +3852,7 @@ impl<
                         already_replay: false,
                         mb_index: cand.mb_index,
                         mb_valid: cand.mb_valid,
+                        mb_fs_idx: crate::cl::lsq_v2::lrq::LRQ_FS_IDX_NONE,
                         cluster_id: cand.cluster_id,
                         iq_local_id: cand.iq_local_id,
                     };

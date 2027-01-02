@@ -1,20 +1,22 @@
 //! LSQv2_LoadQueueReplay (LRQ) — per-cflow load physical structure + banked retry scheduler
 //! (`docs/spec/block/LSQv2_LoadQueueReplay_SubBlock_Spec.md`).
 //!
-//! Global shared pool of `LRQ_SZ` entries with non-prealloc FreeList (`ALLOC_W = MAX_FLOW_NUM`),
-//! 11 cause codes (`C_FF`..`C_DONE`), banked selection (`bank = lrq_idx % LOAD_PORTS`),
-//! Stage-1 per-thread oldest by `lq_idx` + Stage-2 cross-thread work-conserving round-robin,
-//! echo holds (`echo_pending`, `tlb_echo_pending`), `C_DONE` complete-held, `C_KILLED` squash
-//! with `kill_cflow` & `lq_free_edge`, and §3.9 LRQ-full squash-breaker.
+//! Global shared pool of `LRQ_SZ` entries (parity default 60, minimal 24) with non-prealloc
+//! FreeList (`ALLOC_W = MAX_FLOW_NUM`), 15 cause codes (`C_FF`..`C_PSQ_BANK`), direct-decoded
+//! `tlb_hint` (no stored `tlb_hint_id`), 1-bit `walk_fault` + per-thread `state_walk_fault_detail`,
+//! `mb_link.fs_idx`, W53 `pass_kill_settled` kill-window hold, unified `eff_blocking`/`eff_head_gated`,
+//! and 2-cycle banked preselection (`state_reissue_candidate[LOAD_PORTS]`, `state_breaker_candidate`).
 
-use crate::cl::lsq_v2::config::{DTLB_PORTS, LOAD_PORTS, MAX_FLOW_NUM, VLENB};
+use crate::cl::lsq_v2::config::{
+    DTLB_PORTS, LOAD_PORTS, MAX_FLOW_NUM, RAR_BANKS, RAW_BANKS, VLENB,
+};
 use crate::cl::lsq_v2::lq_support::{self, EntryMask, FreeListState, ENTRY_MASK_EMPTY};
 use crate::cl::lsq_v2::store_set::MdpWakeupReq;
 use crate::cl::lsq_v2::types::{self, BankByteEntry, BANK_BYTE_EMPTY};
 use crate::cl::types::{FaultInfo, FAULT_NONE, MEM_TYPE_CACHEABLE};
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
 
-// ---- Cause codes (11 values, 4 bits, LRQ §0) ----
+// ---- Cause codes (15 values, 4 bits, LRQ §0) ----
 
 pub const C_FF: u8 = 0;
 pub const C_TM: u8 = 1;
@@ -27,11 +29,17 @@ pub const C_RAW: u8 = 7;
 pub const C_KILLED: u8 = 8;
 pub const C_DM: u8 = 9;
 pub const C_DONE: u8 = 10;
-
 pub const C_AQ: u8 = 11;
+/// Snapshot-SMF folded into 4-bit cause (LSQ-69/87, wakes on `is_not_before(resp_frontier, block_ref)`).
+pub const C_SMF_SNAP: u8 = 12;
+/// Fence-wait folded into 4-bit cause (LSQ-81/86/87, wakes on `!fence_hold.valid || is_not_before(fence_hold.vsq_id, block_ref)`).
+pub const C_ST_FENCE: u8 = 13;
+/// Immediate fair PSQ bank-read structural retry (`blocking = false`, Class-2 breaker exempt, LSQ-95).
+pub const C_PSQ_BANK: u8 = 14;
 
 pub const LRQ_IDX_REFUSED: u32 = u32::MAX;
 pub const LRQ_HINT_NONE: u32 = u32::MAX;
+pub const LRQ_FS_IDX_NONE: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LrqUopInfo {
@@ -42,6 +50,7 @@ pub struct LrqUopInfo {
     pub lq_pos: u64,
     pub sq_snap: u32,
     pub sre_id: u32,
+    /// Compatibility mirror for LoadUnit until DEV3-S7/S13 resolves PC from ROB; unread by LRQ.
     pub pc: u64,
     pub size: u8,
     pub is_signed: bool,
@@ -54,11 +63,6 @@ pub struct LrqUopInfo {
     pub load_execute: bool,
     pub is_frag1: bool,
     pub block_ref_is_strict: bool,
-    /// DEV2-S6 ordering marks carried on the entry so a
-    /// wake re-issue re-evaluates the full s2 gate
-    /// (LoadUnit section 3.3): aq_class / aq_ref /
-    /// ss_dep, plus the AMO pair identity and STD mark
-    /// for the C_ST wake (amo_std_done).
     pub aq_class: bool,
     pub aq_ref_valid: bool,
     pub aq_ref_lq_idx: u32,
@@ -122,6 +126,60 @@ impl Default for LrqResolvedAddr {
     }
 }
 
+/// Per-thread detailed walk-fault record (oldest-wins by `lq_idx`, ties by `lrq_idx`, LRQ §2/§3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LrqWalkFaultDetail {
+    pub valid: bool,
+    pub lrq_idx: usize,
+    pub lq_idx: u32,
+    pub fault_info: FaultInfo,
+}
+
+pub const LRQ_WALK_FAULT_DETAIL_EMPTY: LrqWalkFaultDetail = LrqWalkFaultDetail {
+    valid: false,
+    lrq_idx: 0,
+    lq_idx: 0,
+    fault_info: FAULT_NONE,
+};
+
+/// Identity-only banked preselection register (LRQ §2/§3.3, ~25 bits/bank).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LrqReissueCandidate {
+    pub valid: bool,
+    pub lrq_idx: usize,
+    pub tid: usize,
+    pub lq_idx: u32,
+    pub rob_idx: u32,
+}
+
+pub const LRQ_REISSUE_CANDIDATE_EMPTY: LrqReissueCandidate = LrqReissueCandidate {
+    valid: false,
+    lrq_idx: 0,
+    tid: 0,
+    lq_idx: 0,
+    rob_idx: 0,
+};
+
+/// Identity-only breaker preselection register (LRQ §2/§3.9, ~26 bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LrqBreakerCandidate {
+    pub valid: bool,
+    pub lrq_idx: usize,
+    pub tid: usize,
+    pub lq_idx: u32,
+    pub rob_idx: u32,
+    pub class: u8,
+}
+
+pub const LRQ_BREAKER_CANDIDATE_EMPTY: LrqBreakerCandidate = LrqBreakerCandidate {
+    valid: false,
+    lrq_idx: 0,
+    tid: 0,
+    lq_idx: 0,
+    rob_idx: 0,
+    class: 0,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LrqEntry {
     pub allocated: bool,
@@ -137,15 +195,16 @@ pub struct LrqEntry {
     pub memory_type: u8,
     pub mb_index: u16,
     pub mb_valid: bool,
+    /// MergeBuffer fault-record index carried on `mb_link` (LSQ-33, LRQ §2).
+    pub mb_fs_idx: u32,
     pub cause: u8,
     pub blocking: bool,
     pub block_ref: u32,
-    pub tlb_hint_id: u32,
-    pub walk_fault: FaultInfo,
+    /// 1-bit walk-fault marker (detail lives in per-thread `state_walk_fault_detail[tid]`, LSQ-87).
+    pub walk_fault: bool,
     pub echo_pending: bool,
     pub tlb_echo_pending: bool,
-    /// Selection visibility guard: set on any event flipping an entry toward
-    /// candidacy in this pass so step (4) skips it until next pass (LRQ §4).
+    /// Selection visibility guard: set on any step-(0)/(2) event flipping an entry toward candidacy.
     pub newly_ready_this_pass: bool,
 }
 
@@ -163,11 +222,11 @@ pub const LRQ_ENTRY_EMPTY: LrqEntry = LrqEntry {
     memory_type: MEM_TYPE_CACHEABLE,
     mb_index: 0,
     mb_valid: false,
+    mb_fs_idx: LRQ_FS_IDX_NONE,
     cause: C_FF,
     blocking: false,
     block_ref: 0,
-    tlb_hint_id: LRQ_HINT_NONE,
-    walk_fault: FAULT_NONE,
+    walk_fault: false,
     echo_pending: false,
     tlb_echo_pending: false,
     newly_ready_this_pass: false,
@@ -185,6 +244,7 @@ pub struct LrqGenItem {
     pub already_replay: bool,
     pub mb_index: u16,
     pub mb_valid: bool,
+    pub mb_fs_idx: u32,
     pub cluster_id: usize,
     pub iq_local_id: usize,
 }
@@ -200,6 +260,7 @@ pub const LRQ_GEN_ITEM_EMPTY: LrqGenItem = LrqGenItem {
     already_replay: false,
     mb_index: 0,
     mb_valid: false,
+    mb_fs_idx: LRQ_FS_IDX_NONE,
     cluster_id: 0,
     iq_local_id: 0,
 };
@@ -326,20 +387,55 @@ pub struct LrqStatusTick<const NT: usize = 1> {
     pub drain: [u32; NT],
     pub visibility: [u32; NT],
     pub data_ready: [u32; NT],
+    /// `resp_frontier` for `C_SMF_SNAP` wake (LSQ-69).
+    pub resp_frontier: [u32; NT],
     pub rob_head: [u32; NT],
     pub ld_wb_ptr: [u32; NT],
     pub sq_empty: [bool; NT],
+    /// Per-thread `state_fence_hold` for `C_ST_FENCE` wake (LSQ-81/86).
+    pub fence_hold_valid: [bool; NT],
+    pub fence_hold_vsq_id: [u32; NT],
+    /// Per-thread `ELEM_COMMITTED` ordered-device grant (LSQ-78/82).
+    pub ord_dev_grant_valid: [bool; NT],
+    pub ord_dev_lrq_idx: [usize; NT],
     pub rar_full: bool,
     pub raw_full: bool,
+    pub rar_bank_full: [bool; RAR_BANKS],
+    pub raw_bank_full: [bool; RAW_BANKS],
     pub dcache_load_pa_rdy: [bool; LOAD_PORTS],
+    /// Bitmask of LoadUnit s0 banks busy (s0 arbitration loss -> hold preselected candidate, LRQ §3.3).
+    pub s0_busy_mask: u8,
     /// Optional mask of entries whose VSQ `block_ref` failed liveness gate (`!allocated || marked`).
     pub stale_block_ref_mask: EntryMask,
 }
 
-/// Stale-target probe for the Parent status tick: the
-/// entry's wait target identity, from which the Parent
-/// computes `stale_block_ref_mask` (LRQ §3.2 liveness
-/// gate) against VSQ allocated/marked state.
+impl<const NT: usize> LrqStatusTick<NT> {
+    pub const fn empty() -> Self {
+        Self {
+            st_addr_ready: [0; NT],
+            drain: [0; NT],
+            visibility: [0; NT],
+            data_ready: [0; NT],
+            resp_frontier: [0; NT],
+            rob_head: [0; NT],
+            ld_wb_ptr: [0; NT],
+            sq_empty: [true; NT],
+            fence_hold_valid: [false; NT],
+            fence_hold_vsq_id: [0; NT],
+            ord_dev_grant_valid: [false; NT],
+            ord_dev_lrq_idx: [0; NT],
+            rar_full: false,
+            raw_full: false,
+            rar_bank_full: [false; RAR_BANKS],
+            raw_bank_full: [false; RAW_BANKS],
+            dcache_load_pa_rdy: [true; LOAD_PORTS],
+            s0_busy_mask: 0,
+            stale_block_ref_mask: ENTRY_MASK_EMPTY,
+        }
+    }
+}
+
+/// Stale-target probe for the Parent status tick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct LrqStaleTarget {
     pub allocated: bool,
@@ -361,6 +457,7 @@ pub struct LrqReissueItem {
     pub memory_type: u8,
     pub mb_index: u16,
     pub mb_valid: bool,
+    pub mb_fs_idx: u32,
     pub cluster_id: usize,
     pub iq_local_id: usize,
     pub walk_fault: FaultInfo,
@@ -379,6 +476,7 @@ pub const LRQ_REISSUE_ITEM_EMPTY: LrqReissueItem = LrqReissueItem {
     memory_type: MEM_TYPE_CACHEABLE,
     mb_index: 0,
     mb_valid: false,
+    mb_fs_idx: LRQ_FS_IDX_NONE,
     cluster_id: 0,
     iq_local_id: 0,
     walk_fault: FAULT_NONE,
@@ -484,6 +582,16 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     })]
     pub free_list: FreeListState<LRQ_SZ>,
 
+    // Per-thread walk-fault detail record (oldest-wins, LSQ-87, LRQ §2).
+    #[state(default = [LRQ_WALK_FAULT_DETAIL_EMPTY; NT])]
+    pub state_walk_fault_detail: [LrqWalkFaultDetail; NT],
+
+    // Banked preselection registers + breaker preselection register (LSQ-39, LRQ §2/§3.3/§3.9).
+    #[state(default = [LRQ_REISSUE_CANDIDATE_EMPTY; LOAD_PORTS])]
+    pub state_reissue_candidate: [LrqReissueCandidate; LOAD_PORTS],
+    #[state(default = LRQ_BREAKER_CANDIDATE_EMPTY)]
+    pub state_breaker_candidate: LrqBreakerCandidate,
+
     // Per-bank cross-thread RR state & breaker state (LRQ §2).
     #[state(default = [0; LOAD_PORTS])]
     pub rr_last_served: [usize; LOAD_PORTS],
@@ -498,18 +606,30 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     #[state(default = 0)]
     pub breaker_pending_lq_idx: u32,
 
+    /// Enables strict W53 `pass_kill_settled` kill-window hold (LSQ-45; default false until DEV3-S7).
+    #[state(default = false)]
+    pub kill_settlement_enable: bool,
+
     // Cached status frontiers from last status tick.
     #[state(default = LrqStatusTick {
         st_addr_ready: [0; NT],
         drain: [0; NT],
         visibility: [0; NT],
         data_ready: [0; NT],
+        resp_frontier: [0; NT],
         rob_head: [0; NT],
         ld_wb_ptr: [0; NT],
         sq_empty: [true; NT],
+        fence_hold_valid: [false; NT],
+        fence_hold_vsq_id: [0; NT],
+        ord_dev_grant_valid: [false; NT],
+        ord_dev_lrq_idx: [0; NT],
         rar_full: false,
         raw_full: false,
+        rar_bank_full: [false; RAR_BANKS],
+        raw_bank_full: [false; RAW_BANKS],
         dcache_load_pa_rdy: [true; LOAD_PORTS],
+        s0_busy_mask: 0,
         stale_block_ref_mask: ENTRY_MASK_EMPTY,
     })]
     pub last_status: LrqStatusTick<NT>,
@@ -538,15 +658,6 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     // Layer-1 buffered inputs.
     #[pending]
     pending_gen: Pending<LrqGenAllocReq>,
-    // Stalled-thread bitmap for §3.9 breaker detection, derived
-    // in `generation_alloc` from the refused tail: a thread is
-    // stalled when its generation is held by `free_count == 0`
-    // (§3.9). Detection and selection are the LRQ's (Parent
-    // §3.5); no status-tick input carries this, because
-    // `free_count` and the refusal are both LRQ-internal
-    // (§1.2 lists no such read). Layer-1 buffer only: consumed
-    // by the same pass's detection step, never latched, so a
-    // source that stops presenting cannot fire the breaker.
     #[pending]
     pending_gen_stalled: Pending<[bool; NT]>,
     #[pending]
@@ -561,6 +672,8 @@ pub struct LoadQueueReplayCL<const LRQ_SZ: usize = 24, const NT: usize = 1> {
     pending_tlb_iss: Pending<LrqEchoBatch<LOAD_PORTS>>,
     #[pending]
     pending_tlb_land: Pending<LrqEchoBatch<DTLB_PORTS>>,
+    #[pending]
+    pending_pass_kill_settled: Pending<LrqEchoBatch<LOAD_PORTS>>,
     #[pending]
     pending_tlb_wake: Pending<LrqTlbWakeReq>,
     #[pending]
@@ -595,6 +708,12 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         s.free_list = FreeListState::initialized();
         s
     }
+
+    pub fn construct_with_kill_settlement(lq_id_w: u32, vsq_id_w: u32) -> Self {
+        let mut s = Self::construct(lq_id_w, vsq_id_w);
+        s.kill_settlement_enable = true;
+        s
+    }
 }
 
 #[cl_impl]
@@ -618,9 +737,22 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         }
     }
 
+    fn is_walk_fault_gated(&self, e: LrqEntry, idx: usize) -> bool {
+        if !e.walk_fault {
+            return false;
+        }
+        let fd = self.state_walk_fault_detail[e.uop.tid];
+        !(fd.valid && fd.lrq_idx == idx)
+    }
+
+    fn is_ord_dev_granted(&self, tid: usize, idx: usize, st: LrqStatusTick<NT>) -> bool {
+        st.ord_dev_grant_valid[tid] && st.ord_dev_lrq_idx[tid] == idx
+    }
+
     fn eval_cause_blocking(&self, e: LrqEntry, st: LrqStatusTick<NT>, idx: usize) -> bool {
         let tid = e.uop.tid;
         let stale = lq_support::pure::mask_get(st.stale_block_ref_mask, idx);
+        let vsq_mask = 1u32.wrapping_shl(self.vsq_id_w).wrapping_sub(1);
         match e.cause {
             C_FF => {
                 if stale || st.sq_empty[tid] {
@@ -629,16 +761,13 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                     types::pure::is_before(st.data_ready[tid], e.block_ref, self.vsq_id_w)
                 }
             }
-            C_TM => e.blocking, // pulse-cleared only, never frontier-polled
+            C_TM => e.blocking, // direct-decoded pulse-cleared only
             C_MA => {
                 if (!e.uop.block_ref_is_strict && stale) || st.sq_empty[tid] {
                     false
                 } else {
-                    // Strict block_ref is the sq_snap
-                    // frontier bound (min-1 compare);
-                    // non-strict names a store entry.
                     let bound = if e.uop.block_ref_is_strict {
-                        e.block_ref.wrapping_sub(1) & ((1u32 << self.vsq_id_w) - 1)
+                        e.block_ref.wrapping_sub(1) & vsq_mask
                     } else {
                         e.block_ref
                     };
@@ -646,20 +775,20 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 }
             }
             C_ST => {
-                // AMO-DRAIN plus STD gate (LoadUnit
-                // section 3.3 #1): both must clear.
-                // Published drain is min-1 form, so the
-                // sq_snap frontier bound compares at
-                // sq_snap-1; sq_empty is the LRQ wake
-                // disjunct for the drain arm.
-                let bound = e.uop.sq_snap.wrapping_sub(1) & ((1u32 << self.vsq_id_w) - 1);
+                // AMO-DRAIN (`block_ref = sq_snap`) or ordered-store (`block_ref = ord_last_vsq_id + 1`).
+                // Exempt from liveness gate (frontier bound).
+                let ref_val = if e.block_ref != 0 { e.block_ref } else { e.uop.sq_snap };
+                let bound = ref_val.wrapping_sub(1) & vsq_mask;
                 (!st.sq_empty[tid] && types::pure::is_before(st.drain[tid], bound, self.vsq_id_w))
                     || (e.uop.is_amo_half && !e.uop.amo_std_done)
             }
+            C_ST_FENCE => {
+                // Cause-muxed fence wake (LSQ-81/86): wakes on `!fence_hold.valid || is_not_before(fence_hold.vsq_id, block_ref)`.
+                // Exempt from liveness gate; handles F1 -> F2 same-edge replacement.
+                st.fence_hold_valid[tid]
+                    && types::pure::is_before(st.fence_hold_vsq_id[tid], e.block_ref, self.vsq_id_w)
+            }
             C_AQ => {
-                // Wake when ld_wb_ptr passes the aq
-                // reference (LRQ section 3.2); block_ref is
-                // in LQIdW space, exempt from liveness.
                 let past = types::pure::age_key(e.block_ref.wrapping_add(1) as u64, self.lq_id_w);
                 types::pure::is_before(st.ld_wb_ptr[tid], past, self.lq_id_w)
             }
@@ -674,25 +803,74 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                     !(drain_ok || vis_ok)
                 }
             }
+            C_SMF_SNAP => {
+                // Snapshot-SMF wake (LSQ-69): `is_not_before(resp_frontier, block_ref)`. Exempt from liveness gate.
+                types::pure::is_before(st.resp_frontier[tid], e.block_ref, self.vsq_id_w)
+            }
             C_SO => e.uop.rob_idx != st.rob_head[tid],
             C_RAR => {
                 let is_oldest =
                     !types::pure::is_after(e.uop.lq_idx, st.ld_wb_ptr[tid], self.lq_id_w);
-                st.rar_full && !is_oldest
+                let bank_full = if e.resolved_addr.paddr_valid {
+                    let b = (lq_support::pure::gen_partial_paddr_rar(e.resolved_addr.line_paddr)
+                        as usize)
+                        & (RAR_BANKS - 1);
+                    st.rar_full || st.rar_bank_full[b]
+                } else {
+                    st.rar_full
+                };
+                bank_full && !is_oldest
             }
             C_RAW => {
                 let vis_ok =
                     types::pure::is_not_before(st.visibility[tid], e.uop.sq_snap, self.vsq_id_w);
-                st.raw_full && !vis_ok
+                let bank_full = if e.resolved_addr.paddr_valid {
+                    let k = lq_support::pure::gen_partial_paddr_raw(e.resolved_addr.line_paddr);
+                    let b = (k.wrapping_shr(2) as usize) & (RAW_BANKS - 1);
+                    st.raw_full || st.raw_bank_full[b]
+                } else {
+                    st.raw_full
+                };
+                bank_full && !vis_ok
             }
-            C_DM => false,
+            C_DM | C_PSQ_BANK => false,
             _ => true,
         }
     }
 
+    fn entry_is_candidate(
+        &self,
+        e: LrqEntry,
+        idx: usize,
+        bank: usize,
+        st: LrqStatusTick<NT>,
+        check_newly_ready: bool,
+    ) -> bool {
+        if !e.allocated || e.scheduled || e.pass_in_flight {
+            return false;
+        }
+        if e.cause == C_KILLED || e.cause == C_DONE {
+            return false;
+        }
+        if e.echo_pending || e.tlb_echo_pending {
+            return false;
+        }
+        if check_newly_ready && e.newly_ready_this_pass {
+            return false;
+        }
+        let ord_grant = self.is_ord_dev_granted(e.uop.tid, idx, st);
+        let eff_blocking = e.blocking && !(e.cause == C_SO && ord_grant);
+        let eff_head_gated = self.is_commit_gated_entry(e, st) && !ord_grant;
+        let ready_gated = e.cause == C_DM && !st.dcache_load_pa_rdy[bank];
+        let wf_gated = self.is_walk_fault_gated(e, idx);
+        !eff_blocking && !eff_head_gated && !ready_gated && !wf_gated
+    }
+
+
+
     // ---- CalleeIfcCL (LRQ §1.1) ----
 
-    /// Combined partial-accept birth edge (LRQ §3.1, §3.8).
+    /// Combined partial-accept birth edge with positional verdicts (LRQ §3.1, §3.8, LSQ-46).
     #[callee]
     pub fn generation_alloc(&mut self, req: LrqGenAllocReq) -> LrqGenAllocResp {
         assert!(
@@ -715,11 +893,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             trimmed.len = accept;
             self.pending_gen.set(trimmed);
         }
-        // Refused tail = generation held by `free_count == 0`
-        // for those threads (§3.9 stalled-thread event). The
-        // sources hold and re-present (§3.1, §3.8), so a
-        // persistent jam re-presents the refusal every cycle
-        // until detection fires or a slot frees.
         let mut gen_stalled = [false; NT];
         let mut r_i = accept;
         while r_i < req.len {
@@ -745,10 +918,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         self.pending_waddr.set(req);
     }
 
-        /// LRQ residency query (DEV2-S4): true while any entry
-    /// for `(tid, lq_pos)` is allocated, echo-held entries
-    /// included. Parent squash delivers the vacuous
-    /// `lq_free_edge` only when this reads false.
     #[callee]
     pub fn resident(&self, req: (usize, u64)) -> bool {
         let (tid, lq_pos) = req;
@@ -763,8 +932,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         false
     }
 
-    /// Any-resident query for the TLBI sync condition
-    /// (Block §6.7): true while the tid holds any LRQ entry.
     #[callee]
     pub fn any_resident(&self, tid: usize) -> bool {
         let mut i = 0;
@@ -796,6 +963,12 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
     #[callee]
     pub fn tlb_echo_landed(&mut self, req: LrqEchoBatch<DTLB_PORTS>) {
         self.pending_tlb_land.set(req);
+    }
+
+    /// W53 `pass_kill_settled` edge from LoadUnit lane drop (LSQ-45, LRQ §1.1/§3.5).
+    #[callee]
+    pub fn pass_kill_settled(&mut self, req: LrqEchoBatch<LOAD_PORTS>) {
+        self.pending_pass_kill_settled.set(req);
     }
 
     #[callee]
@@ -831,9 +1004,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         self.pending_status.set(req);
     }
 
-    /// AMO STD accept mark (Parent section 3.7): the
-    /// entry whose pair identity matches takes
-    /// amo_std_done, clearing its C_ST STD arm.
     #[callee]
     pub fn mark_amo_std_done(&mut self, req: (usize, u32)) {
         self.pending_amo_std.push(req);
@@ -844,6 +1014,12 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
     #[callee]
     pub fn free_count(&self) -> usize {
         lq_support::pure::fl_free_count(&self.free_list)
+    }
+
+    #[callee]
+    pub fn walk_fault_detail(&self, tid: usize) -> LrqWalkFaultDetail {
+        assert!(tid < NT, "LRQ::walk_fault_detail tid out of range");
+        self.state_walk_fault_detail[tid]
     }
 
     #[callee]
@@ -899,7 +1075,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         }
     }
 
-    // ---- COMMIT: LRQ §4 intra-pass order (0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6) ----
+    // ---- COMMIT: LRQ §4 intra-pass order (0 -> 1 -> 2 -> 3 -> 4a/4b -> 5 -> 5b -> 6) ----
 
     #[commit]
     pub fn commit_state(&mut self) {
@@ -913,7 +1089,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             None => self.last_status,
         };
 
-        // Reset per-pass newly-ready guard before Step (0).
         let mut i = 0;
         while i < LRQ_SZ {
             self.entries[i].newly_ready_this_pass = false;
@@ -921,22 +1096,22 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         }
 
         for (tid, vsq_id) in self.pending_amo_std.drain() {
-            let mut i = 0;
-            while i < LRQ_SZ {
-                let e = self.entries[i];
+            let mut j = 0;
+            while j < LRQ_SZ {
+                let e = self.entries[j];
                 if e.allocated
                     && e.uop.tid == tid
                     && e.uop.is_amo_half
                     && e.uop.amo_sq_phys_idx == vsq_id
                 {
-                    self.entries[i].uop.amo_std_done = true;
+                    self.entries[j].uop.amo_std_done = true;
                 }
-                i += 1;
+                j += 1;
             }
         }
 
         // ---- Step (0): Head-of-pass events ----
-        // Echo sets/clears, write_resolved_addr, C_TM hint pulses, mdp_wakeup, commit_retire.
+        // 0a. Echo sets first (so same-cycle settlement & C_TM wake see issued echoes).
         if let Some(b) = self.pending_dc_iss.try_consume() {
             let mut k = 0;
             while k < b.len {
@@ -948,17 +1123,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         "LRQ::dcache_echo_issued tid mismatch"
                     );
                     self.entries[it.lrq_idx].echo_pending = true;
-                }
-                k += 1;
-            }
-        }
-        if let Some(b) = self.pending_dc_land.try_consume() {
-            let mut k = 0;
-            while k < b.len {
-                let it = b.items[k];
-                assert!(it.lrq_idx < LRQ_SZ, "LRQ::dcache_echo_landed idx OOB");
-                if self.entries[it.lrq_idx].allocated {
-                    self.entries[it.lrq_idx].echo_pending = false;
                 }
                 k += 1;
             }
@@ -978,6 +1142,53 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 k += 1;
             }
         }
+
+        // 0b. Direct-decoded C_TM wake pulse BEFORE tlb_echo_landed clears tlb_echo_pending (LSQ-87).
+        // Rejects tlb_hint >= LRQ_SZ; gated on allocated && tlb_echo_pending && cause == C_TM.
+        if let Some(tw) = self.pending_tlb_wake.try_consume() {
+            let mut k = 0;
+            while k < tw.len {
+                let it = tw.items[k];
+                if it.valid && (it.tlb_hint as usize) < LRQ_SZ {
+                    let idx = it.tlb_hint as usize;
+                    let e = self.entries[idx];
+                    if e.allocated && e.tlb_echo_pending && e.cause == C_TM {
+                        self.entries[idx].blocking = false;
+                        self.entries[idx].newly_ready_this_pass = true;
+                        if it.walk_fault.fault_valid {
+                            self.entries[idx].walk_fault = true;
+                            let tid = e.uop.tid;
+                            let cur = self.state_walk_fault_detail[tid];
+                            let older = !cur.valid
+                                || types::pure::is_before(e.uop.lq_idx, cur.lq_idx, self.lq_id_w)
+                                || (e.uop.lq_idx == cur.lq_idx && idx < cur.lrq_idx);
+                            if older {
+                                self.state_walk_fault_detail[tid] = LrqWalkFaultDetail {
+                                    valid: true,
+                                    lrq_idx: idx,
+                                    lq_idx: e.uop.lq_idx,
+                                    fault_info: it.walk_fault,
+                                };
+                            }
+                        }
+                    }
+                }
+                k += 1;
+            }
+        }
+
+        // 0c. Echo clears (dcache_echo_landed, tlb_echo_landed).
+        if let Some(b) = self.pending_dc_land.try_consume() {
+            let mut k = 0;
+            while k < b.len {
+                let it = b.items[k];
+                assert!(it.lrq_idx < LRQ_SZ, "LRQ::dcache_echo_landed idx OOB");
+                if self.entries[it.lrq_idx].allocated {
+                    self.entries[it.lrq_idx].echo_pending = false;
+                }
+                k += 1;
+            }
+        }
         if let Some(b) = self.pending_tlb_land.try_consume() {
             let mut k = 0;
             while k < b.len {
@@ -989,6 +1200,24 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 k += 1;
             }
         }
+
+        // 0d. W53 pass_kill_settled AFTER echo sets & clears (LSQ-45, LRQ §1.1/§3.5).
+        if let Some(ks) = self.pending_pass_kill_settled.try_consume() {
+            let mut k = 0;
+            while k < ks.len {
+                let it = ks.items[k];
+                if it.lrq_idx < LRQ_SZ {
+                    let e = self.entries[it.lrq_idx];
+                    if e.allocated && e.cause == C_KILLED && e.uop.tid == it.tid {
+                        self.entries[it.lrq_idx].scheduled = false;
+                        self.entries[it.lrq_idx].pass_in_flight = false;
+                    }
+                }
+                k += 1;
+            }
+        }
+
+        // 0e. write_resolved_addr, mdp_wakeup, commit_retire.
         if let Some(wa) = self.pending_waddr.try_consume() {
             let mut k = 0;
             while k < wa.len {
@@ -1005,30 +1234,9 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                     let nc_lr = self.entries[it.lrq_idx].uop.is_lr
                         && !types::pure::is_cacheable(it.memory_type);
                     if se || nc_lr {
-                        // Divert to commit-gated pending state; selectable from next pass (LRQ §3.3, §4).
                         self.entries[it.lrq_idx].scheduled = false;
                         self.entries[it.lrq_idx].blocking = false;
                         self.entries[it.lrq_idx].newly_ready_this_pass = true;
-                    }
-                }
-                k += 1;
-            }
-        }
-        if let Some(tw) = self.pending_tlb_wake.try_consume() {
-            let mut k = 0;
-            while k < tw.len {
-                let it = tw.items[k];
-                if it.valid && (it.tlb_hint as usize) < LRQ_SZ {
-                    let idx = it.tlb_hint as usize;
-                    if self.entries[idx].allocated
-                        && self.entries[idx].cause == C_TM
-                        && self.entries[idx].tlb_hint_id == it.tlb_hint
-                    {
-                        self.entries[idx].blocking = false;
-                        self.entries[idx].newly_ready_this_pass = true;
-                        if it.walk_fault.fault_valid {
-                            self.entries[idx].walk_fault = it.walk_fault;
-                        }
                     }
                 }
                 k += 1;
@@ -1068,7 +1276,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             }
         }
 
-        // ---- Step (1): Kills and frees (squash_cancel, replay_kill, post-echo frees) ----
+        // ---- Step (1): Kills and frees (squash_cancel, replay_kill, post-hold frees) ----
         let mut free_mask = ENTRY_MASK_EMPTY;
         let mut kill_out = LrqKillCflowReq {
             tid: 0,
@@ -1081,12 +1289,21 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
         let sq_opt = self.pending_squash.try_consume();
         if let Some(sq) = sq_opt {
             kill_out.tid = sq.tid;
-            // Clear covering breaker_pending (LRQ §3.5).
             if self.breaker_pending_valid
                 && self.breaker_pending_tid == sq.tid
                 && types::pure::is_not_before(self.breaker_pending_lq_idx, sq.lq_snap, self.lq_id_w)
             {
                 self.breaker_pending_valid = false;
+            }
+            // Clear walk_fault_detail if owner is in squashed range.
+            if self.state_walk_fault_detail[sq.tid].valid
+                && types::pure::is_not_before(
+                    self.state_walk_fault_detail[sq.tid].lq_idx,
+                    sq.lq_snap,
+                    self.lq_id_w,
+                )
+            {
+                self.state_walk_fault_detail[sq.tid] = LRQ_WALK_FAULT_DETAIL_EMPTY;
             }
 
             let mut e_i = 0;
@@ -1099,8 +1316,10 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 {
                     let already_killed = e.cause == C_KILLED;
                     self.entries[e_i].cause = C_KILLED;
-                    self.entries[e_i].scheduled = false;
-                    self.entries[e_i].pass_in_flight = false;
+                    if !self.kill_settlement_enable {
+                        self.entries[e_i].scheduled = false;
+                        self.entries[e_i].pass_in_flight = false;
+                    }
                     if !already_killed && kill_out.len < 32 {
                         kill_out.kills[kill_out.len] = LrqKillItem {
                             tid: e.uop.tid,
@@ -1122,11 +1341,33 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             let mut e_i = 0;
             while e_i < LRQ_SZ {
                 let e = self.entries[e_i];
-                if e.allocated && e.uop.tid == rk.tid && e.uop.lq_idx == rk.lq_idx {
+                if e.allocated
+                    && e.uop.tid == rk.tid
+                    && e.uop.lq_idx == rk.lq_idx
+                    && e.cause != C_DONE
+                    && e.cause != C_KILLED
+                {
                     let in_flight = e.scheduled || e.pass_in_flight;
                     self.entries[e_i].cause = C_KILLED;
-                    self.entries[e_i].scheduled = false;
-                    self.entries[e_i].pass_in_flight = false;
+                    if !self.kill_settlement_enable {
+                        self.entries[e_i].scheduled = false;
+                        self.entries[e_i].pass_in_flight = false;
+                    }
+                    if self.state_walk_fault_detail[rk.tid].valid
+                        && self.state_walk_fault_detail[rk.tid].lrq_idx == e_i
+                    {
+                        self.state_walk_fault_detail[rk.tid] = LRQ_WALK_FAULT_DETAIL_EMPTY;
+                        let mut wf_i = 0;
+                        while wf_i < LRQ_SZ {
+                            if self.entries[wf_i].allocated
+                                && self.entries[wf_i].uop.tid == rk.tid
+                                && self.entries[wf_i].walk_fault
+                            {
+                                self.entries[wf_i].walk_fault = false;
+                            }
+                            wf_i += 1;
+                        }
+                    }
                     if in_flight && kill_out.len < 32 {
                         kill_out.tid = rk.tid;
                         kill_out.kills[kill_out.len] = LrqKillItem {
@@ -1145,7 +1386,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             }
         }
 
-        // Physical free of C_KILLED or C_DONE entries whose echo holds are both clear.
+        // Physical free of C_KILLED or C_DONE entries whose echo AND pass holds are all clear (LRQ §3.5).
         let mut e_i = 0;
         while e_i < LRQ_SZ {
             let e = self.entries[e_i];
@@ -1153,10 +1394,13 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                 && (e.cause == C_KILLED || e.cause == C_DONE)
                 && !e.echo_pending
                 && !e.tlb_echo_pending
+                && !e.scheduled
+                && !e.pass_in_flight
             {
                 let tid = e.uop.tid;
                 let lq_pos = e.uop.lq_pos;
                 self.entries[e_i].allocated = false;
+                self.entries[e_i].walk_fault = false;
                 free_mask = lq_support::pure::mask_set(free_mask, e_i);
                 if freed_lqs_len < 128 {
                     freed_lqs[freed_lqs_len] = LrqFreeEdgeItem { tid, lq_pos };
@@ -1179,7 +1423,6 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         self.entries[it.lrq_idx].scheduled = false;
                         self.entries[it.lrq_idx].pass_in_flight = false;
                         if !it.is_replay {
-                            // Complete: free immediately unless echo_pending holds it as C_DONE.
                             if self.entries[it.lrq_idx].echo_pending
                                 || self.entries[it.lrq_idx].tlb_echo_pending
                             {
@@ -1188,6 +1431,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                                 let tid = e.uop.tid;
                                 let lq_pos = e.uop.lq_pos;
                                 self.entries[it.lrq_idx].allocated = false;
+                                self.entries[it.lrq_idx].walk_fault = false;
                                 free_mask = lq_support::pure::mask_set(free_mask, it.lrq_idx);
                                 if freed_lqs_len < 128 {
                                     freed_lqs[freed_lqs_len] = LrqFreeEdgeItem { tid, lq_pos };
@@ -1195,13 +1439,11 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                                 }
                             }
                         } else {
-                            // Replay reuse: rewrite cause, block_ref, tlb_hint_id, initial blocking.
                             self.entries[it.lrq_idx].cause = it.cause;
                             self.entries[it.lrq_idx].block_ref = it.block_ref;
                             self.entries[it.lrq_idx].uop.block_ref_is_strict =
                                 it.block_ref_is_strict;
                             if it.cause == C_TM {
-                                self.entries[it.lrq_idx].tlb_hint_id = it.lrq_idx as u32;
                                 self.entries[it.lrq_idx].blocking =
                                     self.entries[it.lrq_idx].tlb_echo_pending;
                             } else {
@@ -1217,7 +1459,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             }
         }
 
-        // Emit lq_free_edge for each (tid, lq_pos) that has no remaining allocated LRQ entries.
+        // Emit lq_free_edge for each (tid, lq_pos) with no remaining allocated LRQ entries.
         let mut fe_out = LRQ_FREE_EDGE_OUT_EMPTY;
         let mut f_i = 0;
         while f_i < freed_lqs_len {
@@ -1250,114 +1492,159 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             f_i += 1;
         }
         if fe_out.len > 0 {
-            // Merge behind an unsent staged batch, never
-            // overwrite it (DEV2-S4 echo hold: a lost edge
-            // wedges the VLQ hole).
-            let mut f_i = 0;
-            while f_i < fe_out.len {
+            let mut fi = 0;
+            while fi < fe_out.len {
                 assert!(
                     self.staged_free_edge.len < 128,
                     "LRQ free-edge staged overflow: edge would be lost"
                 );
                 let at = self.staged_free_edge.len;
-                self.staged_free_edge.items[at] = fe_out.items[f_i];
+                self.staged_free_edge.items[at] = fe_out.items[fi];
                 self.staged_free_edge.len += 1;
-                f_i += 1;
+                fi += 1;
             }
         }
         if kill_out.len > 0 {
             self.staged_kill = kill_out;
         }
 
-        // ---- Step (3): Blocking evaluation (frontier poll; newly cleared waits until next pass) ----
+        // ---- Step (3): Blocking evaluation (frontier poll; winner & non-winner alike latch wake) ----
         let mut e_i = 0;
         while e_i < LRQ_SZ {
             let e = self.entries[e_i];
-            if e.allocated && e.blocking && e.cause != C_TM && e.cause != C_KILLED && e.cause != C_DONE
+            if e.allocated
+                && e.blocking
+                && e.cause != C_TM
+                && e.cause != C_KILLED
+                && e.cause != C_DONE
             {
                 if !self.eval_cause_blocking(e, st, e_i) {
                     self.entries[e_i].blocking = false;
-                    self.entries[e_i].newly_ready_this_pass = true;
                 }
             }
             e_i += 1;
         }
 
-        // ---- Step (4): Banked selection -> reissue_out (LRQ §3.3) ----
+        // ---- Step (4a): Fire recheck of preselected banked candidates -> reissue_out (LRQ §3.3) ----
         let mut reissue_out = LRQ_REISSUE_OUT_EMPTY;
+        let mut bank_held = [false; LOAD_PORTS];
+        let mut fired_idx = [LRQ_SZ; LOAD_PORTS];
         let mut bank = 0;
         while bank < LOAD_PORTS {
-            // Stage 1: per-thread oldest candidate in this bank.
-            let mut best_valid = [false; NT];
-            let mut best_idx = [0usize; NT];
-            let mut idx = bank;
-            while idx < LRQ_SZ {
+            let cand_reg = self.state_reissue_candidate[bank];
+            if cand_reg.valid {
+                let idx = cand_reg.lrq_idx;
                 let e = self.entries[idx];
-                let ready_gated = e.cause == C_DM && !st.dcache_load_pa_rdy[bank];
-                let head_gated = self.is_commit_gated_entry(e, st);
-                let cand = e.allocated
-                    && !e.scheduled
-                    && !e.blocking
-                    && !e.pass_in_flight
-                    && !head_gated
-                    && !ready_gated
-                    && e.cause != C_KILLED
-                    && e.cause != C_DONE
-                    && !e.newly_ready_this_pass;
-                if cand {
-                    let t = e.uop.tid;
-                    if !best_valid[t]
-                        || types::pure::is_before(
-                            e.uop.lq_idx,
-                            self.entries[best_idx[t]].uop.lq_idx,
-                            self.lq_id_w,
-                        )
-                    {
-                        best_valid[t] = true;
-                        best_idx[t] = idx;
-                    }
+                let id_match = e.uop.tid == cand_reg.tid
+                    && e.uop.lq_idx == cand_reg.lq_idx
+                    && e.uop.rob_idx == cand_reg.rob_idx;
+                let still_ok = id_match && self.entry_is_candidate(e, idx, bank, st, false);
+                if !still_ok {
+                    // Stale drop (including C_DM ready fall): idle bank this cycle, no RR update.
+                    self.state_reissue_candidate[bank] = LRQ_REISSUE_CANDIDATE_EMPTY;
+                } else if (st.s0_busy_mask.wrapping_shr(bank as u32) & 1) != 0 {
+                    // LoadUnit s0 arbitration loss: hold candidate registered, no pass_in_flight/RR write.
+                    bank_held[bank] = true;
+                } else {
+                    // Accepted fire!
+                    let wf_info = if e.walk_fault {
+                        let info = self.state_walk_fault_detail[e.uop.tid].fault_info;
+                        self.state_walk_fault_detail[e.uop.tid] = LRQ_WALK_FAULT_DETAIL_EMPTY;
+                        let mut wf_i = 0;
+                        while wf_i < LRQ_SZ {
+                            if self.entries[wf_i].allocated
+                                && self.entries[wf_i].uop.tid == e.uop.tid
+                                && self.entries[wf_i].walk_fault
+                            {
+                                self.entries[wf_i].walk_fault = false;
+                            }
+                            wf_i += 1;
+                        }
+                        info
+                    } else {
+                        FAULT_NONE
+                    };
+                    self.rr_last_served[bank] = e.uop.tid;
+                    self.entries[idx].pass_in_flight = true;
+                    self.state_reissue_candidate[bank] = LRQ_REISSUE_CANDIDATE_EMPTY;
+                    fired_idx[bank] = idx;
+                    let w = self.entries[idx];
+                    reissue_out.items[bank] = LrqReissueItem {
+                        valid: true,
+                        bank,
+                        tid: w.uop.tid,
+                        lrq_idx: idx,
+                        uop: w.uop,
+                        resolved_addr: w.resolved_addr,
+                        memory_type: w.memory_type,
+                        mb_index: w.mb_index,
+                        mb_valid: w.mb_valid,
+                        mb_fs_idx: w.mb_fs_idx,
+                        cluster_id: w.cluster_id,
+                        iq_local_id: w.iq_local_id,
+                        walk_fault: wf_info,
+                        committed: w.committed,
+                        commit_priv: w.commit_priv,
+                        release_owed: w.release_owed,
+                    };
                 }
-                idx += LOAD_PORTS;
-            }
-
-            // Stage 2: work-conserving cross-thread round-robin starting after rr_last_served[bank].
-            let mut picked_tid = NT;
-            let mut step = 1;
-            while step <= NT {
-                let t = (self.rr_last_served[bank] + step) % NT;
-                if best_valid[t] {
-                    picked_tid = t;
-                    break;
-                }
-                step += 1;
-            }
-
-            if picked_tid < NT {
-                let win_idx = best_idx[picked_tid];
-                self.rr_last_served[bank] = picked_tid;
-                self.entries[win_idx].pass_in_flight = true;
-                let w = self.entries[win_idx];
-                reissue_out.items[bank] = LrqReissueItem {
-                    valid: true,
-                    bank,
-                    tid: w.uop.tid,
-                    lrq_idx: win_idx,
-                    uop: w.uop,
-                    resolved_addr: w.resolved_addr,
-                    memory_type: w.memory_type,
-                    mb_index: w.mb_index,
-                    mb_valid: w.mb_valid,
-                    cluster_id: w.cluster_id,
-                    iq_local_id: w.iq_local_id,
-                    walk_fault: w.walk_fault,
-                    committed: w.committed,
-                    commit_priv: w.commit_priv,
-                    release_owed: w.release_owed,
-                };
             }
             bank += 1;
         }
         self.staged_reissue = reissue_out;
+
+        // ---- Step (4b): Banked preselection scan for next cycle (excludes firing lrq_idx & held banks) ----
+        let mut bank2 = 0;
+        while bank2 < LOAD_PORTS {
+            if !bank_held[bank2] {
+                let mut best_valid = [false; NT];
+                let mut best_idx = [0usize; NT];
+                let mut idx = bank2;
+                while idx < LRQ_SZ {
+                    if idx != fired_idx[bank2] {
+                        let e = self.entries[idx];
+                        if self.entry_is_candidate(e, idx, bank2, st, true) {
+                            let t = e.uop.tid;
+                            if !best_valid[t]
+                                || types::pure::is_before(
+                                    e.uop.lq_idx,
+                                    self.entries[best_idx[t]].uop.lq_idx,
+                                    self.lq_id_w,
+                                )
+                            {
+                                best_valid[t] = true;
+                                best_idx[t] = idx;
+                            }
+                        }
+                    }
+                    idx += LOAD_PORTS;
+                }
+
+                let mut picked_tid = NT;
+                let mut step = 1;
+                while step <= NT {
+                    let t = (self.rr_last_served[bank2] + step) % NT;
+                    if best_valid[t] {
+                        picked_tid = t;
+                        break;
+                    }
+                    step += 1;
+                }
+
+                if picked_tid < NT {
+                    let win_idx = best_idx[picked_tid];
+                    let w = self.entries[win_idx];
+                    self.state_reissue_candidate[bank2] = LrqReissueCandidate {
+                        valid: true,
+                        lrq_idx: win_idx,
+                        tid: w.uop.tid,
+                        lq_idx: w.uop.lq_idx,
+                        rob_idx: w.uop.rob_idx,
+                    };
+                }
+            }
+            bank2 += 1;
+        }
 
         // ---- Step (5): generation_alloc (LRQ §3.1) ----
         let mut alloc_confirmed = 0usize;
@@ -1387,15 +1674,11 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         memory_type: it.memory_type,
                         mb_index: it.mb_index,
                         mb_valid: it.mb_valid,
+                        mb_fs_idx: it.mb_fs_idx,
                         cause: it.cause,
                         blocking: false,
                         block_ref: it.block_ref,
-                        tlb_hint_id: if it.already_replay && it.cause == C_TM {
-                            slot as u32
-                        } else {
-                            LRQ_HINT_NONE
-                        },
-                        walk_fault: FAULT_NONE,
+                        walk_fault: false,
                         echo_pending: false,
                         tlb_echo_pending: false,
                         newly_ready_this_pass: it.already_replay,
@@ -1409,19 +1692,46 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
             }
         }
 
-        // ---- Step (5b): §3.9 LRQ-full squash-breaker detection ----
-        // Consumed every pass, fired or not: the bitmap names
-        // this cycle's refused generation only.
+        // ---- Step (5b): §3.9 LRQ-full squash-breaker (preselect + fire) ----
         let gen_stalled = self
             .pending_gen_stalled
             .try_consume()
             .unwrap_or([false; NT]);
-        if !self.breaker_pending_valid
+
+        // Fire preselected breaker candidate if still valid and queue still full.
+        if self.state_breaker_candidate.valid {
+            let bc = self.state_breaker_candidate;
+            self.state_breaker_candidate = LRQ_BREAKER_CANDIDATE_EMPTY;
+            let e = self.entries[bc.lrq_idx];
+            let still_valid = !self.breaker_pending_valid
+                && lq_support::pure::fl_free_count(&self.free_list) == 0
+                && e.allocated
+                && e.uop.tid == bc.tid
+                && e.uop.lq_idx == bc.lq_idx
+                && e.uop.rob_idx == bc.rob_idx
+                && e.uop.rob_idx != st.rob_head[bc.tid]
+                && e.cause != C_KILLED
+                && e.cause != C_DONE;
+            if still_valid {
+                self.breaker_last_victim = bc.tid;
+                self.breaker_pending_valid = true;
+                self.breaker_pending_tid = bc.tid;
+                self.breaker_pending_rob_idx = e.uop.rob_idx;
+                self.breaker_pending_lq_idx = e.uop.lq_idx;
+                self.staged_breaker = LrqBreakerOut {
+                    valid: true,
+                    tid: bc.tid,
+                    rob_idx: e.uop.rob_idx,
+                    sre_id: e.uop.sre_id,
+                    lq_idx: e.uop.lq_idx,
+                };
+            }
+        } else if !self.breaker_pending_valid
             && lq_support::pure::fl_free_count(&self.free_list) == 0
         {
-            let mut fired = false;
+            let mut found_cand = false;
             let mut step = 1;
-            while step <= NT && !fired {
+            while step <= NT && !found_cand {
                 let t = (self.breaker_last_victim + step) % NT;
                 if gen_stalled[t] {
                     // Class 1: oldest uncommitted IO/device entry not at rob_head.
@@ -1453,7 +1763,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                         j += 1;
                     }
 
-                    // Class 2: oldest blocking waiter not at rob_head (excludes C_DM).
+                    // Class 2: oldest blocking waiter not at rob_head (excludes C_DM and C_PSQ_BANK).
                     let mut c2_found = false;
                     let mut c2_idx = 0usize;
                     if !c1_found {
@@ -1466,6 +1776,7 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                                 && e.cause != C_KILLED
                                 && e.cause != C_DONE
                                 && e.cause != C_DM
+                                && e.cause != C_PSQ_BANK
                                 && e.uop.rob_idx != st.rob_head[t]
                             {
                                 if !c2_found
@@ -1486,19 +1797,15 @@ impl<const LRQ_SZ: usize, const NT: usize> LoadQueueReplayCL<LRQ_SZ, NT> {
                     if c1_found || c2_found {
                         let v_idx = if c1_found { c1_idx } else { c2_idx };
                         let v = self.entries[v_idx];
-                        self.breaker_last_victim = t;
-                        self.breaker_pending_valid = true;
-                        self.breaker_pending_tid = t;
-                        self.breaker_pending_rob_idx = v.uop.rob_idx;
-                        self.breaker_pending_lq_idx = v.uop.lq_idx;
-                        self.staged_breaker = LrqBreakerOut {
+                        self.state_breaker_candidate = LrqBreakerCandidate {
                             valid: true,
+                            lrq_idx: v_idx,
                             tid: t,
-                            rob_idx: v.uop.rob_idx,
-                            sre_id: v.uop.sre_id,
                             lq_idx: v.uop.lq_idx,
+                            rob_idx: v.uop.rob_idx,
+                            class: if c1_found { 1 } else { 2 },
                         };
-                        fired = true;
+                        found_cand = true;
                     }
                 }
                 step += 1;
