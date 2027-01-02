@@ -441,9 +441,9 @@ Reuse the qualified MergeBuffer instruction-fault record (`instr_fault_state[32]
 for precise fault element, truncated VL, `next_release_chunk` (gating chunk release
 on earlier-chunk finality against late FOF truncation), and durable `alias_old_mask`
 (suppressing dependent `sb_setReg` until Commit/Rename repair restores the old
-mapping). House the 12-bit sibling-0 W46 stamp in a sparse fault-owner sidecar
-outside the `49+S` dense ROB word, and track W46 exit via a 6-bit
-`sib_remaining_exit` counter (safe on small rings including `C = 8`). Keep the
+mapping). House the 9-bit sibling-0 W46 stamp (`1 + 5 + 3` for `MaxDataUops = 8`) in a
+sparse fault-owner sidecar outside the `49+S` dense ROB word, and track W46
+exit via a 3-bit `sib_remaining_exit` counter (safe on small rings including `C = 8`). Keep the
 instruction owner and W46 duty independent of recycled VLQ/MB slots until Commit
 consumes the disposition and acknowledges exactly one free. Track accepted,
 resolved, canceled and undispatched siblings distinctly, including partial
@@ -639,7 +639,8 @@ placeholders and undispatched recovery. Verify committed LR/SC long latency
 across more than half a ROB tag range, upstream full/credit backpressure and
 wakeups, partial FIP grants, checkpoint and resource-admission races.
 Exercise inclusive/exclusive mid-vector replay, chunk-major segment
-grant/cancel, clean 24-chunk load in 16-MB slots and 64-chunk streaming,
+grant/cancel, multi-instruction 8-data-uop pressure in 16-MB slots, 64-beat
+index operand streaming, illegal expansion rejection,
 multi-thread group progress, fault-unit conversion (EEW!=SEW), FOF alias/
 truncation/restart, tied faults, canceled undispatched siblings and W46
 custody after slot reuse. Test full-width PC oracle and disabled probes. Compare retirement and free-list state with
