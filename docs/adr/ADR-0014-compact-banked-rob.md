@@ -261,9 +261,10 @@ base. The optional second destination is only fflags; its architectural
 index is zero. A flags-only uop has normal kind none. Retain independent
 allocated_new qualifiers. Keep both mappings together in the narrow payload;
 do not require a sparse fflags mapping queue. Segment and expanded vector
-uops retain one ordinary destination each; the index-chunk expansion
-envelope streams under LSQ-10 ruling a (2026-12-31): up to 64 chunks,
-dispatch backpressure, capacities unchanged. No assumption that sibling
+uops retain one ordinary destination each. Per RVV §7.8 (`(nf+1) * max(1, data_EMUL) <= 8`),
+every legal vector instruction allocates at most `MaxDataUops = 8` data-uop ROB
+slots (distinct from up to `MaxIndexBeats = 64` execution-local index operand
+beats, which allocate no ROB slots). No assumption that sibling
 physical destinations are consecutive. Distinguish transport ordinal,
 architectural data-register offset and the qualified physical destination;
 a repeated transport slice is not another architectural destination.
@@ -409,10 +410,9 @@ after all its fields have resolved, all older chunks are final, and required
 writes or cover/repair transfers are accepted. Do not hold all segment
 slots until full instruction finality. Reserve admission resources for a
 complete chunk group (up to the supported field count, eight) and guarantee
-at least one group progresses under SMT and streaming. At parity a legal
-multi-chunk segment load (bounded by `MaxDataUops = 8` data uops per chunk/LMUL
-group, distinct from `MaxIndexBeats = 64` index operand beats) cannot all reside
-in a 16-slot MergeBuffer;
+at least one group progresses under SMT and streaming. At parity, two concurrent 8-field segment loads or SMT threads contend for
+a 16-slot MergeBuffer (`MaxDataUops = 8` per legal RVV instruction, distinct from
+`MaxIndexBeats = 64` execution-local index beats);
 backpressure alone is not a progress proof. Prove bounded progress across
 ROB, PRF, VLQ/VSQ, PSQ, MB and checkpoints without assuming larger capacities.
 An individual transport completion or MB slot recycle does not publish a
