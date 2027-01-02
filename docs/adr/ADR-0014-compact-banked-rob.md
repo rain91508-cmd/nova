@@ -471,7 +471,9 @@ grant/cancel, and W46 homes with these rules; verify against golden Sail.
 Split-instruction suffix continuation (`state_continuation`, `state_store_continuation`,
 W51/W52, and functional template retention) is eliminated. Scalar loads retain
 ADR-0011 `rar_flush_after` (`include_inst = False`). Any RAR or RAW violation
-inside a multi-uop vector load snaps the squash boundary to
+inside a multi-uop vector load, or any unsequenced vector device restart
+(`vec_dev_restart` on W8, including single-uop vector loads, never using
+scalar-style exclusive `rar_flush_after`), snaps the squash boundary to
 `max_age(rob_head, rob_idx - uop_idx)` with `include_inst = True`, killing all
 unretired uops of the instruction so every killed slot drains cleanly out of
 the forward-only ROB (closing R1 with zero spare ROB credits, including `C = 8`).
