@@ -2606,10 +2606,10 @@ fn run_breaker_scenario() -> Coverage {
     let sink = sim.add_named("breaker_sink", BreakerSinkCL::construct());
     {
         let mut l = lrq.borrow_mut();
-        bind(&mut l.out_breaker, &sink, BreakerSinkCL::recv_breaker_ref());
-        bind(&mut l.out_reissue, &sink, BreakerSinkCL::recv_reissue_ref());
-        bind(&mut l.out_kill_cflow, &sink, BreakerSinkCL::recv_kill_ref());
-        bind(&mut l.out_free_edge, &sink, BreakerSinkCL::recv_fe_ref());
+        bind(&mut l.out_breaker, &sink, crate::BreakerSinkCL::recv_breaker_ref());
+        bind(&mut l.out_reissue, &sink, crate::BreakerSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, crate::BreakerSinkCL::recv_kill_ref());
+        bind(&mut l.out_free_edge, &sink, crate::BreakerSinkCL::recv_fe_ref());
     }
     let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
     let mut status: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
@@ -6883,7 +6883,6 @@ fn census1_scenario_rar_stale_target_free() -> Coverage {
             allocated: true,
             tid: 0,
             rob_idx: 40,
-            uop_idx: 0,
             lq_idx: 5,
             released: false,
             is_nc_or_device: false,
@@ -7793,6 +7792,7 @@ mod dev2 {
                 bank_map: bm,
                 bank_to_reg: b2r,
                 elem_set: [0; MAX_FLOW_NUM],
+                bank_to_elem: 0,
                 size: 4,
                 memory_type: MEM_TYPE_CACHEABLE,
                 has_exception: false,
@@ -8401,7 +8401,7 @@ mod dev2 {
                 vsq_pos: 0,
                 mask: 0xFFFF,
                 sta_done: true,
-                reuse_elem_mask: 0,
+                reuse_bank_to_elem: 0,
                 reuse_valid: false,
             })
         })]);
@@ -13666,7 +13666,7 @@ mod dev2 {
             let r = waddr.call(PsqWriteAddrReq {
                 tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
                 vaddr: 0x8000_0000, line_paddr: 0, bank_map: bm, bank_to_reg: [0; VLENB],
-                elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1, memory_type: MEM_TYPE_CACHEABLE,
                 has_exception: false, nack: true, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                 force_virt: false, priv_mode: 3,
                 may_duplicate: false,
@@ -13694,7 +13694,7 @@ mod dev2 {
             let r = waddr.call(PsqWriteAddrReq {
                 tid: 0, vsq_id: 2, vsq_pos: 2, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
                 vaddr: 0x8000_0040, line_paddr: 0x8000_0040, bank_map: bm, bank_to_reg: [0; VLENB],
-                elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1, memory_type: MEM_TYPE_CACHEABLE,
                 has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                 force_virt: false, priv_mode: 3,
                 may_duplicate: false,
@@ -13809,7 +13809,7 @@ mod dev2 {
                 r = waddr.call(PsqWriteAddrReq {
                     tid: 0, vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ps_ls_elem: 1,
                     is_release_call: true, vaddr: 0x8000_0000, line_paddr: 0x8000_0000, bank_map: bm,
-                    bank_to_reg: [0; VLENB], elem_set: [0; MAX_FLOW_NUM], size: 1,
+                    bank_to_reg: [0; VLENB], elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1,
                     memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
                     cbo_class: CBO_NONE, is_sc: false, is_atom_w: false, force_virt: false,
                     priv_mode: 3, may_duplicate: false,
@@ -14277,5 +14277,102 @@ mod dev2 {
         sim.tick_parts(&mut [(id_dn, &mut || done_c.call(1))]);
         sim.tick_parts(&mut [(id_cr, &mut || cred = crd_c.call(()))]);
         assert!(!su.borrow().ord_store_active[1] && !su.borrow().state_ord_store_fence[1].valid && cred == 8);
+    }
+
+
+    #[test]
+    fn dev3_s9b_uvm_rar_live_is_multi_uop_and_lrq_delayed_route_fair_turn() {
+        use nova::cl::lsq_v2::lrq::{
+            LoadQueueReplayCL, LrqDelayedRouteBuf, LrqDelayedRouteReq, LrqGenAllocReq,
+            LrqGenAllocResp, LrqGenItem, LrqStatusTick, LrqUopInfo, C_DM, LRQ_GEN_ITEM_EMPTY,
+            LRQ_UOP_INFO_EMPTY,
+        };
+        use nova::cl::lsq_v2::rar::{
+            LoadQueueRarCL, RarAllocAndQueryReq, RarQueryItem, RarResp, RAR_ALLOC_NONE,
+            RAR_QUERY_ITEM_EMPTY,
+        };
+
+        let mut sim = Sim::new();
+        let rar = sim.add_named("rar_s9b", LoadQueueRarCL::<24, 1>::construct(6, 7, true));
+        let lrq = sim.add_named("lrq_s9b_uvm", LoadQueueReplayCL::<24, 1>::construct(6, 7));
+        let sink = sim.add_named("lrq_sink_s9b", crate::BreakerSinkCL::construct());
+        {
+            let mut l = lrq.borrow_mut();
+            bind(&mut l.out_reissue, &sink, crate::BreakerSinkCL::recv_reissue_ref());
+            bind(&mut l.out_kill_cflow, &sink, crate::BreakerSinkCL::recv_kill_ref());
+            bind(&mut l.out_breaker, &sink, crate::BreakerSinkCL::recv_breaker_ref());
+            bind(&mut l.out_free_edge, &sink, crate::BreakerSinkCL::recv_fe_ref());
+        }
+
+        let mut rar_aq: Caller<RarAllocAndQueryReq<1>, ()> = Caller::unbound();
+        let mut rar_rel: Caller<u64, ()> = Caller::unbound();
+        let mut rar_rd: Caller<usize, RarResp> = Caller::unbound();
+        let mut rar_rh: Caller<[u32; 1], ()> = Caller::unbound();
+        let mut lrq_gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+        let mut lrq_dr: Caller<LrqDelayedRouteReq, ()> = Caller::unbound();
+        let mut lrq_dr_rd: Caller<(), LrqDelayedRouteBuf> = Caller::unbound();
+        let mut lrq_st: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+
+        bind(&mut rar_aq, &rar, LoadQueueRarCL::<24, 1>::alloc_and_query_ref());
+        bind(&mut rar_rel, &rar, LoadQueueRarCL::<24, 1>::release_ref());
+        bind(&mut rar_rd, &rar, LoadQueueRarCL::<24, 1>::read_resp_ref());
+        bind(&mut rar_rh, &rar, LoadQueueRarCL::<24, 1>::set_rob_head_ref());
+        bind(&mut lrq_gen, &lrq, LoadQueueReplayCL::<24, 1>::generation_alloc_ref());
+        bind(&mut lrq_dr, &lrq, LoadQueueReplayCL::<24, 1>::request_delayed_route_prefetch_ref());
+        bind(&mut lrq_dr_rd, &lrq, LoadQueueReplayCL::<24, 1>::read_delayed_route_buf_ref());
+        bind(&mut lrq_st, &lrq, LoadQueueReplayCL::<24, 1>::update_status_ref());
+
+        let id_raq = sim.declare_external(&rar_aq);
+        let id_rrel = sim.declare_external(&rar_rel);
+        let id_rrd = sim.declare_external(&rar_rd);
+        let id_rrh = sim.declare_external(&rar_rh);
+        let id_lg = sim.declare_external(&lrq_gen);
+        let id_ldr = sim.declare_external(&lrq_dr);
+        let id_ldrr = sim.declare_external(&lrq_dr_rd);
+        let id_lst = sim.declare_external(&lrq_st);
+        sim.elaborate().expect("elaborate DEV3-S9b UVM");
+
+        // 1. RAR live is_multi_uop computes inclusive vector restart boundary (rob_idx - uop_idx) without resident uop_idx!
+        let mut reqs = [RAR_QUERY_ITEM_EMPTY; 3];
+        reqs[0] = RarQueryItem {
+            valid: true, tid: 0, slot: 0, lq_idx: 5, rob_idx: 20, uop_idx: 0,
+            is_multi_uop: false, paddr: 0x8000_0040, is_nc_or_device: false,
+            data_valid: false, requery: false, alloc_id: RAR_ALLOC_NONE,
+        };
+        sim.tick_parts(&mut [
+            (id_rrh, &mut || rar_rh.call([10])),
+            (id_raq, &mut || rar_aq.call(RarAllocAndQueryReq { len: 1, reqs, ld_wb_ptr: [0] })),
+        ]);
+        sim.tick_parts(&mut [(id_rrel, &mut || rar_rel.call(0x8000_0040))]);
+        reqs[0] = RarQueryItem {
+            valid: true, tid: 0, slot: 0, lq_idx: 2, rob_idx: 15, uop_idx: 3,
+            is_multi_uop: true, paddr: 0x8000_0040, is_nc_or_device: false,
+            data_valid: false, requery: false, alloc_id: RAR_ALLOC_NONE,
+        };
+        sim.tick_parts(&mut [(id_raq, &mut || rar_aq.call(RarAllocAndQueryReq { len: 1, reqs, ld_wb_ptr: [0] }))]);
+        let mut rresp = RarResp::default();
+        sim.tick_parts(&mut [(id_rrd, &mut || rresp = rar_rd.call(0))]);
+        assert!(rresp.violation && rresp.culprit_rob_idx == 15 && rresp.boundary_rob_idx == 12,
+            "LSQ-112/130: live is_multi_uop must compute boundary rob_idx - uop_idx = 12");
+
+        // 2. LRQ delayed_route_buf prefetches 64-bit route_slice via 1b fair bank turn!
+        let mut gitems = [LRQ_GEN_ITEM_EMPTY; 16];
+        gitems[0] = LrqGenItem {
+            valid: true, tid: 0,
+            uop: LrqUopInfo { tid: 0, rob_idx: 16, lq_idx: 6, lq_pos: 6, isvec: true, ..LRQ_UOP_INFO_EMPTY },
+            cause: C_DM, already_replay: false, route_slice: 0x0123_4567_89AB_CDEF,
+            ..LRQ_GEN_ITEM_EMPTY
+        };
+        let mut gresp = LrqGenAllocResp::default();
+        sim.tick_parts(&mut [
+            (id_lst, &mut || lrq_st.call(LrqStatusTick::empty())),
+            (id_lg, &mut || gresp = lrq_gen.call(LrqGenAllocReq { len: 1, items: gitems })),
+        ]);
+        let lslot = gresp.lrq_ids[0] as usize;
+        sim.tick_parts(&mut [(id_ldr, &mut || lrq_dr.call(LrqDelayedRouteReq { valid: true, tid: 0, lrq_idx: lslot }))]);
+        let mut dbuf = LrqDelayedRouteBuf::default();
+        sim.tick_parts(&mut [(id_ldrr, &mut || dbuf = lrq_dr_rd.call(()))]);
+        assert!(dbuf.valid && dbuf.lrq_idx == lslot && dbuf.route_slice == 0x0123_4567_89AB_CDEF,
+            "LSQ-128/133: delayed_route_buf must capture 64b route_slice");
     }
 }

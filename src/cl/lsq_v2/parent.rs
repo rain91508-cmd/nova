@@ -1641,7 +1641,7 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_su_vstd: Caller<
         (usize, u32, u8, u64),
-        (bool, [u8; VLENB], u16, u16, bool, u16),
+        (bool, [u8; VLENB], u16, u16, bool, u64),
     >,
     #[caller]
     pub c_su_fault_latch: Caller<(usize, u64), (bool, u16, FaultInfo)>,
@@ -2366,6 +2366,7 @@ impl<
                 lrq_idx,
                 line_paddr: paddr & !0x3F,
                 memory_type,
+                is_sequenced: false,
             };
             acct.waddr_len += 1;
         }
@@ -3342,6 +3343,7 @@ impl<
                             mb_index: s3.mb_index,
                             mb_valid: s3.mb_valid,
                             mb_fs_idx: crate::cl::lsq_v2::lrq::LRQ_FS_IDX_NONE,
+                            route_slice: 0,
                             cluster_id: s3.cluster_id,
                             iq_local_id: s3.iq_local_id,
                         },
@@ -3855,6 +3857,7 @@ impl<
                         mb_index: cand.mb_index,
                         mb_valid: cand.mb_valid,
                         mb_fs_idx: crate::cl::lsq_v2::lrq::LRQ_FS_IDX_NONE,
+                        route_slice: 0,
                         cluster_id: cand.cluster_id,
                         iq_local_id: cand.iq_local_id,
                     };
@@ -4734,7 +4737,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: std.vsq_pos,
                             mask: 0,
                             sta_done: true,
-                            reuse_elem_mask: 0,
+                            reuse_bank_to_elem: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
@@ -4788,7 +4791,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: std.vsq_pos,
                             mask: chain_bits,
                             sta_done: true,
-                            reuse_elem_mask: 0,
+                            reuse_bank_to_elem: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
@@ -5171,6 +5174,7 @@ if self.ext_dtlb_req.rdy()
                     bank_map: st.bank_map,
                     bank_to_reg: st.bank_to_reg,
                     elem_set: st.elem_set,
+                    bank_to_elem: st.bank_to_elem,
                     size: st.size,
                     memory_type: st.memory_type,
                     has_exception: st.fault.fault_valid,
@@ -5275,7 +5279,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
-                            reuse_elem_mask: wr.reuse_elem_mask,
+                            reuse_bank_to_elem: wr.reuse_bank_to_elem,
                             reuse_valid: true,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     } else if has_vstd && (delivered_mask & cflow_bit) == 0 {
@@ -5311,7 +5315,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
-                            reuse_elem_mask: 0,
+                            reuse_bank_to_elem: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }

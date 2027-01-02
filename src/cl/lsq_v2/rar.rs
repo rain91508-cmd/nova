@@ -36,7 +36,6 @@ pub struct RarEntry {
     pub free_queued: bool,
     pub tid: usize,
     pub rob_idx: u32,
-    pub uop_idx: u8,
     pub lq_idx: u32,
     pub released: bool,
     pub is_nc_or_device: bool,
@@ -48,7 +47,6 @@ pub const RAR_ENTRY_EMPTY: RarEntry = RarEntry {
     free_queued: false,
     tid: 0,
     rob_idx: 0,
-    uop_idx: 0,
     lq_idx: 0,
     released: false,
     is_nc_or_device: false,
@@ -62,6 +60,8 @@ pub struct RarQueryItem {
     pub lq_idx: u32,
     pub rob_idx: u32,
     pub uop_idx: u8,
+    /// Live multi-uop flag for inclusive vs. exclusive restart boundary (LSQ-112, LSQ-118).
+    pub is_multi_uop: bool,
     pub paddr: u64,
     pub is_nc_or_device: bool,
     pub data_valid: bool,
@@ -76,6 +76,7 @@ pub const RAR_QUERY_ITEM_EMPTY: RarQueryItem = RarQueryItem {
     lq_idx: 0,
     rob_idx: 0,
     uop_idx: 0,
+    is_multi_uop: false,
     paddr: 0,
     is_nc_or_device: false,
     data_valid: false,
@@ -660,7 +661,6 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
                                 free_queued: false,
                                 tid: req.tid,
                                 rob_idx: req.rob_idx,
-                                uop_idx: req.uop_idx,
                                 lq_idx: req.lq_idx,
                                 released: born_released,
                                 is_nc_or_device: req.is_nc_or_device,
@@ -677,15 +677,17 @@ impl<const RAR_SZ: usize, const NT: usize> LoadQueueRarCL<RAR_SZ, NT> {
                     }
 
                     let (culprit_rob, boundary_rob) = if violation {
-                        (
-                            req.rob_idx,
+                        let bnd = if req.is_multi_uop || req.uop_idx > 0 {
                             lq_support::pure::compute_vec_restart_boundary(
                                 self.state_rob_head[req.tid],
                                 req.rob_idx,
                                 req.uop_idx,
                                 self.rob_id_w,
-                            ),
-                        )
+                            )
+                        } else {
+                            req.rob_idx
+                        };
+                        (req.rob_idx, bnd)
                     } else {
                         (0, 0)
                     };

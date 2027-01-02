@@ -130,6 +130,83 @@ pub mod pure {
 
     /// Reconstruct full `PA_WIDTH`-bit physical address from `{ppn_hi, page_offset, fwd_hash}`
     /// by XOR-unfolding `ppn_lo = fwd_hash ^ fold(ppn_hi)` (PSQ §2/§3.5, LSQ-87/93).
+    /// N-bank (`PsqBanks in {2, 4}`) grant-before-offset residual steering capacity (LSQ-116):
+    /// `sum_b min(free_rows[b], port_budget.saturating_sub(fixed_writes[b]))`.
+    pub fn psq_steered_grant_capacity(
+        free_rows: &[usize; 4],
+        fixed_writes: &[usize; 4],
+        port_budget: usize,
+        banks: usize,
+    ) -> usize {
+        let mut cap = 0usize;
+        let mut b = 0usize;
+        while b < banks && b < 4 {
+            let rem_p = port_budget.saturating_sub(fixed_writes[b]);
+            let f = free_rows[b];
+            cap = cap.wrapping_add(if f < rem_p { f } else { rem_p });
+            b += 1;
+        }
+        cap
+    }
+
+    /// 5-tier PSQ bank write-grant priority arbitration (LSQ-122/129/134):
+    /// Tier 0: resolution
+    /// Tier 1: protected held writes (`vstd_write_aged` and `pair_write_aged`, alternating on contested service via `protected_turn`)
+    /// Tier 2: fresh `write_addr`
+    /// Tier 3: ordinary & first-attempt atomic paired scalar cflow writes
+    /// Tier 4: early park
+    /// Returns `(grant_res, grant_vstd_aged, grant_pair_aged, grant_waddr, grant_ord_cflow, grant_park, next_protected_turn)`.
+    pub fn psq_arb_5tier_bank(
+        budget: usize,
+        want_res: usize,
+        want_vstd_aged: bool,
+        want_pair_aged: bool,
+        want_waddr: usize,
+        want_ord_cflow: usize,
+        want_park: usize,
+        protected_turn: bool,
+    ) -> (usize, bool, bool, usize, usize, usize, bool) {
+        let mut rem = budget;
+        let g_res = if want_res < rem { want_res } else { rem };
+        rem -= g_res;
+
+        let mut g_vstd = false;
+        let mut g_pair = false;
+        let mut next_turn = protected_turn;
+        let contested = want_vstd_aged && want_pair_aged && rem == 1;
+        if rem > 0 {
+            if !protected_turn {
+                if want_vstd_aged && rem > 0 {
+                    g_vstd = true;
+                    rem -= 1;
+                }
+                if want_pair_aged && rem > 0 {
+                    g_pair = true;
+                    rem -= 1;
+                }
+            } else {
+                if want_pair_aged && rem > 0 {
+                    g_pair = true;
+                    rem -= 1;
+                }
+                if want_vstd_aged && rem > 0 {
+                    g_vstd = true;
+                    rem -= 1;
+                }
+            }
+            if contested {
+                next_turn = !protected_turn;
+            }
+        }
+
+        let g_wa = if want_waddr < rem { want_waddr } else { rem };
+        rem -= g_wa;
+        let g_cflow = if want_ord_cflow < rem { want_ord_cflow } else { rem };
+        rem -= g_cflow;
+        let g_park = if want_park < rem { want_park } else { rem };
+        (g_res, g_vstd, g_pair, g_wa, g_cflow, g_park, next_turn)
+    }
+
     pub fn reconstruct_paddr(ppn_hi: u32, page_offset: u16, fwd_hash: u16) -> u64 {
         let h_bits = FORWARD_HASH_BITS as u32;
         let h_mask = 1u16.wrapping_shl(h_bits).wrapping_sub(1);
@@ -190,8 +267,10 @@ pub struct PsqEntry {
     pub byte_present: u64,
     pub size: u8,
     pub data: [u8; VLENB],
-    /// Element set stored during address-ready -> data-ready tenancy (PSQ §2).
+    /// Element set stored during address-ready -> data-ready tenancy (compatibility mirror).
     pub elem_set: [u8; MAX_FLOW_NUM],
+    /// 64-bit bank-indexed local element ordinals (`VLENB x 4b`, LSQ-100/106/115).
+    pub bank_to_elem: u64,
     pub memory_type: u8,
     pub fault_priv: u8,
     pub cbo_class: u8,
@@ -230,6 +309,7 @@ pub const PSQ_ENTRY_EMPTY: PsqEntry = PsqEntry {
     size: 0,
     data: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
+    bank_to_elem: 0,
     memory_type: MEM_TYPE_CACHEABLE,
     fault_priv: 0,
     cbo_class: CBO_NONE,
@@ -556,6 +636,8 @@ pub struct PsqWriteAddrReq {
     pub bank_map: [BankByteEntry; VLENB],
     pub bank_to_reg: [u8; VLENB],
     pub elem_set: [u8; MAX_FLOW_NUM],
+    /// 64-bit bank-indexed local element ordinals (LSQ-100/106/115).
+    pub bank_to_elem: u64,
     pub size: u8,
     pub memory_type: u8,
     pub has_exception: bool,
@@ -583,7 +665,8 @@ pub struct PsqWriteAddrResp {
     /// element-set write; the set returns here for the
     /// vstd reuse latch.
     pub park_reused: bool,
-    pub reuse_elem_mask: u16,
+    /// 64-bit bank-indexed local element ordinals returned on park reuse (LSQ-100/106/115).
+    pub reuse_bank_to_elem: u64,
     /// True when bank write-grant budget (3W/bank) denied this call (not free_list_empty, LSQ-84).
     pub bank_stalled: bool,
 }
@@ -839,6 +922,7 @@ pub struct PsqVstdLatchState {
     pub ps_idx: usize,
     pub alloc_gen: u8,
     pub elem_set: [u8; MAX_FLOW_NUM],
+    pub bank_to_elem: u64,
 }
 
 pub const PSQ_VSTD_LATCH_EMPTY: PsqVstdLatchState = PsqVstdLatchState {
@@ -848,6 +932,7 @@ pub const PSQ_VSTD_LATCH_EMPTY: PsqVstdLatchState = PsqVstdLatchState {
     ps_idx: 0,
     alloc_gen: 0,
     elem_set: [0; MAX_FLOW_NUM],
+    bank_to_elem: 0,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1336,6 +1421,13 @@ pub struct PhysicalStoreQueueCL<
     /// False = drain turn, true = VStd 1-cycle-ahead turn; toggles on capture.
     #[state(default = [false; PSQ_BANKS])]
     pub bg_read_turn: [bool; PSQ_BANKS],
+    /// Sticky 1b protected-write flags & contested turn toggle (LSQ-116/122/129/134).
+    #[state(default = [false; PSQ_BANKS])]
+    pub vstd_write_aged: [bool; PSQ_BANKS],
+    #[state(default = false)]
+    pub pair_write_aged: bool,
+    #[state(default = false)]
+    pub protected_turn: bool,
     /// Held 1-cycle-ahead VStd `elem_set` prefetch request & captured 64b operand latch (LSQ-84/95).
     #[state(default = PSQ_VSTD_PREFETCH_EMPTY)]
     pub pending_vstd_req_hold: PsqVstdPrefetchReq,
@@ -1401,7 +1493,7 @@ pub struct PhysicalStoreQueueCL<
     #[pending]
     pending_reserve: PendingBatch<PsqReserveCreditsReq, 8>,
     #[pending(vis = bypass)]
-    pending_waddr: PendingBatch<(PsqWriteAddrReq, usize), PSQ_STA_PORTS>,
+    pending_waddr: PendingBatch<(PsqWriteAddrReq, usize, bool), PSQ_STA_PORTS>,
     #[pending]
     pending_wdata: PendingBatch<(PsqWriteDataReq, usize), PSQ_STD_PORTS>,
     #[pending]
@@ -1566,10 +1658,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
     fn pending_bank_usage(&self) -> ([usize; PSQ_BANKS], [usize; PSQ_BANKS]) {
         let mut alloc_used = [0usize; PSQ_BANKS];
         let mut write_used = [0usize; PSQ_BANKS];
-        for (_, slot) in self.pending_waddr.iter() {
+        for (_, slot, reused_park) in self.pending_waddr.iter() {
             if *slot < PSQ_SZ {
                 let b = self.slot_bank(*slot);
-                alloc_used[b] = alloc_used[b].wrapping_add(1);
+                if !*reused_park {
+                    alloc_used[b] = alloc_used[b].wrapping_add(1);
+                }
                 write_used[b] = write_used[b].wrapping_add(1);
             }
         }
@@ -1769,11 +1863,35 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 free_list_empty: false,
                 alloc_gen: 0,
                 park_reused: false,
-                reuse_elem_mask: 0,
+                reuse_bank_to_elem: 0,
                 bank_stalled: false,
             };
         }
-        let (slot, bank_stalled) = self.preview_bank_alloc();
+        // Check for an existing park entry first so park reuse succeeds even at 0 free rows (LSQ-116).
+        let mut park_slot = PSQ_SZ;
+        if self.uop_meta[mi].addr_arrived_cnt == 0 {
+            let mut pi = 0usize;
+            while pi < PSQ_SZ {
+                let pe = self.entries[pi];
+                if pe.allocated && pe.data_only && pe.tid == req.tid && pe.vsq_pos == req.vsq_pos {
+                    park_slot = pi;
+                    break;
+                }
+                pi += 1;
+            }
+        }
+        let (slot, park_reused, bank_stalled) = if park_slot < PSQ_SZ {
+            let (_, write_used) = self.pending_bank_usage();
+            let pbk = self.slot_bank(park_slot);
+            if write_used[pbk] < PSQ_BANK_WRITE_BUDGET {
+                (park_slot, true, false)
+            } else {
+                (PSQ_SZ, false, true)
+            }
+        } else {
+            let (s, bs) = self.preview_bank_alloc();
+            (s, false, bs)
+        };
         if slot >= PSQ_SZ {
             return PsqWriteAddrResp {
                 ok: false,
@@ -1781,43 +1899,19 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 free_list_empty: !bank_stalled,
                 alloc_gen: 0,
                 park_reused: false,
-                reuse_elem_mask: 0,
+                reuse_bank_to_elem: 0,
                 bank_stalled,
             };
         }
         let alloc_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & PSQ_ALLOC_GEN_MASK;
-        let mut park_reused = false;
-        if self.uop_meta[mi].addr_arrived_cnt == 0 {
-            let mut pi = 0usize;
-            while pi < PSQ_SZ {
-                let pe = self.entries[pi];
-                if pe.allocated && pe.data_only && pe.tid == req.tid && pe.vsq_pos == req.vsq_pos {
-                    park_reused = true;
-                    break;
-                }
-                pi += 1;
-            }
-        }
-        self.pending_waddr.push((req, slot));
+        self.pending_waddr.push((req, slot, park_reused));
         PsqWriteAddrResp {
             ok: true,
             ps_idx: slot as u32,
             free_list_empty: false,
             alloc_gen,
             park_reused,
-            reuse_elem_mask: if park_reused {
-                let mut em = 0u16;
-                let mut ei = 0usize;
-                while ei < MAX_FLOW_NUM {
-                    if req.elem_set[ei] != 0 {
-                        em |= 1u16.wrapping_shl(ei as u32);
-                    }
-                    ei += 1;
-                }
-                em
-            } else {
-                0
-            },
+            reuse_bank_to_elem: if park_reused { req.bank_to_elem } else { 0 },
             bank_stalled: false,
         }
     }
@@ -4167,7 +4261,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         if self.drain_deny_cnt[dr_bk] < 7 {
                             self.drain_deny_cnt[dr_bk] += 1;
                         }
-                        if self.drain_deny_cnt[dr_bk] as usize >= MAX_DRAIN_DENIALS {
+                        if self.drain_deny_cnt[dr_bk] as usize >= MAX_DRAIN_DENIALS
+                            && self.staged_drain_pa.len < 4
+                        {
                             self.drain_reserve_bank[dr_bk] = true;
                         }
                         break;
@@ -4743,10 +4839,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
         // 12. write_addr STA allocation + STA credit release + summary counters + 4-bit alloc_gen (§3.1).
         let mut sta_pipe_idx = 0usize;
-        for (wa, slot) in self.pending_waddr.drain() {
+        for (wa, slot, reused_park) in self.pending_waddr.drain() {
             let slot_bk = slot & (PSQ_BANKS - 1);
             let slot_loc = slot / PSQ_BANKS;
-            bank_alloc_cnt[slot_bk] = bank_alloc_cnt[slot_bk].wrapping_add(1);
+            if !reused_park {
+                bank_alloc_cnt[slot_bk] = bank_alloc_cnt[slot_bk].wrapping_add(1);
+            }
             let mut redirected = false;
             let mut r_i = 0usize;
             while r_i < redir_len {
@@ -4859,6 +4957,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 } else {
                     wa.elem_set
                 },
+                bank_to_elem: if park_idx < PSQ_SZ && self.uop_meta[mi].addr_arrived_cnt == 0 {
+                    0
+                } else {
+                    wa.bank_to_elem
+                },
                 memory_type: wa.memory_type,
                 fault_priv: wa.priv_mode,
                 cbo_class: wa.cbo_class,
@@ -4927,6 +5030,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
             }
 
+            // Phase-gated streaming assert (LSQ-122/129): only check once phase == released (sta_done).
+            if self.uop_meta[mi].sta_done {
+                assert!(
+                    self.uop_meta[mi].addr_arrived_cnt <= self.uop_meta[mi].ps_ls_elem_latched,
+                    "PSQ §3.1: addr_arrived_cnt > psLsElem_latched after phase == released"
+                );
+            }
+
             // Refresh 3 decoded ready flags (LSQ-66/67).
             {
                 let m = self.uop_meta[mi];
@@ -4939,6 +5050,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
 
             if park_idx < PSQ_SZ
+                && park_idx != slot
                 && self.uop_meta[mi].sta_done
                 && self.uop_meta[mi].addr_arrived_cnt >= self.uop_meta[mi].ps_ls_elem_latched
             {
@@ -5269,6 +5381,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         ps_idx: vp.ps_idx,
                         alloc_gen: vp.alloc_gen,
                         elem_set: self.entries[vp.ps_idx].elem_set,
+                        bank_to_elem: self.entries[vp.ps_idx].bank_to_elem,
                     };
                     self.pending_vstd_req_hold = PSQ_VSTD_PREFETCH_EMPTY;
                     self.drain_deny_cnt[vbk] = 0;
@@ -5278,7 +5391,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     if self.drain_deny_cnt[vbk] < 7 {
                         self.drain_deny_cnt[vbk] += 1;
                     }
-                    if self.drain_deny_cnt[vbk] as usize >= MAX_DRAIN_DENIALS {
+                    if self.drain_deny_cnt[vbk] as usize >= MAX_DRAIN_DENIALS
+                        && !self.state_vstd_latch.valid
+                    {
                         self.drain_reserve_bank[vbk] = true;
                     }
                 }

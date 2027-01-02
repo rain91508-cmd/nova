@@ -8,7 +8,11 @@ use crate::isa::gen::isa_config;
 pub const VLEN: usize = isa_config::VLEN; // 128
 pub const VLENB: usize = VLEN / 8; // 16
 pub const MAX_FLOW_NUM: usize = VLEN / 8; // 16
-pub const UOP_NUM_MAX: usize = 64;
+/// RVV §7.8 data-uop envelope: `(nf + 1) * max(1, data_EMUL) <= 8` (LSQ-112/118/125).
+pub const MAX_DATA_UOPS: usize = 8;
+/// Maximum index-operand beats for indexed vector instructions (LSQ-112/118/125).
+pub const MAX_INDEX_BEATS: usize = 64;
+pub const UOP_NUM_MAX: usize = MAX_INDEX_BEATS;
 pub const MIN_SEGMENT_CHUNK_SLOTS: usize = 8;
 pub const MIN_COMPLETION_CREDITS_PER_THREAD: usize = 9;
 pub const NS_LS_ELEM_W: usize = ceil_log2(MAX_FLOW_NUM) + 1; // 5
@@ -442,8 +446,8 @@ impl LsqV2Config {
         {
             return Err("CompletionQueueEntries must be a power of two >= 9 * NumEnabledThreads");
         }
-        if self.psq_banks == 0 || self.psq_size % self.psq_banks != 0 {
-            return Err("PsqBanks must be >= 1 and divide PSQSize");
+        if (self.psq_banks != 2 && self.psq_banks != 4) || self.psq_size % self.psq_banks != 0 {
+            return Err("PsqBanks must be in {2, 4} and divide PSQSize");
         }
         if self.psq_data_read_ports_per_bank == 0 || self.psq_data_read_ports_per_bank > LOAD_PORTS {
             return Err("PsqDataReadPortsPerBank must be in 1..=LoadPorts");

@@ -48,8 +48,10 @@ pub struct CoalescedCflow {
     pub reg_to_bank: [u8; VLENB],
     /// For each present bank `bk` in `bank_map`, source reg byte `0..VLENB` for vector stores.
     pub bank_to_reg: [u8; VLENB],
-    /// Element indices mapped into this cflow (ascending, for PSQ `elem_set`).
+    /// Element indices mapped into this cflow (ascending, compatibility mirror).
     pub elem_set: [u8; MAX_FLOW_NUM],
+    /// 64-bit bank-indexed local element ordinals (`4b x 16 banks`, LSQ-100/106/115).
+    pub bank_to_elem: u64,
     pub elem_count: u8,
     pub misaligned: bool,
     pub fault_elem: u16,
@@ -66,6 +68,7 @@ pub const COALESCED_CFLOW_EMPTY: CoalescedCflow = CoalescedCflow {
     reg_to_bank: [0; VLENB],
     bank_to_reg: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
+    bank_to_elem: 0,
     elem_count: 0,
     misaligned: false,
     fault_elem: 0,
@@ -737,7 +740,10 @@ pub mod pure {
                     chunk_idx,
                     e,
                 );
-                let misaligned = (vaddr % (eew_bytes as u64)) != 0;
+                let data_bytes = crate::cl::lsq_v2::vector_lsq::pure::normalized_data_bytes(
+                    vec_mode, eew, sew,
+                ) as usize;
+                let misaligned = (vaddr % (data_bytes as u64)) != 0;
                 let line_va = vaddr & !0x3F;
                 let line_off = (vaddr & 0x3F) as usize;
 
@@ -768,7 +774,7 @@ pub mod pure {
                         if !plan.cflows[c].misaligned && plan.cflows[c].line_vaddr == line_va {
                             let mut conflict = false;
                             let mut b = 0usize;
-                            while b < eew_bytes {
+                            while b < data_bytes {
                                 let bank = (line_off + b) % VLENB;
                                 if plan.cflows[c].bank_map[bank].present {
                                     conflict = true;
@@ -792,7 +798,7 @@ pub mod pure {
                         plan.count += 1;
                     }
                     let mut b = 0usize;
-                    while b < eew_bytes {
+                    while b < data_bytes {
                         let off = line_off + b;
                         let bank = off % VLENB;
                         let bankaddr = (off / VLENB) as u8;
@@ -800,6 +806,10 @@ pub mod pure {
                             present: true,
                             bankaddr,
                         };
+                        let shift = (bank * 4) as u32;
+                        let cleared = plan.cflows[target].bank_to_elem & !(0xFu64.wrapping_shl(shift));
+                        plan.cflows[target].bank_to_elem =
+                            cleared | (((local_e as u64) & 0xF).wrapping_shl(shift));
                         let reg_byte = local_e.wrapping_mul(lane_bytes).wrapping_add(b);
                         if reg_byte < VLENB {
                             plan.cflows[target].reg_byte_mask |= 1u16.wrapping_shl(reg_byte as u32);
@@ -818,6 +828,14 @@ pub mod pure {
             step += 1;
         }
         plan
+    }
+
+    /// Decode source/dest byte offset from packed 64-bit `bank_to_elem` (LSQ-100/106/115):
+    /// `local_ord * data_bytes + (bank mod data_bytes)`.
+    pub fn route_bank_from_bank_to_elem(bank_to_elem: u64, bank: usize, data_bytes: usize) -> usize {
+        let db = if data_bytes == 0 { 1 } else { data_bytes };
+        let local_ord = (bank_to_elem.wrapping_shr((bank * 4) as u32) & 0xF) as usize;
+        local_ord.wrapping_mul(db).wrapping_add(bank % db)
     }
 
     /// LoadUnit §3.4 cause priority rank (smaller = higher priority):
@@ -2117,6 +2135,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     lq_idx: p.uop.lq_idx,
                     rob_idx: p.uop.rob_idx,
                     uop_idx: p.uop.uop_idx,
+                    is_multi_uop: p.uop.is_multi_uop,
                     paddr: p.line_paddr,
                     is_nc_or_device: false,
                     data_valid: false,
@@ -2137,6 +2156,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
             lq_idx: p.uop.lq_idx,
             rob_idx: p.uop.rob_idx,
             uop_idx: p.uop.uop_idx,
+            is_multi_uop: p.uop.is_multi_uop,
             paddr: p.line_paddr,
             is_nc_or_device: !types::pure::is_cacheable(p.memory_type),
             data_valid: false,
@@ -3300,6 +3320,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                         paddr_valid: p.tlb_done && !p.fault.fault_valid,
                         vaddr: p.vaddr,
                         line_paddr: p.line_paddr,
+                        page_offset: (p.vaddr & 0x0FFF) as u16,
                         bank_map: p.bank_map,
                         vec_reg_byte_mask: p.vec_reg_byte_mask,
                         vec_reg_to_bank: p.vec_reg_to_bank,

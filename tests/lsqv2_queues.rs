@@ -702,6 +702,7 @@ fn lrq_partial_accept_echo_hold_wakes_diversion_and_breaker() {
                 lrq_idx: 2,
                 line_paddr: 0x4000_0000,
                 memory_type: MEM_TYPE_DEVICE_IO,
+                is_sequenced: false,
             };
             waddr.call(LrqWriteAddrReq { len: 1, items });
         }),
@@ -1270,4 +1271,298 @@ fn dev3_s4_lrq_fence_replace_smf_snap_psq_bank_and_s0_hold() {
     assert!(fired[0], "C_ST_FENCE must wake on F1(4)->F2(8) replacement for sq_snap=6");
     assert!(fired[1], "C_SMF_SNAP must wake when resp_frontier reaches 5");
     assert!(fired[2], "C_PSQ_BANK held candidate must fire once s0_busy_mask clears");
+}
+
+#[test]
+fn dev3_s9b_lrq_w53_step1_w35_3way_exc_scanner_and_delayed_route_buf() {
+    use nova::cl::lsq_v2::lrq::{
+        LoadQueueReplayCL, LrqDelayedRouteBuf, LrqDelayedRouteReq, LrqEchoBatch, LrqEchoItem,
+        LrqExcScanReq, LrqExcScanResult, LrqGenAllocReq, LrqSquashReq, LrqStatusTick,
+        LrqWriteAddrItem, LrqWriteAddrReq, C_SO, C_TM, LRQ_ECHO_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY,
+        LRQ_WRITE_ADDR_ITEM_EMPTY,
+    };
+    use nova::cl::lsq_v2::types::MEM_TYPE_DEVICE_IO;
+
+    let mut sim = Sim::new();
+    let lrq = sim.add_named("lrq_s9b", LoadQueueReplayCL::<12, 1>::construct_with_kill_settlement(7, 7));
+    let sink = sim.add_named("lrq_s9b_sink", LrqSinkCL::construct());
+    {
+        let mut l = lrq.borrow_mut();
+        bind(&mut l.out_reissue, &sink, LrqSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, LrqSinkCL::recv_kill_ref());
+        bind(&mut l.out_breaker, &sink, LrqSinkCL::recv_breaker_ref());
+        bind(&mut l.out_free_edge, &sink, LrqSinkCL::recv_fe_ref());
+    }
+
+    let mut gen: Caller<LrqGenAllocReq, _> = Caller::unbound();
+    let mut waddr: Caller<LrqWriteAddrReq, ()> = Caller::unbound();
+    let mut sq: Caller<LrqSquashReq, ()> = Caller::unbound();
+    let mut w53: Caller<LrqEchoBatch<3>, ()> = Caller::unbound();
+    let mut st_c: Caller<LrqStatusTick<1>, ()> = Caller::unbound();
+    let mut dr_req: Caller<LrqDelayedRouteReq, ()> = Caller::unbound();
+    let mut dr_rd: Caller<(), LrqDelayedRouteBuf> = Caller::unbound();
+    let mut sc_req: Caller<LrqExcScanReq, ()> = Caller::unbound();
+    let mut sc_rd: Caller<(), LrqExcScanResult> = Caller::unbound();
+
+    bind(&mut gen, &lrq, LoadQueueReplayCL::<12, 1>::generation_alloc_ref());
+    bind(&mut waddr, &lrq, LoadQueueReplayCL::<12, 1>::write_resolved_addr_ref());
+    bind(&mut sq, &lrq, LoadQueueReplayCL::<12, 1>::squash_cancel_ref());
+    bind(&mut w53, &lrq, LoadQueueReplayCL::<12, 1>::pass_kill_settled_ref());
+    bind(&mut st_c, &lrq, LoadQueueReplayCL::<12, 1>::update_status_ref());
+    bind(&mut dr_req, &lrq, LoadQueueReplayCL::<12, 1>::request_delayed_route_prefetch_ref());
+    bind(&mut dr_rd, &lrq, LoadQueueReplayCL::<12, 1>::read_delayed_route_buf_ref());
+    bind(&mut sc_req, &lrq, LoadQueueReplayCL::<12, 1>::start_exc_scan_ref());
+    bind(&mut sc_rd, &lrq, LoadQueueReplayCL::<12, 1>::read_exc_scan_result_ref());
+
+    let id_gen = sim.declare_external(&gen);
+    let id_wa = sim.declare_external(&waddr);
+    let id_sq = sim.declare_external(&sq);
+    let id_w53 = sim.declare_external(&w53);
+    let id_st = sim.declare_external(&st_c);
+    let id_dr = sim.declare_external(&dr_req);
+    let id_drrd = sim.declare_external(&dr_rd);
+    let id_sc = sim.declare_external(&sc_req);
+    let id_scrd = sim.declare_external(&sc_rd);
+    sim.elaborate().expect("elaborate DEV3-S9b LRQ");
+
+    // 1. Allocate 3 vector entries:
+    //    slot 0: lq_idx=10 (first pass, scheduled=true) -> test LSQ-136 same-cycle squash + W53!
+    //    slot 1: lq_idx=4, fs_idx=5, uop_idx=0 (unsequenced vector device hit on W35 -> LSQ-146!)
+    //    slot 2: lq_idx=5, fs_idx=5, uop_idx=1 (segment field 1, route_slice=0xDEAD_BEEF_1234_5678)
+    let mut items = [LRQ_GEN_ITEM_EMPTY; 16];
+    items[0].valid = true;
+    items[0].uop.lq_idx = 10;
+    items[0].uop.rob_idx = 10;
+    items[0].uop.isvec = true;
+    items[0].uop.is_multi_uop = true;
+    items[0].already_replay = false;
+
+    items[1].valid = true;
+    items[1].uop.lq_idx = 4;
+    items[1].uop.rob_idx = 4;
+    items[1].uop.uop_idx = 0;
+    items[1].uop.isvec = true;
+    items[1].mb_fs_idx = 5;
+    items[1].cause = C_TM;
+    items[1].already_replay = false;
+
+    items[2].valid = true;
+    items[2].uop.lq_idx = 5;
+    items[2].uop.rob_idx = 5;
+    items[2].uop.uop_idx = 1;
+    items[2].uop.isvec = true;
+    items[2].mb_fs_idx = 5;
+    items[2].route_slice = 0xDEAD_BEEF_1234_5678;
+    items[2].cause = C_TM;
+    items[2].already_replay = true;
+
+    let mut ids = [0u32; 16];
+    sim.tick_parts(&mut [(id_gen, &mut || {
+        let r = gen.call(LrqGenAllocReq { len: 3, items });
+        assert_eq!(r.accepted_len, 3);
+        ids = r.lrq_ids;
+    })]);
+    let s0 = ids[0] as usize;
+    let s1 = ids[1] as usize;
+    let s2 = ids[2] as usize;
+    sim.tick();
+    assert_eq!(lrq.borrow().free_count(), 9);
+
+    // 2. LSQ-136: same-cycle squash(lq_snap=10) + W53 pass_kill_settled(s0) must free s0 immediately!
+    sim.tick_parts(&mut [
+        (id_sq, &mut || sq.call(LrqSquashReq { tid: 0, lq_snap: 10, include_inst: true })),
+        (id_w53, &mut || {
+            let mut b = [LRQ_ECHO_ITEM_EMPTY; 3];
+            b[0] = LrqEchoItem { tid: 0, lrq_idx: s0 };
+            w53.call(LrqEchoBatch { len: 1, items: b });
+        }),
+    ]);
+    sim.tick();
+    assert!(!lrq.borrow().entries[s0].allocated, "LSQ-136: same-cycle squash + W53 must free row cleanly");
+
+    // 3. LSQ-146: W35 unsequenced vector side_effect hit clears scheduled/pass_in_flight & parks under C_SO + blocking=true!
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        let mut wi = [LRQ_WRITE_ADDR_ITEM_EMPTY; 3];
+        wi[0] = LrqWriteAddrItem {
+            valid: true, tid: 0, lrq_idx: s1, line_paddr: 0x4000_0040,
+            memory_type: MEM_TYPE_DEVICE_IO, is_sequenced: false,
+        };
+        waddr.call(LrqWriteAddrReq { len: 1, items: wi });
+    })]);
+    {
+    sim.tick();
+        let e1 = lrq.borrow().entries[s1];
+        assert!(!e1.scheduled && !e1.pass_in_flight && e1.cause == C_SO && e1.blocking);
+        assert_eq!(e1.resolved_addr.page_offset, 0x0040);
+    }
+
+    // 4. LSQ-128/133: delayed_route_buf prefetch loads s2's route_slice.
+    sim.tick_parts(&mut [(id_dr, &mut || dr_req.call(LrqDelayedRouteReq { valid: true, tid: 0, lrq_idx: s2 }))]);
+    let mut drb = LrqDelayedRouteBuf::default();
+    sim.tick_parts(&mut [(id_drrd, &mut || drb = dr_rd.call(()))]);
+    assert!(drb.valid && drb.lrq_idx == s2 && drb.route_slice == 0xDEAD_BEEF_1234_5678);
+
+    // 5. LSQ-138/142/147: state_exc_scanner trap scan with trap_bound=1 counts both field 0 (s1) & field 1 (s2)!
+    let st = LrqStatusTick::<1>::empty();
+    sim.tick_parts(&mut [
+        (id_st, &mut || st_c.call(st)),
+        (id_sc, &mut || sc_req.call(LrqExcScanReq { tid: 0, mode_trap: true, fs_idx: 5, trap_bound: 1 })),
+    ]);
+    let mut res = LrqExcScanResult::default();
+    for _ in 0..16 {
+        sim.tick_parts(&mut [(id_scrd, &mut || res = sc_rd.call(()))]);
+        if res.valid {
+            break;
+        }
+    }
+    assert!(res.valid && res.mode_trap && res.fs_idx == 5 && res.count == 2,
+        "LSQ-147 trap_bound=chunk_end_uop_idx must count both segment fields (got {:?})", res);
+}
+
+
+#[test]
+fn dev3_s9b_lrq_w53_step1_w35_diversion_and_exc_scanner() {
+    use nova::cl::lsq_v2::lrq::{
+        LrqEchoBatch, LrqEchoItem, LrqExcScanReq, LrqExcScanResult, LrqGenAllocReq, LrqGenItem,
+        LrqSquashReq, LrqStatusTick, LrqUopInfo, LrqWriteAddrItem, LrqWriteAddrReq, C_SO, C_TM,
+        LRQ_ECHO_ITEM_EMPTY, LRQ_GEN_ITEM_EMPTY, LRQ_UOP_INFO_EMPTY, LRQ_WRITE_ADDR_ITEM_EMPTY,
+    };
+    use nova::cl::lsq_v2::types::MEM_TYPE_DEVICE_IO;
+
+    let mut sim = Sim::new();
+    let lrq = sim.add_named("lrq_s9b", LoadQueueReplayCL::<24, 2>::construct_with_kill_settlement(6, 7));
+    let sink = sim.add_named("sink_s9b", LrqSinkCL::construct());
+    {
+        let mut l = lrq.borrow_mut();
+        bind(&mut l.out_reissue, &sink, LrqSinkCL::recv_reissue_ref());
+        bind(&mut l.out_kill_cflow, &sink, LrqSinkCL::recv_kill_ref());
+        bind(&mut l.out_breaker, &sink, LrqSinkCL::recv_breaker_ref());
+        bind(&mut l.out_free_edge, &sink, LrqSinkCL::recv_fe_ref());
+    }
+
+    let mut gen: Caller<LrqGenAllocReq, LrqGenAllocResp> = Caller::unbound();
+    let mut waddr: Caller<LrqWriteAddrReq, ()> = Caller::unbound();
+    let mut sq: Caller<LrqSquashReq, ()> = Caller::unbound();
+    let mut w53: Caller<LrqEchoBatch<3>, ()> = Caller::unbound();
+    let mut st_c: Caller<LrqStatusTick<2>, ()> = Caller::unbound();
+    let mut scan_start: Caller<LrqExcScanReq, ()> = Caller::unbound();
+    let mut scan_rd: Caller<(), LrqExcScanResult> = Caller::unbound();
+
+    bind(&mut gen, &lrq, LoadQueueReplayCL::<24, 2>::generation_alloc_ref());
+    bind(&mut waddr, &lrq, LoadQueueReplayCL::<24, 2>::write_resolved_addr_ref());
+    bind(&mut sq, &lrq, LoadQueueReplayCL::<24, 2>::squash_cancel_ref());
+    bind(&mut w53, &lrq, LoadQueueReplayCL::<24, 2>::pass_kill_settled_ref());
+    bind(&mut st_c, &lrq, LoadQueueReplayCL::<24, 2>::update_status_ref());
+    bind(&mut scan_start, &lrq, LoadQueueReplayCL::<24, 2>::start_exc_scan_ref());
+    bind(&mut scan_rd, &lrq, LoadQueueReplayCL::<24, 2>::read_exc_scan_result_ref());
+
+    let id_gen = sim.declare_external(&gen);
+    let id_wa = sim.declare_external(&waddr);
+    let id_sq = sim.declare_external(&sq);
+    let id_w53 = sim.declare_external(&w53);
+    let id_st = sim.declare_external(&st_c);
+    let id_ss = sim.declare_external(&scan_start);
+    let id_sr = sim.declare_external(&scan_rd);
+    sim.elaborate().expect("elaborate DEV3-S9b LRQ");
+
+    // 1. LSQ-136: same-cycle squash_cancel + W53 pass_kill_settled on scheduled pass clears & frees cleanly!
+    let mut items = [LRQ_GEN_ITEM_EMPTY; 16];
+    items[0] = LrqGenItem {
+        valid: true,
+        tid: 0,
+        uop: LrqUopInfo { tid: 0, rob_idx: 10, lq_idx: 2, lq_pos: 2, ..LRQ_UOP_INFO_EMPTY },
+        cause: C_TM,
+        already_replay: false,
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    let mut resp = LrqGenAllocResp::default();
+    sim.tick_parts(&mut [(id_gen, &mut || resp = gen.call(LrqGenAllocReq { len: 1, items }))]);
+    assert_eq!(resp.accepted_len, 1);
+    let slot0 = resp.lrq_ids[0] as usize;
+    sim.tick();
+    assert!(lrq.borrow().entries[slot0].scheduled);
+
+    let mut ks = [LRQ_ECHO_ITEM_EMPTY; 3];
+    ks[0] = LrqEchoItem { tid: 0, lrq_idx: slot0 };
+    sim.tick_parts(&mut [
+        (id_sq, &mut || sq.call(LrqSquashReq { tid: 0, lq_snap: 2, include_inst: true })),
+        (id_w53, &mut || w53.call(LrqEchoBatch { len: 1, items: ks })),
+    ]);
+    sim.tick();
+    assert!(!lrq.borrow().entries[slot0].allocated, "LSQ-136: same-cycle squash + W53 must clear scheduled and free");
+
+    // 2. LSQ-146: unsequenced vector replay hitting device at W35 clears pass_in_flight and parks under C_SO!
+    items[0] = LrqGenItem {
+        valid: true,
+        tid: 0,
+        uop: LrqUopInfo {
+            tid: 0, rob_idx: 12, uop_idx: 1, lq_idx: 4, lq_pos: 4, isvec: true, is_multi_uop: true,
+            ..LRQ_UOP_INFO_EMPTY
+        },
+        cause: C_TM,
+        already_replay: true,
+        mb_valid: true,
+        mb_fs_idx: 5,
+        ..LRQ_GEN_ITEM_EMPTY
+    };
+    sim.tick_parts(&mut [(id_gen, &mut || resp = gen.call(LrqGenAllocReq { len: 1, items }))]);
+    let slot1 = resp.lrq_ids[0] as usize;
+    sim.tick();
+    lrq.borrow_mut().entries[slot1].pass_in_flight = true;
+    let mut wa_items = [LRQ_WRITE_ADDR_ITEM_EMPTY; 3];
+    wa_items[0] = LrqWriteAddrItem {
+        valid: true, tid: 0, lrq_idx: slot1, line_paddr: 0x4000_0140,
+        memory_type: MEM_TYPE_DEVICE_IO, is_sequenced: false,
+    };
+    sim.tick_parts(&mut [(id_wa, &mut || waddr.call(LrqWriteAddrReq { len: 1, items: wa_items }))]);
+    {
+    sim.tick();
+        let e = lrq.borrow().entries[slot1];
+        assert!(!e.pass_in_flight && !e.scheduled && e.cause == C_SO && e.blocking,
+            "LSQ-146: W35 unsequenced vector device hit must clear pass_in_flight and park in C_SO");
+        assert_eq!(e.resolved_addr.page_offset, 0x140);
+    }
+
+    // 3. LSQ-138/142/147: state_exc_scanner counts segment trap_bound across field 0 (uop 0) & field 1 (uop 1)
+    //    and services simultaneous FOF + trap level requests cleanly!
+    items[0] = LrqGenItem {
+        valid: true, tid: 0,
+        uop: LrqUopInfo { tid: 0, rob_idx: 13, uop_idx: 0, lq_idx: 5, lq_pos: 5, isvec: true, ..LRQ_UOP_INFO_EMPTY },
+        cause: C_TM, already_replay: true, mb_valid: true, mb_fs_idx: 5, ..LRQ_GEN_ITEM_EMPTY
+    };
+    items[1] = LrqGenItem {
+        valid: true, tid: 0,
+        uop: LrqUopInfo { tid: 0, rob_idx: 14, uop_idx: 2, lq_idx: 6, lq_pos: 6, isvec: true, ..LRQ_UOP_INFO_EMPTY },
+        cause: C_TM, already_replay: true, mb_valid: true, mb_fs_idx: 5, ..LRQ_GEN_ITEM_EMPTY
+    };
+    sim.tick_parts(&mut [(id_gen, &mut || resp = gen.call(LrqGenAllocReq { len: 2, items }))]);
+    assert_eq!(resp.accepted_len, 2);
+
+    // Start trap scan with trap_bound=1 (covers uop 0 and uop 1, excludes uop 2) + simultaneous FOF scan (all 3)!
+    sim.tick_parts(&mut [
+        (id_st, &mut || st_c.call(LrqStatusTick::empty())),
+        (id_ss, &mut || {
+            scan_start.call(LrqExcScanReq { tid: 0, mode_trap: true, fs_idx: 5, trap_bound: 1 });
+            scan_start.call(LrqExcScanReq { tid: 0, mode_trap: false, fs_idx: 5, trap_bound: 7 });
+        }),
+    ]);
+    let mut got_trap = false;
+    let mut got_fof = false;
+    for _ in 0..80 {
+        let mut r = LrqExcScanResult::default();
+        sim.tick_parts(&mut [(id_sr, &mut || r = scan_rd.call(()))]);
+        if r.valid && r.fs_idx == 5 {
+            if r.mode_trap {
+                assert_eq!(r.count, 2, "LSQ-147: trap_bound=1 must count uop 0 and uop 1 only");
+                got_trap = true;
+            } else {
+                assert_eq!(r.count, 3, "LSQ-147: FOF scan must count all 3 live rows");
+                got_fof = true;
+            }
+        }
+        if got_trap && got_fof {
+            break;
+        }
+    }
+    assert!(got_trap && got_fof, "both simultaneous trap and FOF scans must complete");
 }

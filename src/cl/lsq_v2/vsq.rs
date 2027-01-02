@@ -6,7 +6,7 @@
 //! are monotone extended `u64` counters; `VSQIdW = ceil_log2(VSQ_SZ / NT) + 2`.
 
 use crate::cl::lsq_v2::config::{
-    MAX_FLOW_NUM, STORE_ADDR_PORTS, STORE_INSERT_PORTS, UOP_NUM_MAX, VSQ_WALK_CHUNK,
+    MAX_DATA_UOPS, MAX_FLOW_NUM, STORE_ADDR_PORTS, STORE_INSERT_PORTS, UOP_NUM_MAX, VSQ_WALK_CHUNK,
 };
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
@@ -882,6 +882,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
     pub fn apply_grant(&mut self, req: VsqGrantReq) {
         assert!(req.tid < NT, "VSQ::apply_grant tid out of range");
         assert!(req.len <= UOP_NUM_MAX, "VSQ::apply_grant len overflow");
+        let _ = MAX_DATA_UOPS;
         self.pending_grant.set(req);
     }
 
@@ -1474,6 +1475,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     let mut chunk_ok = true;
                     if e.nf > 0 {
                         let cnt = (e.nf as usize) + 1;
+                        assert!(cnt <= MAX_DATA_UOPS, "VSQ: segment field count exceeds MAX_DATA_UOPS (8)");
                         let field_idx = (e.uop_idx as usize) % cnt;
                         let cbase = p - (field_idx as u64);
                         let ca = self.state_chunk_auth[tid];

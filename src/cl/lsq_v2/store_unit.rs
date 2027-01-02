@@ -298,7 +298,7 @@ pub struct VstdRecord {
     /// call (section 3.1a): the reused entry buffer holds
     /// parked bytes and takes no element-set write, so the
     /// set lives here for the routing loop.
-    pub reuse_elem_mask: u16,
+    pub reuse_bank_to_elem: u64,
     pub reuse_valid: bool,
     /// Delivery complete: record retired, masks retained
     /// as the once-per-cflow tombstone so a re-STD of the
@@ -321,7 +321,7 @@ pub struct VstdDeliveredReq {
     pub sta_done: bool,
     /// Park-reuse element set carried on the reuse mark
     /// (section 3.1a); latched into the record when set.
-    pub reuse_elem_mask: u16,
+    pub reuse_bank_to_elem: u64,
     pub reuse_valid: bool,
 }
 
@@ -337,7 +337,7 @@ pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
     delivered_mask: 0,
     expected_mask: 0,
     sta_done: false,
-    reuse_elem_mask: 0,
+    reuse_bank_to_elem: 0,
     reuse_valid: false,
     retired: false,
 };
@@ -368,6 +368,8 @@ pub struct StaPassLatch {
     pub bank_map: [BankByteEntry; VLENB],
     pub bank_to_reg: [u8; VLENB],
     pub elem_set: [u8; MAX_FLOW_NUM],
+    /// 64-bit bank-indexed local element ordinals (LSQ-100/106/115).
+    pub bank_to_elem: u64,
     pub size: u8,
     pub cbo_class: u8,
     pub is_sc: bool,
@@ -406,6 +408,7 @@ pub const STA_PASS_LATCH_EMPTY: StaPassLatch = StaPassLatch {
     bank_map: [BANK_BYTE_EMPTY; VLENB],
     bank_to_reg: [0; VLENB],
     elem_set: [0; MAX_FLOW_NUM],
+    bank_to_elem: 0,
     size: 0,
     cbo_class: CBO_NONE,
     is_sc: false,
@@ -600,6 +603,8 @@ pub struct OrdStoreSeqState {
     pub pa_pairs: [OrdPaPair; MAX_FLOW_NUM],
     pub draining: bool,
     pub drained: bool,
+    /// True when an all-empty ordered chunk bypassed `ord_validate` via vacuous W19/W19b (LSQ-101/108).
+    pub ord_validate_bypassed: bool,
 }
 
 pub const ORD_STORE_SEQ_EMPTY: OrdStoreSeqState = OrdStoreSeqState {
@@ -616,6 +621,7 @@ pub const ORD_STORE_SEQ_EMPTY: OrdStoreSeqState = OrdStoreSeqState {
     pa_pairs: [ORD_PA_PAIR_EMPTY; MAX_FLOW_NUM],
     draining: false,
     drained: false,
+    ord_validate_bypassed: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -917,7 +923,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
     pub fn read_vstd_for_uop(
         &self,
         key: (usize, u32, u8, u64),
-    ) -> (bool, [u8; VLENB], u16, u16, bool, u16) {
+    ) -> (bool, [u8; VLENB], u16, u16, bool, u64) {
         let (tid, vsq_id, uop_idx, vsq_pos) = key;
         let mut i = 0usize;
         while i < VSTD_CAP {
@@ -934,7 +940,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     r.delivered_mask,
                     r.expected_mask,
                     r.sta_done,
-                    r.reuse_elem_mask,
+                    r.reuse_bank_to_elem,
                 );
             }
             i = i.wrapping_add(1);
@@ -1048,12 +1054,14 @@ impl<const NT: usize> StoreUnitCL<NT> {
             if oc.tid < NT {
                 let vacuous = oc.vl == 0 || oc.vstart >= oc.vl || oc.active_mask == 0;
                 if vacuous {
-                    // Empty vsoxseg (vl=0, all masked, or below vstart) clears fence & releases vstd_credits cleanly!
+                    // Empty vsoxseg (vl=0, all masked, or below vstart) bypasses ord_validate (LSQ-101/108)
+                    // and clears fence & releases vstd_credits via vacuous W19/W19b cleanly!
                     self.state_ord_store_fence[oc.tid] = STORE_ORD_FENCE_EMPTY;
                     self.ord_store_active[oc.tid] = false;
                     let rel = self.ord_vstd_reserved[oc.tid] as usize;
                     self.ord_vstd_reserved[oc.tid] = 0;
                     self.vstd_credits = self.vstd_credits.saturating_add(rel).min(VSTD_CAP);
+                    self.state_ord_store_seq.ord_validate_bypassed = true;
                 } else if !self.state_ord_store_seq.valid {
                     self.ord_store_active[oc.tid] = true;
                     self.state_ord_store_seq = OrdStoreSeqState {
@@ -1070,6 +1078,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         pa_pairs: oc.pa_pairs,
                         draining: true,
                         drained: false,
+                        ord_validate_bypassed: false,
                     };
                 }
             }
@@ -1245,7 +1254,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 {
                     self.vstd[vi].delivered_mask |= dm.mask;
                     if dm.reuse_valid {
-                        self.vstd[vi].reuse_elem_mask = dm.reuse_elem_mask;
+                        self.vstd[vi].reuse_bank_to_elem = dm.reuse_bank_to_elem;
                         self.vstd[vi].reuse_valid = true;
                     }
                     if dm.sta_done {
@@ -1505,7 +1514,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 bank_map: cf.bank_map,
                 bank_to_reg: cf.bank_to_reg,
                 elem_set: cf.elem_set,
-                size: v.eew / 8,
+                bank_to_elem: cf.bank_to_elem,
+                size: crate::cl::lsq_v2::vector_lsq::pure::normalized_data_bytes(v.vec_mode, v.eew, v.sew),
                 cbo_class: CBO_NONE,
                 is_sc: false,
                 is_atomic: false,
@@ -1593,6 +1603,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         bank_map: [BANK_BYTE_EMPTY; VLENB],
                         bank_to_reg: [0; VLENB],
                         elem_set: [0; MAX_FLOW_NUM],
+                        bank_to_elem: 0,
                         size: sr.size,
                         cbo_class: sr.cbo_class,
                         is_sc: sr.is_sc,
@@ -1649,6 +1660,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         bank_map: bm_lo,
                         bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, lo_bytes, 0),
                         elem_set: [0; MAX_FLOW_NUM],
+                        bank_to_elem: 0,
                         size: lo_bytes as u8,
                         cbo_class: sr.cbo_class,
                         is_sc: false,
@@ -1684,6 +1696,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         bank_map: bm_hi,
                         bank_to_reg: pure::build_scalar_bank_to_reg(hi_vaddr, hi_bytes, lo_bytes),
                         elem_set: [0; MAX_FLOW_NUM],
+                        bank_to_elem: 0,
                         size: hi_bytes as u8,
                         cbo_class: sr.cbo_class,
                         is_sc: false,
@@ -1731,6 +1744,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         bank_map: bm,
                         bank_to_reg: pure::build_scalar_bank_to_reg(sr.vaddr, cnt_b, 0),
                         elem_set: [0; MAX_FLOW_NUM],
+                        bank_to_elem: 0,
                         size: sr.size,
                         cbo_class: sr.cbo_class,
                         is_sc: sr.is_sc,
@@ -1836,8 +1850,8 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         0
                     },
                     sta_done: same_occupancy && old.sta_done,
-                    reuse_elem_mask: if same_occupancy {
-                        old.reuse_elem_mask
+                    reuse_bank_to_elem: if same_occupancy {
+                        old.reuse_bank_to_elem
                     } else {
                         0
                     },

@@ -2,7 +2,8 @@
 //! addressing-mode formulas, `fs_idx` dispatch latch, and per-uop `iq_idx` tracking
 //! (`docs/spec/block/LSQv2_VectorLSQ_SubBlock_Spec.md`).
 
-use crate::cl::lsq_v2::config::VLOAD_PORTS;
+use crate::cl::lsq_v2::config::{MAX_DATA_UOPS, PARITY_VSTD_ENTRIES, VLOAD_PORTS};
+use crate::cl::lsq_v2::lq_support::{self, EntryMask, ENTRY_MASK_EMPTY};
 use crate::cl::lsq_v2::types::{self, UopId, VecLsqUop};
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, PendingBatch};
 
@@ -66,6 +67,51 @@ pub struct VecAcceptUopResp {
     pub accepted: bool,
     pub entry_id: u32,
     pub fs_idx: u32,
+    /// Segment field count `nf` (0..7) and 2-bit normalized `data_width_code` (LSQ-132/140).
+    pub nf: u8,
+    pub data_width_code: u8,
+}
+
+/// Event kinds for 4-bit `vstd_free_credits` ledger (`free + promised + occupied == 8`, LSQ-123/129/134/139).
+pub const VSTD_EV_CLAIM_ORD: u8 = 0;       // Ordered field-0 dispatch claim (`nf + 1` credits -> promised)
+pub const VSTD_EV_CLAIM_NORM: u8 = 1;      // Ordinary vector store dispatch claim (1 credit -> promised)
+pub const VSTD_EV_OCCUPY: u8 = 2;          // Promised -> occupied (`cnt` credits)
+pub const VSTD_EV_FREE_OCCUPIED: u8 = 3;   // Occupied -> free (`cnt` credits: drain/trap/vacuous/squash)
+pub const VSTD_EV_FREE_PROMISED: u8 = 4;   // Promised -> free (`cnt` credits: squash/vacuous before occupy)
+pub const VSTD_EV_REPLAY_TO_PROM: u8 = 5;  // Ordinary replay_free before vstd free: occupied -> promised
+pub const VSTD_EV_REVOKE_ORD: u8 = 6;      // PSQ retreat revokes younger unbound ordered group (`nf + 1` -> free, sets ord_vstd_revoked)
+pub const VSTD_EV_REACQ_ORD: u8 = 7;       // Atomic field-0 re-acquisition of revoked ordered group (`nf + 1` -> promised, clears ord_vstd_revoked)
+pub const VSTD_EV_REVOKE_NORM_SWEEP: u8 = 8; // Retreat sweep revokes younger unbound ordinary promise (1 -> free, sets vstd_owed[tid][vsq_slot])
+pub const VSTD_EV_REACQ_NORM_OWED: u8 = 9; // Joint reacquisition of owed ordinary store (1 -> promised, clears vstd_owed)
+pub const VSTD_EV_CLEAR_OWED_KILL: u8 = 10; // Squash/invalidation clears vstd_owed (0 credit change)
+/// LSQ-149 partial-squash sweep handling: `count != 0` means revoked ordered group G was killed (cancel sweep & clear ord_vstd_revoked);
+/// `count == 0` means G survived a younger partial squash (keep sweep active clipped to surviving frontier, idempotent via vstd_owed).
+pub const VSTD_EV_SQUASH_SWEEP_CLIP: u8 = 11;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VstdCreditEvent {
+    pub kind: u8,
+    pub tid: usize,
+    pub vsq_slot: usize,
+    pub count: u8,
+    pub sweep_active: bool,
+}
+
+pub const VSTD_CREDIT_EVENT_EMPTY: VstdCreditEvent = VstdCreditEvent {
+    kind: 0,
+    tid: 0,
+    vsq_slot: 0,
+    count: 0,
+    sweep_active: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VstdCreditLedgerState {
+    pub free_credits: u8,
+    pub promised_unbound: u8,
+    pub occupied: u8,
+    pub ord_vstd_revoked: bool,
+    pub retreat_sweep_active: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -108,6 +154,28 @@ pub mod pure {
         VEC_MODE_SEGMENT_STRIDED, VEC_MODE_STRIDED, VEC_MODE_UNIT_STRIDE,
         VEC_MODE_UNIT_STRIDE_WHOLE,
     };
+
+    /// Normalized data element width in bytes (VectorLSQ §2 / LSQ-52 / LSQ-140):
+    /// indexed modes use `SEW / 8`; ordinary/strided/segment modes use `EEW / 8`.
+    pub fn normalized_data_bytes(vec_mode: u8, eew: u8, sew: u8) -> u8 {
+        let bits = if vec_mode == VEC_MODE_INDEXED || vec_mode == VEC_MODE_SEGMENT_INDEXED {
+            sew
+        } else {
+            eew
+        };
+        let bytes = bits / 8;
+        if bytes == 0 { 1 } else { bytes }
+    }
+
+    /// 2-bit `data_width_code` encoding: `0=1B, 1=2B, 2=4B, 3=8B` (LSQ-127/132/140).
+    pub fn data_width_code(data_bytes: u8) -> u8 {
+        match data_bytes {
+            1 => 0,
+            2 => 1,
+            4 => 2,
+            _ => 3,
+        }
+    }
 
     /// Static flow count `flowNum(vecMode, VLEN, EEW, SEW, nf)` (VectorLSQ §2).
     /// Note: for `UNIT_STRIDE` stores, `nsLsElem` reserves the cflow bound
@@ -310,8 +378,25 @@ pub struct VectorLsqCL<const TRACK_CAP: usize = 56, const NT: usize = 1> {
     #[state(default = [FS_IDX_LATCH_EMPTY; NT])]
     pub fs_latch: [FsIdxLatch; NT],
 
+    // 4-bit shared vstd_free_credits ledger (LSQ-123/129/134/139/144): free + promised + occupied == 8.
+    #[state(default = PARITY_VSTD_ENTRIES as u8)]
+    pub vstd_free_credits: u8,
+    #[state(default = 0)]
+    pub vstd_promised_unbound: u8,
+    #[state(default = 0)]
+    pub vstd_occupied: u8,
+    #[state(default = [false; NT])]
+    pub ord_vstd_revoked: [bool; NT],
+    #[state(default = [false; NT])]
+    pub retreat_sweep_active: [bool; NT],
+    /// Per-thread 1b/VSQ-slot current `vstd_owed` debt bitmap (LSQ-129/134).
+    #[state(default = [ENTRY_MASK_EMPTY; NT])]
+    pub vstd_owed: [EntryMask; NT],
+
     #[pending]
     pending_accept: PendingBatch<VecAcceptUopReq, 4>,
+    #[pending]
+    pending_vstd_ev: PendingBatch<VstdCreditEvent, 8>,
     #[pending]
     pending_free_load: PendingBatch<VecFreeLoadReq, 4>,
     #[pending]
@@ -390,10 +475,17 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
         latched_req.fs_idx = resolved_fs_idx;
         self.pending_accept.push(latched_req);
 
+        let db = pure::normalized_data_bytes(req.uop.vec_mode, req.uop.eew, req.uop.sew);
+        assert!(
+            (req.uop.nf as usize) + 1 <= MAX_DATA_UOPS,
+            "VectorLSQ: segment field count exceeds MAX_DATA_UOPS (8)"
+        );
         VecAcceptUopResp {
             accepted: true,
             entry_id: req.uop.entry_id,
             fs_idx: resolved_fs_idx,
+            nf: req.uop.nf,
+            data_width_code: pure::data_width_code(db),
         }
     }
 
@@ -413,6 +505,58 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
     pub fn set_store_delivery_done(&mut self, req: VecStoreDeliveryDoneReq) {
         assert!(req.tid < NT, "VectorLSQ::set_store_delivery_done tid out of range");
         self.pending_delivery_done.push(req);
+    }
+
+    /// Dispatch gate for younger same-thread vector stores (LSQ-139, LSQ-144):
+    /// blocks while `retreat_sweep_active[tid]` or `ord_vstd_revoked[tid]` stands,
+    /// leaving scalar, older work, and other threads unblocked.
+    #[callee]
+    pub fn can_dispatch_vec_store(&self, req: (usize, bool, u8)) -> bool {
+        let (tid, is_ordered_field0, nf) = req;
+        assert!(tid < NT, "VectorLSQ::can_dispatch_vec_store tid OOB");
+        if self.retreat_sweep_active[tid] || self.ord_vstd_revoked[tid] {
+            return false;
+        }
+        let need = if is_ordered_field0 { nf.wrapping_add(1) } else { 1 };
+        self.vstd_free_credits >= need
+    }
+
+    #[callee]
+    pub fn submit_vstd_credit_event(&mut self, ev: VstdCreditEvent) {
+        assert!(ev.tid < NT, "VectorLSQ::submit_vstd_credit_event tid OOB");
+        self.pending_vstd_ev.push(ev);
+    }
+
+    #[callee]
+    pub fn set_retreat_sweep_active(&mut self, req: (usize, bool)) {
+        let (tid, active) = req;
+        assert!(tid < NT, "VectorLSQ::set_retreat_sweep_active tid OOB");
+        self.pending_vstd_ev.push(VstdCreditEvent {
+            kind: VSTD_EV_CLEAR_OWED_KILL,
+            tid,
+            vsq_slot: usize::MAX,
+            count: 0,
+            sweep_active: active,
+        });
+    }
+
+    #[callee]
+    pub fn read_vstd_ledger(&self, tid: usize) -> VstdCreditLedgerState {
+        assert!(tid < NT, "VectorLSQ::read_vstd_ledger tid OOB");
+        VstdCreditLedgerState {
+            free_credits: self.vstd_free_credits,
+            promised_unbound: self.vstd_promised_unbound,
+            occupied: self.vstd_occupied,
+            ord_vstd_revoked: self.ord_vstd_revoked[tid],
+            retreat_sweep_active: self.retreat_sweep_active[tid],
+        }
+    }
+
+    #[callee]
+    pub fn is_vstd_owed(&self, req: (usize, usize)) -> bool {
+        let (tid, vsq_slot) = req;
+        assert!(tid < NT, "VectorLSQ::is_vstd_owed tid OOB");
+        vsq_slot < 128 && lq_support::pure::mask_get(self.vstd_owed[tid], vsq_slot)
     }
 
     #[callee]
@@ -463,6 +607,12 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 if killed {
                     self.fs_latch[sq.tid] = FS_IDX_LATCH_EMPTY;
                 }
+            }
+            // LSQ-144/149: cancel active retreat sweep on squash when no revoked ordered group G
+            // is standing; when ord_vstd_revoked stands, VSTD_EV_SQUASH_SWEEP_CLIP governs
+            // whether G died (cancel) or survived a younger partial squash (clip & hold).
+            if !self.ord_vstd_revoked[sq.tid] {
+                self.retreat_sweep_active[sq.tid] = false;
             }
         }
 
@@ -564,5 +714,123 @@ impl<const TRACK_CAP: usize, const NT: usize> VectorLsqCL<TRACK_CAP, NT> {
                 iq_local_id: acc.iq_local_id,
             };
         }
+
+        // 6. VStd 4-bit credit ledger & vstd_owed (same-edge order: kill > old-owner > new claims, LSQ-123/129/134/139/144).
+        let mut evs = [VSTD_CREDIT_EVENT_EMPTY; 8];
+        let mut ev_len = 0usize;
+        for ev in self.pending_vstd_ev.drain() {
+            if ev_len < 8 {
+                evs[ev_len] = ev;
+                ev_len += 1;
+            }
+        }
+        // Pass A: kills & frees & sweep-active updates
+        let mut ei = 0usize;
+        while ei < ev_len {
+            let ev = evs[ei];
+            if ev.kind == VSTD_EV_CLEAR_OWED_KILL {
+                if ev.vsq_slot == usize::MAX {
+                    self.retreat_sweep_active[ev.tid] = ev.sweep_active;
+                } else if ev.vsq_slot < 128 {
+                    self.vstd_owed[ev.tid] = lq_support::pure::mask_clear(self.vstd_owed[ev.tid], ev.vsq_slot);
+                }
+            } else if ev.kind == VSTD_EV_FREE_OCCUPIED {
+                let c = ev.count.min(self.vstd_occupied);
+                self.vstd_occupied -= c;
+                self.vstd_free_credits += c;
+            } else if ev.kind == VSTD_EV_FREE_PROMISED {
+                if ev.vsq_slot < 128 && lq_support::pure::mask_get(self.vstd_owed[ev.tid], ev.vsq_slot) {
+                    // Idempotent LSQ-149: already refunded during sweep -> clear debt bit, 0 credit change.
+                    self.vstd_owed[ev.tid] = lq_support::pure::mask_clear(self.vstd_owed[ev.tid], ev.vsq_slot);
+                } else {
+                    let c = ev.count.min(self.vstd_promised_unbound);
+                    self.vstd_promised_unbound -= c;
+                    self.vstd_free_credits += c;
+                }
+            } else if ev.kind == VSTD_EV_SQUASH_SWEEP_CLIP {
+                if ev.count != 0 {
+                    // Revoked ordered group G killed by squash: cancel sweep & clear ord_vstd_revoked (0 refund for G).
+                    self.retreat_sweep_active[ev.tid] = false;
+                    self.ord_vstd_revoked[ev.tid] = false;
+                } else {
+                    // Younger partial squash while G survives: keep sweep active clipped to surviving frontier.
+                    self.retreat_sweep_active[ev.tid] = ev.sweep_active;
+                }
+            }
+            ei += 1;
+        }
+        // Pass B: old-owner transitions (occupy, replay_to_promised, revocations)
+        ei = 0;
+        while ei < ev_len {
+            let ev = evs[ei];
+            if ev.kind == VSTD_EV_OCCUPY {
+                let c = ev.count.min(self.vstd_promised_unbound);
+                self.vstd_promised_unbound -= c;
+                self.vstd_occupied += c;
+            } else if ev.kind == VSTD_EV_REPLAY_TO_PROM {
+                let c = ev.count.min(self.vstd_occupied);
+                self.vstd_occupied -= c;
+                self.vstd_promised_unbound += c;
+            } else if ev.kind == VSTD_EV_REVOKE_ORD {
+                if !self.ord_vstd_revoked[ev.tid] {
+                    let c = ev.count.min(self.vstd_promised_unbound);
+                    self.vstd_promised_unbound -= c;
+                    self.vstd_free_credits += c;
+                    self.ord_vstd_revoked[ev.tid] = true;
+                }
+            } else if ev.kind == VSTD_EV_REVOKE_NORM_SWEEP {
+                if ev.vsq_slot < 128 && !lq_support::pure::mask_get(self.vstd_owed[ev.tid], ev.vsq_slot) {
+                    let c = 1u8.min(self.vstd_promised_unbound);
+                    self.vstd_promised_unbound -= c;
+                    self.vstd_free_credits += c;
+                    self.vstd_owed[ev.tid] = lq_support::pure::mask_set(self.vstd_owed[ev.tid], ev.vsq_slot);
+                }
+                self.retreat_sweep_active[ev.tid] = ev.sweep_active;
+            }
+            ei += 1;
+        }
+        // Pass C: re-acquisitions (ahead of new dispatch claims)
+        ei = 0;
+        while ei < ev_len {
+            let ev = evs[ei];
+            if ev.kind == VSTD_EV_REACQ_ORD {
+                if self.ord_vstd_revoked[ev.tid] && self.vstd_free_credits >= ev.count {
+                    self.vstd_free_credits -= ev.count;
+                    self.vstd_promised_unbound += ev.count;
+                    self.ord_vstd_revoked[ev.tid] = false;
+                }
+            } else if ev.kind == VSTD_EV_REACQ_NORM_OWED {
+                if ev.vsq_slot < 128
+                    && lq_support::pure::mask_get(self.vstd_owed[ev.tid], ev.vsq_slot)
+                    && self.vstd_free_credits >= 1
+                {
+                    self.vstd_free_credits -= 1;
+                    self.vstd_promised_unbound += 1;
+                    self.vstd_owed[ev.tid] = lq_support::pure::mask_clear(self.vstd_owed[ev.tid], ev.vsq_slot);
+                }
+            }
+            ei += 1;
+        }
+        // Pass D: new dispatch claims
+        ei = 0;
+        while ei < ev_len {
+            let ev = evs[ei];
+            if ev.kind == VSTD_EV_CLAIM_ORD || ev.kind == VSTD_EV_CLAIM_NORM {
+                let need = if ev.kind == VSTD_EV_CLAIM_ORD { ev.count } else { 1 };
+                if !self.retreat_sweep_active[ev.tid]
+                    && !self.ord_vstd_revoked[ev.tid]
+                    && self.vstd_free_credits >= need
+                {
+                    self.vstd_free_credits -= need;
+                    self.vstd_promised_unbound += need;
+                }
+            }
+            ei += 1;
+        }
+        assert_eq!(
+            self.vstd_free_credits as usize + self.vstd_promised_unbound as usize + self.vstd_occupied as usize,
+            PARITY_VSTD_ENTRIES,
+            "VectorLSQ: vstd_free_credits conservation invariant violated"
+        );
     }
 }

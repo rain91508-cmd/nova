@@ -720,6 +720,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
             bank_map: bm,
             bank_to_reg: [0; 16],
             elem_set: [0; MAX_FLOW_NUM],
+                bank_to_elem: 0,
             size: 4,
             memory_type: MEM_TYPE_CACHEABLE,
             has_exception: false,
@@ -746,6 +747,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
             bank_map: bm,
             bank_to_reg: [0; 16],
             elem_set: [0; MAX_FLOW_NUM],
+                bank_to_elem: 0,
             size: 4,
             memory_type: MEM_TYPE_CACHEABLE,
             has_exception: false,
@@ -1040,6 +1042,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
         let r = waddr.call(PsqWriteAddrReq {
             tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: true,
             vaddr: 0x1000, line_paddr: 0x1000, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
+                bank_to_elem: 0,
             size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
             cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
             may_duplicate: false,
@@ -1062,6 +1065,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
         let r = waddr.call(PsqWriteAddrReq {
             tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: false,
             vaddr: 0x1040, line_paddr: 0x1040, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
+                bank_to_elem: 0,
             size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
             cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
             may_duplicate: false,
@@ -1228,7 +1232,7 @@ fn dev3_s5_psq_exclusive_f_amo_trace_dual_planes_and_banked_write_budget() {
         wa_r = waddr.call(PsqWriteAddrReq {
             tid: 0, vsq_id: 10, vsq_pos: 10, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
             vaddr: 0x8000_0000, line_paddr: 0x8000_0000, bank_map: bm, bank_to_reg: [0; VLENB],
-            elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+            elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1, memory_type: MEM_TYPE_CACHEABLE,
             has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
             force_virt: false, priv_mode: 3,
             may_duplicate: false,
@@ -1349,7 +1353,7 @@ fn dev3_s5_psq_detached_cursor_16node_victim_self_replay_credit_conservation_and
                     tid: 0, vsq_id: owner as u32, vsq_pos: owner, ns_ls_elem: 16, ps_ls_elem: 16,
                     is_release_call: c == 0, vaddr: 0x8000_0000 + ((c as u64) << 6),
                     line_paddr: 0x8000_0000 + ((c as u64) << 6), bank_map: bm, bank_to_reg: [0; VLENB],
-                    elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                    elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1, memory_type: MEM_TYPE_CACHEABLE,
                     has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                     force_virt: false, priv_mode: 3,
                     may_duplicate: false,
@@ -1534,7 +1538,7 @@ fn dev3_s6_staged_fwd_2r3w_bank_arb_coalesce_drain_deny_and_vstd_prefetch() {
             r = waddr.call(PsqWriteAddrReq {
                 tid: 0, vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ps_ls_elem: 1,
                 is_release_call: true, vaddr: addr, line_paddr: addr, bank_map: bm,
-                bank_to_reg: [0; VLENB], elem_set: [pos as u8 + 1; MAX_FLOW_NUM], size: 1,
+                bank_to_reg: [0; VLENB], elem_set: [pos as u8 + 1; MAX_FLOW_NUM], bank_to_elem: 0, size: 1,
                 memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
                 cbo_class: CBO_NONE, is_sc: false, is_atom_w: false, force_virt: false,
                 priv_mode: 3, may_duplicate: false,
@@ -1626,7 +1630,7 @@ fn dev3_s6_staged_fwd_2r3w_bank_arb_coalesce_drain_deny_and_vstd_prefetch() {
         r6 = waddr.call(PsqWriteAddrReq {
             tid: 0, vsq_id: 6, vsq_pos: 6, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: true,
             vaddr: 0x8000_0300, line_paddr: 0x8000_0300, bank_map: bm, bank_to_reg: [0; VLENB],
-            elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+            elem_set: [0; MAX_FLOW_NUM], bank_to_elem: 0, size: 1, memory_type: MEM_TYPE_CACHEABLE,
             has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
             force_virt: false, priv_mode: 3, may_duplicate: true,
         });
@@ -1978,4 +1982,202 @@ fn dev3_s9_ordered_load_preval_device_fof_suffix_and_store_fence_ord_bypass() {
     sim.tick_parts(&mut [(id_pf, &mut || fr = psq_fr.call((0, 0)))]);
     assert!(!fr.ord_bypass_draining && fr.stores_to_wb == 0);
     let _ = (id_sd, id_ssr, OrdStoreSeqState::default());
+}
+
+#[test]
+fn dev3_s9b_bank_to_elem_nbank_steering_5tier_arb_and_vstd_credit_ledger() {
+    use nova::cl::lsq_v2::config::{MAX_DATA_UOPS, MAX_INDEX_BEATS};
+    use nova::cl::lsq_v2::load_unit::pure::{coalesce_vec_flows, route_bank_from_bank_to_elem};
+    use nova::cl::lsq_v2::psq::pure::{psq_arb_5tier_bank, psq_steered_grant_capacity};
+    use nova::cl::lsq_v2::types::{VEC_MODE_INDEXED};
+    use nova::cl::lsq_v2::vector_lsq::{
+        VectorLsqCL, VstdCreditEvent, VstdCreditLedgerState, VSTD_EV_CLAIM_NORM, VSTD_EV_CLAIM_ORD,
+        VSTD_EV_FREE_PROMISED, VSTD_EV_REACQ_ORD, VSTD_EV_REVOKE_NORM_SWEEP, VSTD_EV_REVOKE_ORD,
+        VSTD_EV_SQUASH_SWEEP_CLIP,
+    };
+
+    assert_eq!(MAX_DATA_UOPS, 8);
+    assert_eq!(MAX_INDEX_BEATS, 64);
+
+    // 1. LSQ-100/106/115/140: unordered indexed byte permutation [0, 2, 1] preserved in 64b bank_to_elem!
+    //    Offsets: elem0->0, elem1->2, elem2->1 (idx_eew=8, sew=8, vl=3).
+    let idx_op: u128 = 0u128 | (2u128 << 8) | (1u128 << 16);
+    let plan = coalesce_vec_flows(
+        VEC_MODE_INDEXED, 0x1000, 0, idx_op, 0x0007, 8, 8, 8, 0, 3, 0, 0, 0, false,
+    );
+    assert_eq!(plan.count, 1);
+    let b2e = plan.cflows[0].bank_to_elem;
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 0, 1), 0);
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 2, 1), 1);
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 1, 1), 2);
+
+    // 2. LSQ-116: PsqBanks=4 residual steering capacity for free_rows=(0,0,1,0).
+    assert_eq!(psq_steered_grant_capacity(&[0, 0, 1, 0], &[0, 0, 0, 0], 2, 4), 1);
+    assert_eq!(psq_steered_grant_capacity(&[2, 2, 2, 2], &[2, 1, 0, 2], 2, 4), 3);
+
+    // 3. LSQ-122/129/134: 5-tier write-grant arbitration with contested vstd_write_aged vs pair_write_aged.
+    let (g_res, g_v0, g_p0, _, _, _, turn1) = psq_arb_5tier_bank(2, 1, true, true, 1, 1, 1, false);
+    assert_eq!((g_res, g_v0, g_p0, turn1), (1, true, false, true));
+    let (_, g_v1, g_p1, _, _, _, turn2) = psq_arb_5tier_bank(2, 1, true, true, 1, 1, 1, turn1);
+    assert_eq!((g_v1, g_p1, turn2), (false, true, false));
+
+    // 4. LSQ-123/129/134/139/144/149: 4-bit vstd_free_credits ledger + surviving-G partial squash clip.
+    let mut sim = Sim::new();
+    let vlsq = sim.add_named("vlsq_s9b", VectorLsqCL::<32, 2>::construct(7));
+    let mut ev_c: Caller<VstdCreditEvent, ()> = Caller::unbound();
+    let mut can_c: Caller<(usize, bool, u8), bool> = Caller::unbound();
+    let mut rd_c: Caller<usize, VstdCreditLedgerState> = Caller::unbound();
+    let mut owed_c: Caller<(usize, usize), bool> = Caller::unbound();
+    bind(&mut ev_c, &vlsq, VectorLsqCL::<32, 2>::submit_vstd_credit_event_ref());
+    bind(&mut can_c, &vlsq, VectorLsqCL::<32, 2>::can_dispatch_vec_store_ref());
+    bind(&mut rd_c, &vlsq, VectorLsqCL::<32, 2>::read_vstd_ledger_ref());
+    bind(&mut owed_c, &vlsq, VectorLsqCL::<32, 2>::is_vstd_owed_ref());
+    let id_ev = sim.declare_external(&ev_c);
+    let id_can = sim.declare_external(&can_c);
+    let id_rd = sim.declare_external(&rd_c);
+    let id_ow = sim.declare_external(&owed_c);
+    sim.elaborate().expect("elaborate DEV3-S9b VLSQ");
+
+    // Ordered group G claims 6 credits; two younger ordinary stores Y1, Y2 claim 1 each -> free=0.
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_ORD, tid: 0, vsq_slot: 1, count: 6, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_NORM, tid: 0, vsq_slot: 2, count: 1, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_NORM, tid: 0, vsq_slot: 3, count: 1, sweep_active: false });
+    })]);
+    // Revoke G (6->free, ord_vstd_revoked=true) and start sweep revoking Y1 (slot 2 -> vstd_owed=1, sweep_active=true).
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REVOKE_ORD, tid: 0, vsq_slot: 1, count: 6, sweep_active: true });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REVOKE_NORM_SWEEP, tid: 0, vsq_slot: 2, count: 1, sweep_active: true });
+    })]);
+    // Younger partial squash while G survives (LSQ-149): sweep stays active, younger tid-0 dispatch stays blocked, tid-1 unblocked!
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_SQUASH_SWEEP_CLIP, tid: 0, vsq_slot: 0, count: 0, sweep_active: true });
+    })]);
+    let mut can0 = true;
+    let mut can1 = false;
+    let mut l0 = VstdCreditLedgerState::default();
+    let mut ow2 = false;
+    sim.tick_parts(&mut [
+        (id_can, &mut || { can0 = can_c.call((0, false, 0)); can1 = can_c.call((1, false, 0)); }),
+        (id_rd, &mut || l0 = rd_c.call(0)),
+        (id_ow, &mut || ow2 = owed_c.call((0, 2))),
+    ]);
+    assert!(!can0 && can1 && l0.ord_vstd_revoked && l0.retreat_sweep_active && l0.free_credits == 7 && ow2);
+
+    // Idempotent free of already-owed Y1 (0 credit change) + atomic reacquisition of G (6 credits) + sweep end.
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_FREE_PROMISED, tid: 0, vsq_slot: 2, count: 1, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REACQ_ORD, tid: 0, vsq_slot: 1, count: 6, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_SQUASH_SWEEP_CLIP, tid: 0, vsq_slot: 0, count: 0, sweep_active: false });
+    })]);
+    sim.tick_parts(&mut [
+        (id_rd, &mut || l0 = rd_c.call(0)),
+        (id_ow, &mut || ow2 = owed_c.call((0, 2))),
+    ]);
+    assert!(!l0.ord_vstd_revoked && !l0.retreat_sweep_active && l0.free_credits == 1 && !ow2);
+}
+
+
+#[test]
+fn dev3_s9b_bank_to_elem_nbank_psq_5tier_and_vstd_ledger() {
+    use nova::cl::lsq_v2::load_unit::pure::{coalesce_vec_flows, route_bank_from_bank_to_elem};
+    use nova::cl::lsq_v2::psq::pure::{psq_arb_5tier_bank, psq_steered_grant_capacity};
+    use nova::cl::lsq_v2::types::VEC_MODE_INDEXED;
+    use nova::cl::lsq_v2::vector_lsq::{
+        VectorLsqCL, VstdCreditEvent, VstdCreditLedgerState, VSTD_EV_CLAIM_NORM, VSTD_EV_CLAIM_ORD,
+        VSTD_EV_FREE_PROMISED, VSTD_EV_REACQ_ORD, VSTD_EV_REVOKE_NORM_SWEEP, VSTD_EV_REVOKE_ORD,
+        VSTD_EV_SQUASH_SWEEP_CLIP,
+    };
+
+    // 1. LSQ-100/106/115: Unordered indexed byte permutations [0,1,2] vs [0,2,1] preserve exact bank_to_elem!
+    let idx_021: u128 = (0u128) | (2u128 << 8) | (1u128 << 16);
+    let plan = coalesce_vec_flows(
+        VEC_MODE_INDEXED, 0x1000, 0, idx_021, 0x7, 8, 8, 8, 0, 3, 0, 0, 0, false,
+    );
+    assert_eq!(plan.count, 1);
+    let b2e = plan.cflows[0].bank_to_elem;
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 0, 1), 0);
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 2, 1), 1);
+    assert_eq!(route_bank_from_bank_to_elem(b2e, 1, 1), 2);
+
+    // Unequal widths: SEW=32 (data_bytes=4), idx_eew=64 -> normalized data_bytes=4 alignment & routing!
+    let idx_64: u128 = (4u128) | (8u128 << 64);
+    let plan32 = coalesce_vec_flows(
+        VEC_MODE_INDEXED, 0x2000, 0, idx_64, 0x3, 32, 8, 64, 0, 2, 0, 0, 0, false,
+    );
+    assert_eq!(plan32.count, 1);
+    let b2e32 = plan32.cflows[0].bank_to_elem;
+    assert_eq!(route_bank_from_bank_to_elem(b2e32, 4, 4), 0);
+    assert_eq!(route_bank_from_bank_to_elem(b2e32, 7, 4), 3);
+    assert_eq!(route_bank_from_bank_to_elem(b2e32, 8, 4), 4);
+    assert_eq!(route_bank_from_bank_to_elem(b2e32, 11, 4), 7);
+
+    // 2. LSQ-116/122/129/134: PsqBanks=4 (0,0,1,0) steering & 5-tier write matrix with contested protected_turn!
+    assert_eq!(psq_steered_grant_capacity(&[0, 0, 1, 0], &[0, 0, 0, 0], 2, 4), 1);
+    assert_eq!(psq_steered_grant_capacity(&[2, 2, 2, 2], &[2, 1, 0, 2], 2, 4), 3);
+    let (gr, gv, gp, gwa, gc, gpk, nt1) = psq_arb_5tier_bank(2, 1, true, true, 1, 1, 1, false);
+    assert_eq!((gr, gv, gp, gwa, gc, gpk, nt1), (1, true, false, 0, 0, 0, true));
+    let (gr2, gv2, gp2, _, _, _, nt2) = psq_arb_5tier_bank(2, 1, true, true, 1, 1, 1, nt1);
+    assert_eq!((gr2, gv2, gp2, nt2), (1, false, true, false));
+
+    // 3. LSQ-123/129/134/139/144/149: 4b vstd_free_credits ledger, ord_vstd_revoked backpressure,
+    //    surviving-G partial squash clip, and idempotent vstd_owed conservation!
+    let mut sim = Sim::new();
+    let vlsq = sim.add_named("vlsq_s9b", VectorLsqCL::<32, 2>::construct(8));
+    let mut ev_c: Caller<VstdCreditEvent, ()> = Caller::unbound();
+    let mut can_c: Caller<(usize, bool, u8), bool> = Caller::unbound();
+    let mut rd_c: Caller<usize, VstdCreditLedgerState> = Caller::unbound();
+    let mut owed_c: Caller<(usize, usize), bool> = Caller::unbound();
+    bind(&mut ev_c, &vlsq, VectorLsqCL::<32, 2>::submit_vstd_credit_event_ref());
+    bind(&mut can_c, &vlsq, VectorLsqCL::<32, 2>::can_dispatch_vec_store_ref());
+    bind(&mut rd_c, &vlsq, VectorLsqCL::<32, 2>::read_vstd_ledger_ref());
+    bind(&mut owed_c, &vlsq, VectorLsqCL::<32, 2>::is_vstd_owed_ref());
+    let id_ev = sim.declare_external(&ev_c);
+    let id_can = sim.declare_external(&can_c);
+    let id_rd = sim.declare_external(&rd_c);
+    let id_ow = sim.declare_external(&owed_c);
+    sim.elaborate().expect("elaborate DEV3-S9b VectorLSQ");
+
+    // Claim 6-credit ordered group G + 2 younger ordinary stores (slots 10, 11) -> 0 free credits.
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_ORD, tid: 0, vsq_slot: 4, count: 6, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_NORM, tid: 0, vsq_slot: 10, count: 1, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_CLAIM_NORM, tid: 0, vsq_slot: 11, count: 1, sweep_active: false });
+    })]);
+    // Revoke G (6 credits) + sweep slot 10 (1 credit, sweep still active).
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REVOKE_ORD, tid: 0, vsq_slot: 4, count: 6, sweep_active: true });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REVOKE_NORM_SWEEP, tid: 0, vsq_slot: 10, count: 1, sweep_active: true });
+    })]);
+    let mut can0 = true;
+    let mut can1 = false;
+    let mut st0 = VstdCreditLedgerState::default();
+    let mut ow10 = false;
+    sim.tick_parts(&mut [
+        (id_can, &mut || { can0 = can_c.call((0, false, 0)); can1 = can_c.call((1, false, 0)); }),
+        (id_rd, &mut || st0 = rd_c.call(0)),
+        (id_ow, &mut || ow10 = owed_c.call((0, 10))),
+    ]);
+    assert!(!can0 && can1, "LSQ-139: younger same-thread vector store blocked while other thread unblocked");
+    assert!(st0.ord_vstd_revoked && st0.retreat_sweep_active && st0.free_credits == 7 && ow10);
+
+    // LSQ-149: younger partial squash where G survives (count=0) keeps sweep_active=true;
+    // idempotent FREE_PROMISED on owed slot 10 clears vstd_owed with 0 double-refund!
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_SQUASH_SWEEP_CLIP, tid: 0, vsq_slot: 0, count: 0, sweep_active: true });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_FREE_PROMISED, tid: 0, vsq_slot: 10, count: 1, sweep_active: true });
+    })]);
+    sim.tick_parts(&mut [
+        (id_rd, &mut || st0 = rd_c.call(0)),
+        (id_ow, &mut || ow10 = owed_c.call((0, 10))),
+    ]);
+    assert!(st0.ord_vstd_revoked && st0.retreat_sweep_active && st0.free_credits == 7 && !ow10);
+
+    // Finish sweep (slot 11) and re-acquire G (6 credits) -> back to 2 free, 6 promised!
+    sim.tick_parts(&mut [(id_ev, &mut || {
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REVOKE_NORM_SWEEP, tid: 0, vsq_slot: 11, count: 1, sweep_active: false });
+        ev_c.call(VstdCreditEvent { kind: VSTD_EV_REACQ_ORD, tid: 0, vsq_slot: 4, count: 6, sweep_active: false });
+    })]);
+    sim.tick_parts(&mut [(id_rd, &mut || st0 = rd_c.call(0))]);
+    assert!(!st0.ord_vstd_revoked && !st0.retreat_sweep_active && st0.free_credits == 2 && st0.promised_unbound == 6);
 }
