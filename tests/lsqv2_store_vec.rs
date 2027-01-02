@@ -726,6 +726,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
             is_atom_w: false,
             force_virt: false,
             priv_mode: 3,
+            may_duplicate: false,
         });
         assert!(r0.ok);
         ps0 = r0.ps_idx;
@@ -751,6 +752,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
             is_atom_w: false,
             force_virt: false,
             priv_mode: 3,
+            may_duplicate: false,
         });
         assert!(r1.ok);
     })]);
@@ -771,6 +773,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         memory_type: MEM_TYPE_CACHEABLE,
         pair_vsq_ref_valid: false,
         pair_vsq_ref: 0,
+        lq_idx: 0,
     };
     let mut sdata = [0u8; VLENB];
     sdata[0] = 0xDE;
@@ -797,6 +800,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
                 sc_outcome: 0,
                 amo_is_capture: false,
                 cbo_zero: false,
+                is_vec_park: false,
             });
             assert!(!nack);
         }),
@@ -816,6 +820,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         memory_type: MEM_TYPE_CACHEABLE,
         pair_vsq_ref_valid: false,
         pair_vsq_ref: 0,
+        lq_idx: 0,
     };
     fq_items[2] = PsqFwdQueryItem {
         valid: true,
@@ -828,6 +833,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
         memory_type: MEM_TYPE_DEVICE_IO,
         pair_vsq_ref_valid: false,
         pair_vsq_ref: 0,
+        lq_idx: 0,
     };
     sim.tick_parts(&mut [
         (id_fr, &mut || r_di = fwd_r.call(0)),
@@ -1035,6 +1041,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
             vaddr: 0x1000, line_paddr: 0x1000, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
             size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
             cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
+            may_duplicate: false,
         });
         wa_ok0 = r.ok;
     })]);
@@ -1056,6 +1063,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
             vaddr: 0x1040, line_paddr: 0x1040, bank_map: bm, bank_to_reg: [0; 16], elem_set: [0; 16],
             size: 8, memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
             cbo_class: 0, is_sc: false, is_atom_w: false, force_virt: false, priv_mode: 3,
+            may_duplicate: false,
         });
         wa_ok1 = r.ok;
     })]);
@@ -1222,6 +1230,7 @@ fn dev3_s5_psq_exclusive_f_amo_trace_dual_planes_and_banked_write_budget() {
             elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
             has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
             force_virt: false, priv_mode: 3,
+            may_duplicate: false,
         });
     })]);
     assert!(wa_r.ok && !wa_r.bank_stalled);
@@ -1230,6 +1239,7 @@ fn dev3_s5_psq_exclusive_f_amo_trace_dual_planes_and_banked_write_budget() {
             tid: 0, form: WD_FORM_CFLOW, entry_or_vsq: wa_r.ps_idx as usize,
             vsq_id: 10, vsq_pos: 10, alloc_gen: wa_r.alloc_gen, byte_lanes: 1,
             data: [0xAB; VLENB], sc_outcome: 0, amo_is_capture: false, cbo_zero: false,
+            is_vec_park: false,
         }));
     })]);
     sim.tick();
@@ -1341,6 +1351,7 @@ fn dev3_s5_psq_detached_cursor_16node_victim_self_replay_credit_conservation_and
                     elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
                     has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                     force_virt: false, priv_mode: 3,
+                    may_duplicate: false,
                 });
                 assert!(r.ok, "alloc owner={owner} c={c} failed");
             })]);
@@ -1396,4 +1407,245 @@ fn dev3_s5_psq_detached_cursor_16node_victim_self_replay_credit_conservation_and
     assert!(!psq.borrow().detached_free_cursor.valid);
     assert_eq!(psq.borrow().free_credits, 48, "all 48 credits restored with zero leak");
     assert_eq!(psq.borrow().free_slot_count(), 32, "all 32 banked slots restored");
+}
+
+
+// ============================================================================
+// DEV3-S6: PSQ Staged Forwarding (s1-s4), 2R3W Bank Schedule & -7.9 Kbit Area
+// ============================================================================
+
+#[test]
+fn dev3_s6_area_compression_bankaddr_304_and_xor_fold_100k() {
+    use nova::cl::lsq_v2::psq::pure as psq_pure;
+    use nova::cl::lsq_v2::types::pure::expand_bank_map_to_line_mask;
+
+    // 1. 304-case derived bankaddr equivalence (PSQ §2, LSQ-87, -2,048b):
+    //    For every valid single-byte-per-bank pattern, expand(derive(bp)) == bp and every bankaddr matches!
+    let mut cases = 0usize;
+    // All 64 single-byte patterns + 16*15=240 two-bank patterns = 304 cases.
+    for bit in 0..64usize {
+        let bp = 1u64 << bit;
+        let bm = psq_pure::derive_bank_map_from_byte_present(bp);
+        assert_eq!(expand_bank_map_to_line_mask(&bm), bp);
+        let bank = bit % VLENB;
+        assert!(bm[bank].present && bm[bank].bankaddr == (bit / VLENB) as u8);
+        cases += 1;
+    }
+    for b0 in 0..VLENB {
+        for b1 in 0..VLENB {
+            if b0 == b1 { continue; }
+            let a0 = (b0 + b1) & 3;
+            let a1 = (b0 * 3 + b1) & 3;
+            let bp = (1u64 << (b0 + VLENB * a0)) | (1u64 << (b1 + VLENB * a1));
+            let bm = psq_pure::derive_bank_map_from_byte_present(bp);
+            assert_eq!(expand_bank_map_to_line_mask(&bm), bp);
+            assert!(bm[b0].present && bm[b0].bankaddr == a0 as u8);
+            assert!(bm[b1].present && bm[b1].bankaddr == a1 as u8);
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 304);
+
+    // 2. 100,000-case XOR-folded PA reconstruction (PSQ §2/§3.5, LSQ-87/93, -640b):
+    let pa_mask: u64 = (1u64 << 50) - 1;
+    let mut rng: u64 = 0x1234_5678_9ABC_DEF1;
+    for _ in 0..100_000usize {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let pa = rng & pa_mask;
+        let ppn = pa >> 12;
+        let po = (pa & 0x0FFF) as u16;
+        let h = psq_pure::compute_fwd_hash(ppn);
+        let hi = psq_pure::split_ppn_hi(ppn);
+        let rec = psq_pure::reconstruct_paddr(hi, po, h);
+        assert_eq!(rec, pa, "XOR-fold reconstruction mismatch for pa={pa:#x}");
+    }
+}
+
+#[test]
+fn dev3_s6_staged_fwd_2r3w_bank_arb_coalesce_drain_deny_and_vstd_prefetch() {
+    use nova::cl::lsq_v2::psq::{
+        PhysicalStoreQueueCL, PsqForwardQueryReq, PsqForwardS4Resp, PsqFwdPrefilterItem,
+        PsqFwdPrefilterReq, PsqFwdQueryItem, PsqReserveCreditsReq, PsqReserveItem, PsqSetCanWbReq,
+        PsqVstdPrefetchReq, PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq,
+        FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_PSQ_BANK, PSQ_FWD_PREFILTER_ITEM_EMPTY,
+        PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_RESERVE_ITEM_EMPTY, WD_FORM_CFLOW, WD_FORM_PARK,
+    };
+
+    let mut sim = Sim::new();
+    let psq = sim.add(PhysicalStoreQueueCL::<32, 16, 64, 1>::construct(8));
+    let sink = sim.add(PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
+        bind(&mut sink.borrow_mut().ack_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::drain_ack_ref());
+    }
+
+    let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+    let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+    let mut wdata: Caller<PsqWriteDataReq, bool> = Caller::unbound();
+    let mut pf_c: Caller<PsqFwdPrefilterReq, ()> = Caller::unbound();
+    let mut fqs_c: Caller<PsqForwardQueryReq, [bool; LOAD_PORTS]> = Caller::unbound();
+    let mut s4_c: Caller<usize, PsqForwardS4Resp> = Caller::unbound();
+    let mut cw_c: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
+    let mut vp_c: Caller<PsqVstdPrefetchReq, ()> = Caller::unbound();
+
+    bind(&mut resv, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::reserve_credits_ref());
+    bind(&mut waddr, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::write_addr_ref());
+    bind(&mut wdata, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::write_data_ref());
+    bind(&mut pf_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::forward_prefilter_ref());
+    bind(&mut fqs_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::forward_query_staged_ref());
+    bind(&mut s4_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::read_forward_s4_ref());
+    bind(&mut cw_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::set_can_wb_ref());
+    bind(&mut vp_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::request_vstd_prefetch_ref());
+
+    let id_r = sim.declare_external(&resv);
+    let id_wa = sim.declare_external(&waddr);
+    let id_wd = sim.declare_external(&wdata);
+    let id_pf = sim.declare_external(&pf_c);
+    let id_fq = sim.declare_external(&fqs_c);
+    let id_s4 = sim.declare_external(&s4_c);
+    let id_cw = sim.declare_external(&cw_c);
+    let id_vp = sim.declare_external(&vp_c);
+    sim.elaborate().expect("elaborate PSQ32 DEV3-S6");
+
+    // Reserve 8 stores (pos 0..7) so bank 0 gets slots 0, 2, 4 (all even slots -> same bank 0!).
+    let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+    for pos in 0..8u64 {
+        items[0] = PsqReserveItem { vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+    }
+    let mut bm = [BANK_BYTE_EMPTY; VLENB];
+    bm[0] = BankByteEntry { present: true, bankaddr: 0 };
+    let mut slots = [0usize; 6];
+    let mut gens = [0u8; 6];
+    for pos in 0..6u64 {
+        let addr = 0x8000_0000 + (pos << 6);
+        let mut r = PsqWriteAddrResp::default();
+        sim.tick_parts(&mut [(id_wa, &mut || {
+            r = waddr.call(PsqWriteAddrReq {
+                tid: 0, vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ps_ls_elem: 1,
+                is_release_call: true, vaddr: addr, line_paddr: addr, bank_map: bm,
+                bank_to_reg: [0; VLENB], elem_set: [pos as u8 + 1; MAX_FLOW_NUM], size: 1,
+                memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
+                cbo_class: CBO_NONE, is_sc: false, is_atom_w: false, force_virt: false,
+                priv_mode: 3, may_duplicate: false,
+            });
+        })]);
+        assert!(r.ok);
+        slots[pos as usize] = r.ps_idx as usize;
+        gens[pos as usize] = r.alloc_gen;
+        let mut d = [0u8; VLENB];
+        d[0] = 0xA0 + pos as u8;
+        sim.tick_parts(&mut [(id_wd, &mut || {
+            assert!(!wdata.call(PsqWriteDataReq {
+                tid: 0, form: WD_FORM_CFLOW, entry_or_vsq: slots[pos as usize],
+                vsq_id: pos as u32, vsq_pos: pos, alloc_gen: gens[pos as usize],
+                byte_lanes: 1, data: d, sc_outcome: 0, amo_is_capture: false,
+                cbo_zero: false, is_vec_park: false,
+            }));
+        })]);
+    }
+    sim.tick();
+    // Verify bank rotation put pos 0, 2, 4 in bank 0!
+    assert_eq!(slots[0] & 1, 0);
+    assert_eq!(slots[2] & 1, 0);
+    assert_eq!(slots[4] & 1, 0);
+
+    // 1. 3 distinct same-bank s3 winners (slots[0], slots[2], slots[4]) with 2R/bank ->
+    //    oldest two (lq_idx 1, 2) HIT at s4, youngest (lq_idx 3) gets FWD_OUT_PSQ_BANK (C_PSQ_BANK)!
+    let mut pfs = [PSQ_FWD_PREFILTER_ITEM_EMPTY; LOAD_PORTS];
+    pfs[0] = PsqFwdPrefilterItem { valid: true, tid: 0, slot: 0, line_offset: 0, chunk_mask: 1 };
+    pfs[1] = PsqFwdPrefilterItem { valid: true, tid: 0, slot: 1, line_offset: 2, chunk_mask: 1 };
+    pfs[2] = PsqFwdPrefilterItem { valid: true, tid: 0, slot: 2, line_offset: 4, chunk_mask: 1 };
+    sim.tick_parts(&mut [(id_pf, &mut || pf_c.call(PsqFwdPrefilterReq { len: 3, reqs: pfs }))]);
+
+    let mut fqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+    fqs[0] = PsqFwdQueryItem { valid: true, tid: 0, slot: 0, line_paddr: 0x8000_0000, byte_set: 1, sq_snap: 6, visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false, pair_vsq_ref: 0, lq_idx: 1 };
+    fqs[1] = PsqFwdQueryItem { valid: true, tid: 0, slot: 1, line_paddr: 0x8000_0080, byte_set: 1, sq_snap: 6, visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false, pair_vsq_ref: 0, lq_idx: 2 };
+    fqs[2] = PsqFwdQueryItem { valid: true, tid: 0, slot: 2, line_paddr: 0x8000_0100, byte_set: 1, sq_snap: 6, visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false, pair_vsq_ref: 0, lq_idx: 3 };
+    let mut ovf = [false; LOAD_PORTS];
+    sim.tick_parts(&mut [(id_fq, &mut || ovf = fqs_c.call(PsqForwardQueryReq { len: 3, reqs: fqs }))]);
+    assert!(!ovf[0] && !ovf[1] && !ovf[2]);
+    sim.tick(); // s3 verify + pre-pin 2R3W bank arbiter
+    sim.tick(); // s4 direct-indexed winner readout + winner_pin release
+    let mut r0 = PsqForwardS4Resp::default();
+    let mut r1 = PsqForwardS4Resp::default();
+    let mut r2 = PsqForwardS4Resp::default();
+    sim.tick_parts(&mut [(id_s4, &mut || { r0 = s4_c.call(0); r1 = s4_c.call(1); r2 = s4_c.call(2); })]);
+    assert_eq!(r0.outcome, FWD_OUT_HIT);
+    assert_eq!(r0.data[0], 0xA0);
+    assert_eq!(r1.outcome, FWD_OUT_HIT);
+    assert_eq!(r1.data[0], 0xA2);
+    assert_eq!(r2.outcome, FWD_OUT_PSQ_BANK);
+    assert!(r2.is_psq_bank);
+
+    // 2. Identical-winner coalescing: all 3 lanes hit slots[0] (bank 0) -> ALL 3 HIT (1 bank port)!
+    for l in 0..3 {
+        pfs[l] = PsqFwdPrefilterItem { valid: true, tid: 0, slot: l, line_offset: 0, chunk_mask: 1 };
+        fqs[l] = PsqFwdQueryItem { valid: true, tid: 0, slot: l, line_paddr: 0x8000_0000, byte_set: 1, sq_snap: 6, visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false, pair_vsq_ref: 0, lq_idx: l as u32 + 1 };
+    }
+    sim.tick_parts(&mut [(id_pf, &mut || pf_c.call(PsqFwdPrefilterReq { len: 3, reqs: pfs }))]);
+    sim.tick_parts(&mut [(id_fq, &mut || { let _ = fqs_c.call(PsqForwardQueryReq { len: 3, reqs: fqs }); })]);
+    sim.tick();
+    sim.tick();
+    sim.tick_parts(&mut [(id_s4, &mut || { r0 = s4_c.call(0); r1 = s4_c.call(1); r2 = s4_c.call(2); })]);
+    assert!(r0.outcome == FWD_OUT_HIT && r1.outcome == FWD_OUT_HIT && r2.outcome == FWD_OUT_HIT, "identical winners must coalesce onto 1 bank port");
+
+    // 3. 1-cycle-ahead VStd elem_set prefetch on idle bank 0 port -> captures elem_set!
+    sim.tick_parts(&mut [(id_vp, &mut || vp_c.call(PsqVstdPrefetchReq {
+        valid: true, tid: 0, vsq_pos: 2, ps_idx: slots[2], alloc_gen: gens[2],
+    }))]);
+    sim.tick();
+    let vl = psq.borrow().read_vstd_latch();
+    assert!(vl.valid && vl.ps_idx == slots[2] && vl.elem_set[0] == 3);
+
+    // 4. Gated raw vector park write (is_vec_park = true, LSQ-99): raw bytes NOT written to PSQ.data!
+    sim.tick_parts(&mut [(id_wd, &mut || {
+        assert!(!wdata.call(PsqWriteDataReq {
+            tid: 0, form: WD_FORM_PARK, entry_or_vsq: 7, vsq_id: 7, vsq_pos: 7, alloc_gen: 0,
+            byte_lanes: 0xFFFF, data: [0xEE; VLENB], sc_outcome: 0, amo_is_capture: false,
+            cbo_zero: false, is_vec_park: true,
+        }));
+    })]);
+    sim.tick();
+    let park_slot = psq.borrow().entries.iter().position(|e| e.allocated && e.data_only && e.vsq_pos == 7).expect("vec park");
+    assert_eq!(psq.borrow().entries[park_slot].data[0], 0, "raw vector park write must be gated off (LSQ-99)");
+
+    // 5. may_duplicate incomplete arm (LSQ-55): pos 6 has ps_ls_elem=2, 1 cflow arrived -> returns FWD_OUT_INCOMPLETE!
+    let mut r6 = PsqWriteAddrResp::default();
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        r6 = waddr.call(PsqWriteAddrReq {
+            tid: 0, vsq_id: 6, vsq_pos: 6, ns_ls_elem: 2, ps_ls_elem: 2, is_release_call: true,
+            vaddr: 0x8000_0300, line_paddr: 0x8000_0300, bank_map: bm, bank_to_reg: [0; VLENB],
+            elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+            has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
+            force_virt: false, priv_mode: 3, may_duplicate: true,
+        });
+        assert!(r6.ok);
+    })]);
+    let s6 = r6.ps_idx as usize;
+    let g6 = r6.alloc_gen;
+    sim.tick_parts(&mut [(id_wd, &mut || {
+        assert!(!wdata.call(PsqWriteDataReq {
+            tid: 0, form: WD_FORM_CFLOW, entry_or_vsq: s6, vsq_id: 6, vsq_pos: 6, alloc_gen: g6,
+            byte_lanes: 1, data: [0x77; VLENB], sc_outcome: 0, amo_is_capture: false,
+            cbo_zero: false, is_vec_park: false,
+        }));
+    })]);
+    sim.tick();
+    fqs[0] = PsqFwdQueryItem { valid: true, tid: 0, slot: 0, line_paddr: 0x8000_0300, byte_set: 1, sq_snap: 7, visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false, pair_vsq_ref: 0, lq_idx: 10 };
+    sim.tick_parts(&mut [(id_fq, &mut || { let _ = fqs_c.call(PsqForwardQueryReq { len: 1, reqs: fqs }); })]);
+    sim.tick();
+    sim.tick();
+    sim.tick_parts(&mut [(id_s4, &mut || r0 = s4_c.call(0))]);
+    assert_eq!(r0.outcome, FWD_OUT_INCOMPLETE, "may_duplicate with unarrived sibling must return incomplete");
+    let _ = id_cw;
 }

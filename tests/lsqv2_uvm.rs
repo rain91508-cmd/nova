@@ -7800,6 +7800,7 @@ mod dev2 {
                 is_atom_w: false,
                 force_virt: false,
                 priv_mode: 3,
+                may_duplicate: false,
             }
         }
 
@@ -7831,6 +7832,7 @@ mod dev2 {
                 sc_outcome: 0,
                 amo_is_capture: false,
                 cbo_zero: false,
+                is_vec_park: false,
             }
         }
 
@@ -9555,6 +9557,7 @@ mod dev2 {
             memory_type: MEM_TYPE_CACHEABLE,
             pair_vsq_ref_valid: false,
             pair_vsq_ref: 0,
+            lq_idx: 0,
         };
         let r = env.tick_fwd(item);
         assert_eq!(
@@ -9590,7 +9593,7 @@ mod dev2 {
             psq.entries[0].tid = 0;
             psq.entries[0].vsq_id = 2;
             psq.entries[0].vsq_pos = 2;
-            psq.entries[0].line_paddr = 0x8000_1000;
+            psq.entries[0].ppn = 0x8000_1000 >> 12; psq.entries[0].page_offset = 0; psq.entries[0].fwd_hash = nova::cl::lsq_v2::psq::pure::compute_fwd_hash(0x8000_1000 >> 12); psq.entries[0].chunk_present = 1;
             psq.entries[0].byte_present = 0x0F;
             psq.entries[0].data = [0xAB; VLENB];
             psq.entries[0].addr_valid = true;
@@ -10288,7 +10291,7 @@ mod dev2 {
             psq.entries[slot].tid = 0;
             psq.entries[slot].vsq_id = st.vsq_id;
             psq.entries[slot].vsq_pos = st.vsq_pos;
-            psq.entries[slot].vaddr = 0x3000;
+            psq.entries[slot].vpn = 0x3000 >> 12; psq.entries[slot].page_offset = 0;
             psq.entries[slot].no_valid_translation = true;
         }
         let mut presented_at = None;
@@ -11953,6 +11956,7 @@ mod dev2 {
             sc_outcome: 0,
             amo_is_capture: true,
             cbo_zero: false,
+            is_vec_park: false,
         }])[0];
         assert!(!nacked, "capture park nacked");
         env.sim.tick();
@@ -13692,6 +13696,7 @@ mod dev2 {
                 elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
                 has_exception: false, nack: true, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                 force_virt: false, priv_mode: 3,
+                may_duplicate: false,
             });
             assert!(r.ok);
         })]);
@@ -13719,6 +13724,7 @@ mod dev2 {
                 elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
                 has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
                 force_virt: false, priv_mode: 3,
+                may_duplicate: false,
             });
             assert!(r.ok);
         })]);
@@ -13732,5 +13738,152 @@ mod dev2 {
             rsr = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 1, waiting_vsq_id: 1, from_park: false });
         })]);
         assert!(rsr.found && rsr.victim_vsq_pos == 2 && !rsr.rescan_needed);
+    }
+
+
+    #[test]
+    fn dev3_s6_uvm_psq_multibatch_overflow_beat_snap_and_drain_deny_reserve() {
+        use nova::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+        use nova::cl::lsq_v2::psq::{
+            PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDeferredRawOut, PsqDrainPaReq,
+            PsqForwardQueryReq, PsqForwardS4Resp, PsqFwdQueryItem, PsqNcScVerdictOut,
+            PsqReissueTlbOut, PsqReserveCreditsReq, PsqReserveItem, PsqRespPendingOut,
+            PsqSetCanWbReq, PsqUopDrainedOut, PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq,
+            FWD_OUT_HIT, FWD_OUT_INCOMPLETE, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_RESERVE_ITEM_EMPTY,
+            WD_FORM_CFLOW,
+        };
+        use nova::cl::lsq_v2::types::{BankByteEntry, BANK_BYTE_EMPTY};
+        use nova::cl::types::{CBO_NONE, MEM_TYPE_CACHEABLE};
+        use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
+
+        #[cl_component]
+        struct S6Sink {
+            #[state(default = 0)] drain_cnt: usize,
+            #[pending] p_dp: PendingBatch<PsqDrainPaReq, 4>,
+            #[pending] p_ud: PendingBatch<PsqUopDrainedOut<1>, 4>,
+            #[pending] p_rt: PendingBatch<PsqReissueTlbOut, 4>,
+            #[pending] p_dr: PendingBatch<PsqDeferredRawOut, 4>,
+            #[pending] p_af: PendingBatch<PsqAsyncFaultOut, 4>,
+            #[pending] p_ns: PendingBatch<PsqNcScVerdictOut, 4>,
+            #[pending] p_rp: PendingBatch<PsqRespPendingOut, 4>,
+        }
+        #[cl_impl]
+        impl S6Sink {
+            #[callee] pub fn dp(&mut self, v: PsqDrainPaReq) { self.p_dp.push(v); }
+            #[callee] pub fn ud(&mut self, v: PsqUopDrainedOut<1>) { self.p_ud.push(v); }
+            #[callee] pub fn rt(&mut self, v: PsqReissueTlbOut) { self.p_rt.push(v); }
+            #[callee] pub fn dr(&mut self, v: PsqDeferredRawOut) { self.p_dr.push(v); }
+            #[callee] pub fn af(&mut self, v: PsqAsyncFaultOut) { self.p_af.push(v); }
+            #[callee] pub fn ns(&mut self, v: PsqNcScVerdictOut) { self.p_ns.push(v); }
+            #[callee] pub fn rp(&mut self, v: PsqRespPendingOut) { self.p_rp.push(v); }
+            #[commit]
+            pub fn commit(&mut self) {
+                for _ in self.p_dp.drain() { self.drain_cnt += 1; }
+                for _ in self.p_ud.drain() {}
+                for _ in self.p_rt.drain() {}
+                for _ in self.p_dr.drain() {}
+                for _ in self.p_af.drain() {}
+                for _ in self.p_ns.drain() {}
+                for _ in self.p_rp.drain() {}
+            }
+        }
+
+        let mut sim = Sim::new();
+        let psq = sim.add(PhysicalStoreQueueCL::<32, 16, 64, 1>::construct(8));
+        let sink = sim.add(S6Sink::cl_new());
+        {
+            let mut p = psq.borrow_mut();
+            bind(&mut p.out_drain_pa, &sink, S6Sink::dp_ref());
+            bind(&mut p.out_uop_drained, &sink, S6Sink::ud_ref());
+            bind(&mut p.out_reissue_tlb, &sink, S6Sink::rt_ref());
+            bind(&mut p.out_deferred_raw, &sink, S6Sink::dr_ref());
+            bind(&mut p.out_async_fault, &sink, S6Sink::af_ref());
+            bind(&mut p.out_nc_sc_verdict, &sink, S6Sink::ns_ref());
+            bind(&mut p.out_resp_pending, &sink, S6Sink::rp_ref());
+        }
+
+        let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+        let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+        let mut wdata: Caller<PsqWriteDataReq, bool> = Caller::unbound();
+        let mut fqs_c: Caller<PsqForwardQueryReq, [bool; LOAD_PORTS]> = Caller::unbound();
+        let mut s4_c: Caller<usize, PsqForwardS4Resp> = Caller::unbound();
+        let mut cw_c: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
+
+        bind(&mut resv, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::reserve_credits_ref());
+        bind(&mut waddr, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::write_addr_ref());
+        bind(&mut wdata, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::write_data_ref());
+        bind(&mut fqs_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::forward_query_staged_ref());
+        bind(&mut s4_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::read_forward_s4_ref());
+        bind(&mut cw_c, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::set_can_wb_ref());
+
+        let id_r = sim.declare_external(&resv);
+        let id_wa = sim.declare_external(&waddr);
+        let id_wd = sim.declare_external(&wdata);
+        let id_fq = sim.declare_external(&fqs_c);
+        let id_s4 = sim.declare_external(&s4_c);
+        let id_cw = sim.declare_external(&cw_c);
+        sim.elaborate().expect("elaborate PSQ DEV3-S6 UVM");
+
+        // 1. Multi-batch overflow (> ForwardSelectWidth = 8): insert 10 stores to same line 0x8000_0000!
+        let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+        let mut bm = [BANK_BYTE_EMPTY; VLENB];
+        bm[0] = BankByteEntry { present: true, bankaddr: 0 };
+        for pos in 0..10u64 {
+            items[0] = PsqReserveItem { vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+            sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+            let mut r = PsqWriteAddrResp::default();
+            sim.tick_parts(&mut [(id_wa, &mut || {
+                r = waddr.call(PsqWriteAddrReq {
+                    tid: 0, vsq_id: pos as u32, vsq_pos: pos, ns_ls_elem: 2, ps_ls_elem: 1,
+                    is_release_call: true, vaddr: 0x8000_0000, line_paddr: 0x8000_0000, bank_map: bm,
+                    bank_to_reg: [0; VLENB], elem_set: [0; MAX_FLOW_NUM], size: 1,
+                    memory_type: MEM_TYPE_CACHEABLE, has_exception: false, nack: false,
+                    cbo_class: CBO_NONE, is_sc: false, is_atom_w: false, force_virt: false,
+                    priv_mode: 3, may_duplicate: false,
+                });
+            })]);
+            let mut d = [0u8; VLENB];
+            d[0] = 0x50 + pos as u8;
+            sim.tick_parts(&mut [(id_wd, &mut || {
+                assert!(!wdata.call(PsqWriteDataReq {
+                    tid: 0, form: WD_FORM_CFLOW, entry_or_vsq: r.ps_idx as usize,
+                    vsq_id: pos as u32, vsq_pos: pos, alloc_gen: r.alloc_gen, byte_lanes: 1,
+                    data: d, sc_outcome: 0, amo_is_capture: false, cbo_zero: false, is_vec_park: false,
+                }));
+            })]);
+        }
+        sim.tick();
+
+        let mut fqs = [PSQ_FWD_QUERY_ITEM_EMPTY; LOAD_PORTS];
+        fqs[0] = PsqFwdQueryItem {
+            valid: true, tid: 0, slot: 0, line_paddr: 0x8000_0000, byte_set: 1, sq_snap: 10,
+            visibility: 0, memory_type: MEM_TYPE_CACHEABLE, pair_vsq_ref_valid: false,
+            pair_vsq_ref: 0, lq_idx: 1,
+        };
+        let mut ovf = [false; LOAD_PORTS];
+        sim.tick_parts(&mut [(id_fq, &mut || ovf = fqs_c.call(PsqForwardQueryReq { len: 1, reqs: fqs }))]);
+        assert!(ovf[0], "10 matching candidates must assert overflow[0] (> ForwardSelectWidth=8)");
+        sim.tick(); // batch 1 (8 candidates)
+        sim.tick(); // batch 2 (2 candidates) + s3 settle
+        sim.tick(); // s4 readout
+        let mut r0 = PsqForwardS4Resp::default();
+        sim.tick_parts(&mut [(id_s4, &mut || r0 = s4_c.call(0))]);
+        assert_eq!(r0.outcome, FWD_OUT_HIT);
+        assert_eq!(r0.data[0], 0x59, "youngest of 10 multi-batch candidates (pos 9) must win");
+
+        // 2. Drain pos 0 -> creates outstanding_beats[tag] -> new staged query takes beat C_SMF_SNAP!
+        let mut cw_pos = [0u64; 16];
+        cw_pos[0] = 0;
+        sim.tick_parts(&mut [(id_cw, &mut || cw_c.call(PsqSetCanWbReq { tid: 0, len: 1, positions: cw_pos }))]);
+        sim.tick();
+        sim.tick();
+        assert!(sink.borrow().drain_cnt >= 1);
+
+        sim.tick_parts(&mut [(id_fq, &mut || ovf = fqs_c.call(PsqForwardQueryReq { len: 1, reqs: fqs }))]);
+        assert!(!ovf[0], "beat potential-match settles at s2 with no overflow batch");
+        sim.tick(); // s4 delivers C_SMF_SNAP
+        sim.tick_parts(&mut [(id_s4, &mut || r0 = s4_c.call(0))]);
+        assert_eq!(r0.outcome, FWD_OUT_INCOMPLETE);
+        assert!(r0.is_snap && r0.block_ref == 10, "beat potential-match must return C_SMF_SNAP with block_ref=sq_snap");
     }
 }

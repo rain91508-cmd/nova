@@ -4,8 +4,9 @@
 //! and head-early per-uop drain engine (`docs/spec/block/LSQv2_PhysicalStoreQueue_SubBlock_Spec.md`).
 
 use crate::cl::lsq_v2::config::{
-    DCACHE_WRITE_PORTS, DEFERRED_FIRE_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, PSQ_BANKS,
-    PSQ_CLEAN_NODES_PER_CYCLE, PSQ_WALK_CHUNK, STORE_ADDR_PORTS, STORE_DATA_PORTS,
+    DCACHE_WRITE_PORTS, DEFERRED_FIRE_PORTS, FORWARD_HASH_BITS, FORWARD_SELECT_WIDTH, LOAD_PORTS,
+    MAX_DRAIN_DENIALS, MAX_FLOW_NUM, P0_SLOTS, PA_WIDTH, PSQ_BANKS, PSQ_CLEAN_NODES_PER_CYCLE,
+    PSQ_DATA_READ_PORTS_PER_BANK, PSQ_WALK_CHUNK, STORE_ADDR_PORTS, STORE_DATA_PORTS,
     STORE_INSERT_PORTS, TLB_TXN_SLOTS, VLENB, VSTORE_ADDR_PORTS, VSTORE_DATA_PORTS,
 };
 use crate::cl::lsq_v2::lq_support::{self, EntryMask, FreeListState, ENTRY_MASK_EMPTY};
@@ -40,6 +41,113 @@ pub const FWD_OUT_HIT: u8 = 1;
 pub const FWD_OUT_DATA_INVALID: u8 = 2;
 pub const FWD_OUT_INCOMPLETE: u8 = 3;
 pub const FWD_OUT_CBO_BLOCKED: u8 = 4;
+/// Bank read-port contention loser at s3 pre-pin arbitration -> LRQ C_PSQ_BANK (LSQ-95).
+pub const FWD_OUT_PSQ_BANK: u8 = 5;
+
+// Direct-indexed `outstanding_beats[tag]` 2-bit atomic_kind encoding (PSQ §2, LSQ-87/93).
+pub const ATOMIC_KIND_NONE: u8 = 0;
+pub const ATOMIC_KIND_NC_SC: u8 = 1;
+pub const ATOMIC_KIND_COH_SC: u8 = 2;
+pub const ATOMIC_KIND_COH_AMO: u8 = 3;
+
+/// Pure combinational helpers for DEV3-S6 zero-port area compression & staged forwarding.
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::{FORWARD_HASH_BITS, PA_WIDTH, VLENB};
+    use crate::cl::lsq_v2::types::{BankByteEntry, BANK_BYTE_EMPTY};
+
+    /// Derive per-bank `bankaddr` and `present` combinationally from `byte_present[64]`
+    /// on the selected drain entry only (PSQ §2, LSQ-87, -2,048b at parity).
+    /// At VLENB = 16, bank `n` covers offsets `n, n+16, n+32, n+48` (`b0..b3`):
+    /// `addr[0] = b1 | b3`, `addr[1] = b2 | b3`, `present = b0 | b1 | b2 | b3`.
+    pub fn derive_bank_map_from_byte_present(byte_present: u64) -> [BankByteEntry; VLENB] {
+        let mut out = [BANK_BYTE_EMPTY; VLENB];
+        let mut n = 0usize;
+        while n < VLENB {
+            let b0 = ((byte_present.wrapping_shr(n as u32)) & 1) != 0;
+            let b1 = ((byte_present.wrapping_shr((n + VLENB) as u32)) & 1) != 0;
+            let b2 = ((byte_present.wrapping_shr((n + 2 * VLENB) as u32)) & 1) != 0;
+            let b3 = ((byte_present.wrapping_shr((n + 3 * VLENB) as u32)) & 1) != 0;
+            let en = b0 || b1 || b2 || b3;
+            let a0 = if b1 || b3 { 1u8 } else { 0u8 };
+            let a1 = if b2 || b3 { 2u8 } else { 0u8 };
+            out[n] = BankByteEntry {
+                present: en,
+                bankaddr: a0 | a1,
+            };
+            n += 1;
+        }
+        out
+    }
+
+    /// 8-bit chunk summary of a 64-bit line byte bitmap (`chunk_present`, PSQ §2/§3.3).
+    pub fn compute_chunk_present(byte_present: u64) -> u8 {
+        let mut mask = 0u8;
+        let mut c = 0usize;
+        while c < 8 {
+            if ((byte_present.wrapping_shr((c * 8) as u32)) & 0xFF) != 0 {
+                mask |= 1u8.wrapping_shl(c as u32);
+            }
+            c += 1;
+        }
+        mask
+    }
+
+    /// Fold higher segments of `ppn_hi` (`PA_WIDTH - 12 - FORWARD_HASH_BITS` bits) into
+    /// `FORWARD_HASH_BITS` bits using XOR (PSQ §3.3, LSQ-87/93).
+    pub fn fold_ppn_hi(ppn_hi: u32) -> u16 {
+        let h_bits = FORWARD_HASH_BITS as u32;
+        let h_mask = 1u64.wrapping_shl(h_bits).wrapping_sub(1);
+        let hi_bits = (PA_WIDTH - 12 - FORWARD_HASH_BITS) as u32;
+        let mut acc = 0u64;
+        let mut rem = ppn_hi as u64;
+        let mut done = 0u32;
+        while done < hi_bits {
+            acc ^= rem & h_mask;
+            rem = rem.wrapping_shr(h_bits);
+            done = done.wrapping_add(h_bits);
+        }
+        (acc & h_mask) as u16
+    }
+
+    /// Compute `fwd_hash = ppn_lo ^ fold(ppn_hi)` from a 38-bit PPN (`line_paddr >> 12`).
+    pub fn compute_fwd_hash(ppn: u64) -> u16 {
+        let h_bits = FORWARD_HASH_BITS as u32;
+        let h_mask = 1u64.wrapping_shl(h_bits).wrapping_sub(1);
+        let ppn_mask = 1u64.wrapping_shl((PA_WIDTH - 12) as u32).wrapping_sub(1);
+        let p = ppn & ppn_mask;
+        let ppn_lo = (p & h_mask) as u16;
+        let ppn_hi = p.wrapping_shr(h_bits) as u32;
+        ppn_lo ^ fold_ppn_hi(ppn_hi)
+    }
+
+    /// Extract high PPN segment (`PA_WIDTH - 12 - FORWARD_HASH_BITS` = 28 bits at parity).
+    pub fn split_ppn_hi(ppn: u64) -> u32 {
+        let ppn_mask = 1u64.wrapping_shl((PA_WIDTH - 12) as u32).wrapping_sub(1);
+        let p = ppn & ppn_mask;
+        p.wrapping_shr(FORWARD_HASH_BITS as u32) as u32
+    }
+
+    /// Reconstruct full `PA_WIDTH`-bit physical address from `{ppn_hi, page_offset, fwd_hash}`
+    /// by XOR-unfolding `ppn_lo = fwd_hash ^ fold(ppn_hi)` (PSQ §2/§3.5, LSQ-87/93).
+    pub fn reconstruct_paddr(ppn_hi: u32, page_offset: u16, fwd_hash: u16) -> u64 {
+        let h_bits = FORWARD_HASH_BITS as u32;
+        let h_mask = 1u16.wrapping_shl(h_bits).wrapping_sub(1);
+        let ppn_lo = (fwd_hash ^ fold_ppn_hi(ppn_hi)) & h_mask;
+        let ppn = ((ppn_hi as u64).wrapping_shl(h_bits)) | (ppn_lo as u64);
+        (ppn.wrapping_shl(12)) | ((page_offset & 0x0FFF) as u64)
+    }
+
+    /// Wire-concatenate `{vpn, page_offset}` -> 64-bit `vaddr` (PSQ §2, LSQ-87).
+    pub fn entry_vaddr(vpn: u64, page_offset: u16) -> u64 {
+        (vpn.wrapping_shl(12)) | ((page_offset & 0x0FFF) as u64)
+    }
+
+    /// Wire-concatenate `{ppn, page_offset}` -> physical address (PSQ §2, LSQ-87).
+    pub fn entry_line_paddr(ppn: u64, page_offset: u16) -> u64 {
+        (ppn.wrapping_shl(12)) | ((page_offset & 0x0FFF) as u64)
+    }
+}
 
 pub const PSQ_STA_PORTS: usize = STORE_ADDR_PORTS + VSTORE_ADDR_PORTS; // 3
 pub const PSQ_STD_PORTS: usize = STORE_DATA_PORTS + VSTORE_DATA_PORTS; // 3
@@ -70,10 +178,15 @@ pub struct PsqEntry {
     pub vsq_id: u32,
     pub vsq_pos: u64,
     pub link_next: u32,
-    pub vaddr: u64,
-    pub line_paddr: u64,
-    pub bank_map: [BankByteEntry; VLENB],
+    /// Shared 12-bit page_offset alongside 52-bit vpn & 38-bit ppn (-768b at parity, LSQ-87).
+    pub vpn: u64,
+    pub ppn: u64,
+    pub page_offset: u16,
+    /// Staged forwarding prefilter/hash metadata (PSQ §2/§3.3).
+    pub fwd_hash: u16,
+    pub chunk_present: u8,
     pub bank_to_reg: [u8; VLENB],
+    /// Exact 64-bit line bitmap (derives per-bank bankaddr at drain; -2,048b at parity, LSQ-87).
     pub byte_present: u64,
     pub size: u8,
     pub data: [u8; VLENB],
@@ -107,9 +220,11 @@ pub const PSQ_ENTRY_EMPTY: PsqEntry = PsqEntry {
     vsq_id: 0,
     vsq_pos: 0,
     link_next: PSQ_IDX_NONE,
-    vaddr: 0,
-    line_paddr: 0,
-    bank_map: [BANK_BYTE_EMPTY; VLENB],
+    vpn: 0,
+    ppn: 0,
+    page_offset: 0,
+    fwd_hash: 0,
+    chunk_present: 0,
     bank_to_reg: [0; VLENB],
     byte_present: 0,
     size: 0,
@@ -178,6 +293,8 @@ pub struct PsqUopMeta {
     pub addr_rdy: bool,
     pub data_rdy: bool,
     pub raw_rdy: bool,
+    /// Per-uop may-duplicate shape bit (INDEXED/STRIDED, PSQ §2/§3.3/§3.5, LSQ-55).
+    pub may_duplicate: bool,
 }
 
 pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
@@ -205,6 +322,7 @@ pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
     addr_rdy: false,
     data_rdy: false,
     raw_rdy: false,
+    may_duplicate: false,
 };
 
 /// One queued range in `state_redirect_clean[tid]` (PSQ §2/§3.7, LSQ-35).
@@ -333,18 +451,24 @@ pub const TLB_TXN_SLOT_EMPTY: TlbTxnSlot = TlbTxnSlot {
     ps_idx: 0,
 };
 
-/// One record in the global outstanding-beat table (PSQ §2, §3.5).
+/// One record in the direct-indexed global `outstanding_beats[tag]` table (PSQ §2, §3.5, LSQ-87/93):
+/// XOR-folded PA (`ppn_hi` + `page_offset` + `fwd_hash`), 2-bit `atomic_kind`, `chunk_present`,
+/// and NO `byte_present[64]` (-5,120b at parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct OutstandingBeat {
     pub valid: bool,
     pub tid: usize,
     pub vsq_id: u32,
     pub vsq_pos: u64,
-    pub nc_sc: bool,
-    pub paddr: u64,
+    pub atomic_kind: u8,
+    pub ppn_hi: u32,
+    pub page_offset: u16,
+    pub fwd_hash: u16,
+    pub chunk_present: u8,
+    pub memory_type: u8,
+    pub cbo_class: u8,
     pub fault_priv: u8,
-    /// Drain-issue identity: accept pops this entry
-    /// (section 3.5 pop-on-accept).
+    /// Drain-issue identity: accept pops this entry (section 3.5 pop-on-accept).
     pub ps_idx: usize,
     pub alloc_gen: u8,
 }
@@ -354,8 +478,13 @@ pub const OUTSTANDING_BEAT_EMPTY: OutstandingBeat = OutstandingBeat {
     tid: 0,
     vsq_id: 0,
     vsq_pos: 0,
-    nc_sc: false,
-    paddr: 0,
+    atomic_kind: ATOMIC_KIND_NONE,
+    ppn_hi: 0,
+    page_offset: 0,
+    fwd_hash: 0,
+    chunk_present: 0,
+    memory_type: MEM_TYPE_CACHEABLE,
+    cbo_class: CBO_NONE,
     fault_priv: 0,
     ps_idx: 0,
     alloc_gen: 0,
@@ -436,6 +565,8 @@ pub struct PsqWriteAddrReq {
     pub is_atom_w: bool,
     pub force_virt: bool,
     pub priv_mode: u8,
+    /// Uop may-duplicate shape bit (INDEXED/STRIDED, PSQ §1.1/§2, LSQ-55).
+    pub may_duplicate: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -473,6 +604,8 @@ pub struct PsqWriteDataReq {
     pub sc_outcome: u8,
     pub amo_is_capture: bool,
     pub cbo_zero: bool,
+    /// When true on WD_FORM_PARK, gates off redundant 128b raw vector park payload write (LSQ-99).
+    pub is_vec_park: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -511,6 +644,8 @@ pub struct PsqFwdQueryItem {
     pub memory_type: u8,
     pub pair_vsq_ref_valid: bool,
     pub pair_vsq_ref: u32,
+    /// Load age key for s3 pre-pin 2R3W bank arbitration (LSQ-95).
+    pub lq_idx: u32,
 }
 
 pub const PSQ_FWD_QUERY_ITEM_EMPTY: PsqFwdQueryItem = PsqFwdQueryItem {
@@ -524,6 +659,7 @@ pub const PSQ_FWD_QUERY_ITEM_EMPTY: PsqFwdQueryItem = PsqFwdQueryItem {
     memory_type: MEM_TYPE_CACHEABLE,
     pair_vsq_ref_valid: false,
     pair_vsq_ref: 0,
+    lq_idx: 0,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -539,6 +675,12 @@ pub struct PsqForwardResp {
     pub data: [u8; VLENB],
     pub mask: u64,
     pub block_ref: u32,
+    /// True for beat/waiting-victim snapshot incomplete -> LRQ C_SMF_SNAP (LSQ-69).
+    pub is_snap: bool,
+    /// True when s3 pre-pin 2R3W bank arbitration denied this lane -> LRQ C_PSQ_BANK (LSQ-95).
+    pub is_psq_bank: bool,
+    /// Pinned winner PSQ slot (valid when outcome == FWD_OUT_HIT, read at s4).
+    pub winner_ps_idx: u32,
 }
 
 pub const PSQ_FWD_RESP_EMPTY: PsqForwardResp = PsqForwardResp {
@@ -547,6 +689,165 @@ pub const PSQ_FWD_RESP_EMPTY: PsqForwardResp = PsqForwardResp {
     data: [0; VLENB],
     mask: 0,
     block_ref: 0,
+    is_snap: false,
+    is_psq_bank: false,
+    winner_ps_idx: PSQ_IDX_NONE,
+};
+
+/// Stage-1 `forward_prefilter` request item (LoadUnit s1, PSQ §1.1/§3.3, LSQ-44/63).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqFwdPrefilterItem {
+    pub valid: bool,
+    pub tid: usize,
+    pub slot: usize,
+    /// Virtual/physical line offset bits [11:6] (0..63).
+    pub line_offset: u8,
+    /// 8-bit chunk summary of query byte set.
+    pub chunk_mask: u8,
+}
+
+pub const PSQ_FWD_PREFILTER_ITEM_EMPTY: PsqFwdPrefilterItem = PsqFwdPrefilterItem {
+    valid: false,
+    tid: 0,
+    slot: 0,
+    line_offset: 0,
+    chunk_mask: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqFwdPrefilterReq {
+    pub len: usize,
+    pub reqs: [PsqFwdPrefilterItem; LOAD_PORTS],
+}
+
+/// Stage-4 direct-indexed winner data readout response (aligned with L1D C4, LSQ-64/95).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqForwardS4Resp {
+    pub valid: bool,
+    pub outcome: u8,
+    pub data: [u8; VLENB],
+    pub mask: u64,
+    pub block_ref: u32,
+    pub is_snap: bool,
+    pub is_psq_bank: bool,
+    pub winner_ps_idx: u32,
+}
+
+pub const PSQ_FWD_S4_RESP_EMPTY: PsqForwardS4Resp = PsqForwardS4Resp {
+    valid: false,
+    outcome: FWD_OUT_MISS,
+    data: [0; VLENB],
+    mask: 0,
+    block_ref: 0,
+    is_snap: false,
+    is_psq_bank: false,
+    winner_ps_idx: PSQ_IDX_NONE,
+};
+
+/// Per-load-slot staged forwarding pipeline record (`s1` -> `s2` -> `s3` -> `s4`, PSQ §2/§3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqFwdSlotState {
+    pub s1_valid: bool,
+    pub s1_entry_mask: EntryMask,
+    pub s1_beat_mask: EntryMask,
+    pub s2_active: bool,
+    pub s2_query: PsqFwdQueryItem,
+    pub s2_remaining_mask: EntryMask,
+    pub s2_batch_mask: EntryMask,
+    pub s2_batch_valid: bool,
+    pub conflict_replay: bool,
+    // Metadata accumulator across multi-batch overflow (zero VLEN data stored).
+    pub acc_found: bool,
+    pub acc_class: u8,
+    pub acc_ps_idx: usize,
+    pub acc_vsq_id: u32,
+    pub acc_vsq_pos: u64,
+    pub acc_full_cover: bool,
+    pub acc_full_cover_cnt: usize,
+    pub acc_data_valid: bool,
+    pub acc_cbo_zero: bool,
+    pub acc_sc_pending: bool,
+    pub acc_sc_failed: bool,
+    // s3 -> s4 pinned winner handoff
+    pub s3_settled: bool,
+    pub s3_outcome: u8,
+    pub s3_block_ref: u32,
+    pub s3_is_snap: bool,
+    pub s3_is_psq_bank: bool,
+    pub s3_mask: u64,
+    pub winner_ps_idx: usize,
+    pub winner_cbo_zero: bool,
+    pub winner_pin: bool,
+}
+
+pub const PSQ_FWD_SLOT_STATE_EMPTY: PsqFwdSlotState = PsqFwdSlotState {
+    s1_valid: false,
+    s1_entry_mask: ENTRY_MASK_EMPTY,
+    s1_beat_mask: ENTRY_MASK_EMPTY,
+    s2_active: false,
+    s2_query: PSQ_FWD_QUERY_ITEM_EMPTY,
+    s2_remaining_mask: ENTRY_MASK_EMPTY,
+    s2_batch_mask: ENTRY_MASK_EMPTY,
+    s2_batch_valid: false,
+    conflict_replay: false,
+    acc_found: false,
+    acc_class: 0,
+    acc_ps_idx: 0,
+    acc_vsq_id: 0,
+    acc_vsq_pos: 0,
+    acc_full_cover: false,
+    acc_full_cover_cnt: 0,
+    acc_data_valid: false,
+    acc_cbo_zero: false,
+    acc_sc_pending: false,
+    acc_sc_failed: false,
+    s3_settled: false,
+    s3_outcome: FWD_OUT_MISS,
+    s3_block_ref: 0,
+    s3_is_snap: false,
+    s3_is_psq_bank: false,
+    s3_mask: 0,
+    winner_ps_idx: 0,
+    winner_cbo_zero: false,
+    winner_pin: false,
+};
+
+/// 1-cycle-ahead 64-bit VStd `elem_set` prefetch request (PSQ §2/§3.3, LSQ-84/95).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqVstdPrefetchReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub ps_idx: usize,
+    pub alloc_gen: u8,
+}
+
+pub const PSQ_VSTD_PREFETCH_EMPTY: PsqVstdPrefetchReq = PsqVstdPrefetchReq {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    ps_idx: 0,
+    alloc_gen: 0,
+};
+
+/// Held 1-cycle-ahead VStd routing operand latch (invalidated on replay/cancel, LSQ-84/95).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqVstdLatchState {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub ps_idx: usize,
+    pub alloc_gen: u8,
+    pub elem_set: [u8; MAX_FLOW_NUM],
+}
+
+pub const PSQ_VSTD_LATCH_EMPTY: PsqVstdLatchState = PsqVstdLatchState {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    ps_idx: 0,
+    alloc_gen: 0,
+    elem_set: [0; MAX_FLOW_NUM],
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -991,9 +1292,28 @@ pub struct PhysicalStoreQueueCL<
     pub reissue_rr_tid: usize,
 
 
-    // Forwarding response buffer (s2 -> s3) & drain RR state.
+    // Forwarding response buffer (legacy s2 -> s3) + 4-stage s1..s4 pipeline & 2R3W bank schedule (LSQ-44/64/84/95).
     #[state(default = [PSQ_FWD_RESP_EMPTY; LOAD_PORTS])]
     pub fwd_resp_buf: [PsqForwardResp; LOAD_PORTS],
+    #[state(default = [PSQ_FWD_SLOT_STATE_EMPTY; LOAD_PORTS])]
+    pub fwd_slots: [PsqFwdSlotState; LOAD_PORTS],
+    #[state(default = [PSQ_FWD_S4_RESP_EMPTY; LOAD_PORTS])]
+    pub fwd_s4_buf: [PsqForwardS4Resp; LOAD_PORTS],
+    #[state(default = 0)]
+    pub fwd_bank_rr_tid: usize,
+    /// Per-bank 3-bit saturating drain/VStd denial counter, 1-cycle-ahead reservation & turn toggle (LSQ-84/95).
+    #[state(default = [0; PSQ_BANKS])]
+    pub drain_deny_cnt: [u8; PSQ_BANKS],
+    #[state(default = [false; PSQ_BANKS])]
+    pub drain_reserve_bank: [bool; PSQ_BANKS],
+    /// False = drain turn, true = VStd 1-cycle-ahead turn; toggles on capture.
+    #[state(default = [false; PSQ_BANKS])]
+    pub bg_read_turn: [bool; PSQ_BANKS],
+    /// Held 1-cycle-ahead VStd `elem_set` prefetch request & captured 64b operand latch (LSQ-84/95).
+    #[state(default = PSQ_VSTD_PREFETCH_EMPTY)]
+    pub pending_vstd_req_hold: PsqVstdPrefetchReq,
+    #[state(default = PSQ_VSTD_LATCH_EMPTY)]
+    pub state_vstd_latch: PsqVstdLatchState,
     #[state(default = 0)]
     pub drain_rr_last: usize,
     /// Registered load-writeback position per thread for
@@ -1087,6 +1407,14 @@ pub struct PhysicalStoreQueueCL<
     pending_presearch_s0: Pending<PsqPresearchS0Req>,
     #[pending]
     pending_presearch_rescan: Pending<PsqPresearchS0Req>,
+    #[pending]
+    pending_fwd_prefilter: Pending<PsqFwdPrefilterReq>,
+    #[pending]
+    pending_fwd_staged: Pending<PsqForwardQueryReq>,
+    #[pending]
+    pending_fwd_kill: PendingBatch<usize, LOAD_PORTS>,
+    #[pending]
+    pending_vstd_prefetch: Pending<PsqVstdPrefetchReq>,
 
     #[caller]
     pub out_drain_pa: Caller<PsqDrainPaReq, ()>,
@@ -1151,6 +1479,29 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     fn make_global_slot(&self, bank: usize, local: usize) -> usize {
         local * PSQ_BANKS + bank
+    }
+
+    /// Union of all standing s2 batch pins and s3->s4 winner pins across load lanes (PSQ §2/§3.3).
+    fn standing_pin_mask(&self) -> EntryMask {
+        let mut mask = ENTRY_MASK_EMPTY;
+        let mut l = 0usize;
+        while l < LOAD_PORTS {
+            let fs = self.fwd_slots[l];
+            if fs.s2_active {
+                mask.lo |= fs.s2_batch_mask.lo | fs.s2_remaining_mask.lo;
+                mask.hi |= fs.s2_batch_mask.hi | fs.s2_remaining_mask.hi;
+            }
+            if fs.winner_pin && fs.winner_ps_idx < PSQ_SZ {
+                mask = lq_support::pure::mask_set(mask, fs.winner_ps_idx);
+            }
+            l += 1;
+        }
+        mask
+    }
+
+    fn is_slot_pinned(&self, ps_idx: usize) -> bool {
+        let m = self.standing_pin_mask();
+        lq_support::pure::mask_get(m, ps_idx)
     }
 
     fn is_window_cancelled(&self, tid: usize, vsq_pos: u64) -> bool {
@@ -1605,6 +1956,118 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         self.pending_fwd.set(req);
     }
 
+    /// Stage-1 `forward_prefilter` (LoadUnit s1, PSQ §1.1/§3.3, LSQ-44/63).
+    #[callee]
+    pub fn forward_prefilter(&mut self, req: PsqFwdPrefilterReq) {
+        assert!(req.len <= LOAD_PORTS, "PSQ::forward_prefilter len exceeds LOAD_PORTS");
+        self.pending_fwd_prefilter.set(req);
+    }
+
+    /// Stage-2 `forward_query_staged`: returns combinational `overflow[slot]` (true when > ForwardSelectWidth
+    /// matched survivors require multi-batch overflow continuation, PSQ §1.1/§3.3, LSQ-44).
+    #[callee]
+    pub fn forward_query_staged(&mut self, req: PsqForwardQueryReq) -> [bool; LOAD_PORTS] {
+        assert!(req.len <= LOAD_PORTS, "PSQ::forward_query_staged len exceeds LOAD_PORTS");
+        let mut overflow = [false; LOAD_PORTS];
+        let pt = self.vsq_pt();
+        let mut q_i = 0usize;
+        while q_i < req.len {
+            let q = req.reqs[q_i];
+            if q.valid && q.slot < LOAD_PORTS {
+                let q_ppn = q.line_paddr.wrapping_shr(12);
+                let q_hash = pure::compute_fwd_hash(q_ppn);
+                let q_loff = ((q.line_paddr.wrapping_shr(6)) & 0x3F) as u8;
+                let q_chunk = pure::compute_chunk_present(q.byte_set);
+                let fs = self.fwd_slots[q.slot];
+                let mut beat_hit = false;
+                let mut oi = 0usize;
+                while oi < PSQ_SZ {
+                    let ob = self.outstanding_beats[oi];
+                    if ob.valid
+                        && ob.tid == q.tid
+                        && (((ob.page_offset.wrapping_shr(6)) & 0x3F) as u8) == q_loff
+                        && (ob.chunk_present & q_chunk) != 0
+                        && ob.fwd_hash == q_hash
+                        && types::pure::is_before(ob.vsq_id, q.sq_snap, self.vsq_id_w)
+                        && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == ob.vsq_id)
+                    {
+                        let q_side_effect = (q.memory_type & 0b110) != 0;
+                        let type_ok = types::pure::is_cacheable(q.memory_type)
+                            && types::pure::is_cacheable(ob.memory_type);
+                        if !(q_side_effect && !type_ok) {
+                            beat_hit = true;
+                            break;
+                        }
+                    }
+                    oi += 1;
+                }
+                if !beat_hit {
+                    let mut cnt = 0usize;
+                    let mut i = 0usize;
+                    while i < PSQ_SZ {
+                        let e = self.entries[i];
+                        let s1_ok = !fs.s1_valid
+                            || lq_support::pure::mask_get(fs.s1_entry_mask, i)
+                            || ((((e.page_offset.wrapping_shr(6)) & 0x3F) as u8) == q_loff
+                                && (e.chunk_present & q_chunk) != 0);
+                        if e.allocated
+                            && !e.data_only
+                            && !e.cancel_marked
+                            && !e.has_exception
+                            && !e.no_valid_translation
+                            && e.addr_valid
+                            && e.tid == q.tid
+                            && s1_ok
+                            && e.fwd_hash == q_hash
+                            && types::pure::is_before(e.vsq_id, q.sq_snap, self.vsq_id_w)
+                            && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == e.vsq_id)
+                            && !self.is_window_cancelled(e.tid, e.vsq_pos)
+                        {
+                            let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                            let dead = self.uop_meta[mi].live
+                                && self.uop_meta[mi].vsq_pos == e.vsq_pos
+                                && (self.uop_meta[mi].cancelled || self.uop_meta[mi].replay_freed);
+                            if !dead {
+                                cnt += 1;
+                            }
+                        }
+                        i += 1;
+                    }
+                    overflow[q.slot] = cnt > FORWARD_SELECT_WIDTH;
+                }
+            }
+            q_i += 1;
+        }
+        self.pending_fwd_staged.set(req);
+        overflow
+    }
+
+    /// Kill/clear a load forwarding slot and release any standing pins (PSQ §2/§3.3).
+    #[callee]
+    pub fn kill_forward_slot(&mut self, slot: usize) {
+        assert!(slot < LOAD_PORTS, "PSQ::kill_forward_slot slot out of range");
+        self.pending_fwd_kill.push(slot);
+    }
+
+    /// Read settled s4 winner data response (aligned with L1D C4, LSQ-64/95).
+    #[callee]
+    pub fn read_forward_s4(&self, slot: usize) -> PsqForwardS4Resp {
+        assert!(slot < LOAD_PORTS, "PSQ::read_forward_s4 slot out of range");
+        self.fwd_s4_buf[slot]
+    }
+
+    /// Request 1-cycle-ahead 64-bit VStd `elem_set` routing prefetch using idle/reserved bank port (LSQ-84/95).
+    #[callee]
+    pub fn request_vstd_prefetch(&mut self, req: PsqVstdPrefetchReq) {
+        self.pending_vstd_prefetch.set(req);
+    }
+
+    /// Read held 1-cycle-ahead VStd `elem_set` operand latch (LSQ-84/95).
+    #[callee]
+    pub fn read_vstd_latch(&self) -> PsqVstdLatchState {
+        self.state_vstd_latch
+    }
+
     #[callee]
     pub fn set_can_wb(&mut self, req: PsqSetCanWbReq) {
         assert!(req.tid < NT, "PSQ::set_can_wb tid out of range");
@@ -1701,7 +2164,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         if !e.allocated || e.cancel_marked {
             return PSQ_UOP_ENTRY_INFO_EMPTY;
         }
-        let line_off = (e.line_paddr & 0x3F) as usize;
+        let lp = pure::entry_line_paddr(e.ppn, e.page_offset);
+        let line_off = (lp & 0x3F) as usize;
         let n = if e.size > 8 { 8usize } else { e.size as usize };
         let mut rs2_val = 0u64;
         let mut i = 0usize;
@@ -1716,7 +2180,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             alloc_gen: e.alloc_gen,
             addr_valid: e.addr_valid,
             data_arrived: e.data_arrived,
-            line_paddr: e.line_paddr,
+            line_paddr: lp,
             memory_type: e.memory_type,
             size: e.size,
             rs2_data: rs2_val,
@@ -1808,7 +2272,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 out.items[out.len] = PsqChainItem {
                     ps_idx: eid,
                     alloc_gen: e.alloc_gen,
-                    bank_map: e.bank_map,
+                    bank_map: pure::derive_bank_map_from_byte_present(e.byte_present),
                     bank_to_reg: e.bank_to_reg,
                 };
                 out.len += 1;
@@ -2264,11 +2728,92 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             };
         }
 
-        // Clear previous cycle's forward response buffer.
+        // Track slots removed in steps 1-4 so s2 selection latches conflict_replay (LSQ-69).
+        let mut removed_this_cycle = ENTRY_MASK_EMPTY;
+        // Standing pins from prior cycle (defers drain pop, redirect_clean, window_cancel).
+        let standing_pins = self.standing_pin_mask();
+
+        // Handle explicit forward slot kills first (releases standing pins immediately).
+        for ks in self.pending_fwd_kill.drain() {
+            if ks < LOAD_PORTS {
+                self.fwd_slots[ks] = PSQ_FWD_SLOT_STATE_EMPTY;
+            }
+        }
+
+        // Clear previous cycle's forward response buffers.
         let mut f_s = 0;
         while f_s < LOAD_PORTS {
             self.fwd_resp_buf[f_s] = PSQ_FWD_RESP_EMPTY;
+            self.fwd_s4_buf[f_s] = PSQ_FWD_S4_RESP_EMPTY;
             f_s += 1;
+        }
+
+        // Consume new VStd 1-cycle-ahead prefetch request (LSQ-84/95).
+        if let Some(vp) = self.pending_vstd_prefetch.try_consume() {
+            self.pending_vstd_req_hold = vp;
+        }
+
+        // Stage s4 direct-indexed winner data readout (PSQ §3.3, LSQ-64/95):
+        // reads data[winner_ps_idx] for each lane with a settled s3 outcome, releases winner_pin,
+        // and counts distinct winner bank reads per bank for the 2R3W schedule!
+        let mut s4_bank_reads = [0usize; PSQ_BANKS];
+        let mut s4_seen_ps = [PSQ_SZ; LOAD_PORTS];
+        let mut s4_seen_len = 0usize;
+        let mut l4 = 0usize;
+        while l4 < LOAD_PORTS {
+            let fs = self.fwd_slots[l4];
+            if fs.s3_settled {
+                if fs.s3_outcome == FWD_OUT_HIT {
+                    let w_data = if fs.winner_cbo_zero {
+                        [0u8; VLENB]
+                    } else if fs.winner_ps_idx < PSQ_SZ {
+                        // Coalesce identical winner_ps_idx across lanes onto 1 bank read.
+                        let mut dup = false;
+                        let mut si = 0usize;
+                        while si < s4_seen_len {
+                            if s4_seen_ps[si] == fs.winner_ps_idx {
+                                dup = true;
+                                break;
+                            }
+                            si += 1;
+                        }
+                        if !dup {
+                            let bk = fs.winner_ps_idx & (PSQ_BANKS - 1);
+                            s4_bank_reads[bk] = s4_bank_reads[bk].wrapping_add(1);
+                            s4_seen_ps[s4_seen_len] = fs.winner_ps_idx;
+                            s4_seen_len += 1;
+                        }
+                        self.entries[fs.winner_ps_idx].data
+                    } else {
+                        [0u8; VLENB]
+                    };
+                    self.fwd_s4_buf[l4] = PsqForwardS4Resp {
+                        valid: true,
+                        outcome: FWD_OUT_HIT,
+                        data: w_data,
+                        mask: fs.s3_mask,
+                        block_ref: fs.s3_block_ref,
+                        is_snap: false,
+                        is_psq_bank: false,
+                        winner_ps_idx: fs.winner_ps_idx as u32,
+                    };
+                } else {
+                    self.fwd_s4_buf[l4] = PsqForwardS4Resp {
+                        valid: true,
+                        outcome: fs.s3_outcome,
+                        data: [0u8; VLENB],
+                        mask: 0,
+                        block_ref: fs.s3_block_ref,
+                        is_snap: fs.s3_is_snap,
+                        is_psq_bank: fs.s3_is_psq_bank,
+                        winner_ps_idx: PSQ_IDX_NONE,
+                    };
+                }
+                // Release winner_pin and clear settled s3 state.
+                self.fwd_slots[l4].s3_settled = false;
+                self.fwd_slots[l4].winner_pin = false;
+            }
+            l4 += 1;
         }
 
         // 0. Clock the 3-stage settle_record delay lines and apply RAW settle pulses (§2)
@@ -2499,6 +3044,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 PSQ_IDX_NONE
                             };
                             if idx < PSQ_SZ && self.entries[idx].allocated {
+                                if lq_support::pure::mask_get(standing_pins, idx) {
+                                    // Hold at pinned position until forwarding pin releases (§3.7).
+                                    break;
+                                }
                                 let e = self.entries[idx];
                                 if !e.in_flight {
                                     assert!(
@@ -2517,6 +3066,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                     let loc = idx / PSQ_BANKS;
                                     bank_free_masks[bk] =
                                         lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                                    removed_this_cycle =
+                                        lq_support::pure::mask_set(removed_this_cycle, idx);
+                                    if self.state_vstd_latch.valid && self.state_vstd_latch.ps_idx == idx {
+                                        self.state_vstd_latch = PSQ_VSTD_LATCH_EMPTY;
+                                    }
+                                    if self.pending_vstd_req_hold.valid && self.pending_vstd_req_hold.ps_idx == idx {
+                                        self.pending_vstd_req_hold = PSQ_VSTD_PREFETCH_EMPTY;
+                                    }
                                     if !e.data_only && self.uop_meta[mi].ns_ls_elem_resv > 0 {
                                         self.uop_meta[mi].ns_ls_elem_resv -= 1;
                                         self.free_credits += 1;
@@ -2573,6 +3130,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             self.uop_meta[mi].addr_rdy = false;
                             self.uop_meta[mi].data_rdy = false;
                             self.uop_meta[mi].raw_rdy = false;
+                            self.uop_meta[mi].may_duplicate = false;
                             self.uop_meta[mi].link_head = PSQ_IDX_NONE;
                             self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
                         }
@@ -2641,8 +3199,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             && e.tid == q.tid
                             && types::pure::is_before(e.vsq_id, q.sq_snap, self.vsq_id_w)
                             && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == e.vsq_id);
+                        let e_lp = pure::entry_line_paddr(e.ppn, e.page_offset);
                         if in_win
-                            && (e.line_paddr & !0x3F) == q_line
+                            && (e_lp & !0x3F) == q_line
                             && (e.byte_present & q.byte_set) != 0
                         {
                             let cls = if !(q_cacheable && types::pure::is_cacheable(e.memory_type))
@@ -2687,9 +3246,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         let mut oi = 0usize;
                         while oi < PSQ_SZ {
                             let ob = self.outstanding_beats[oi];
+                            let ob_pa = pure::reconstruct_paddr(ob.ppn_hi, ob.page_offset, ob.fwd_hash);
                             if ob.valid
                                 && ob.tid == q.tid
-                                && (ob.paddr & !0x3F) == q_line
+                                && (ob_pa & !0x3F) == q_line
                                 && types::pure::is_before(ob.vsq_id, q.sq_snap, self.vsq_id_w)
                                 && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == ob.vsq_id)
                             {
@@ -2734,7 +3294,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             outcome: FWD_OUT_INCOMPLETE,
                             data: [0; VLENB],
                             mask: 0,
-                            block_ref: ob_block_ref,
+                            block_ref: q.sq_snap,
+                            is_snap: true,
+                            is_psq_bank: false,
+                            winner_ps_idx: PSQ_IDX_NONE,
                         }
                     } else if !best_found && drained_in_window {
                         PsqForwardResp {
@@ -2743,6 +3306,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             data: [0; VLENB],
                             mask: 0,
                             block_ref: q.visibility,
+                            is_snap: false,
+                            is_psq_bank: false,
+                            winner_ps_idx: PSQ_IDX_NONE,
                         }
                     } else if !best_found {
                         PsqForwardResp {
@@ -2751,9 +3317,18 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             data: [0; VLENB],
                             mask: 0,
                             block_ref: 0,
+                            is_snap: false,
+                            is_psq_bank: false,
+                            winner_ps_idx: PSQ_IDX_NONE,
                         }
                     } else {
                         let win = self.entries[best_idx];
+                        let w_mi = win.tid * pt + ((win.vsq_pos as usize) % pt);
+                        let w_meta = self.uop_meta[w_mi];
+                        let dup_pending = w_meta.live
+                            && w_meta.vsq_pos == win.vsq_pos
+                            && w_meta.may_duplicate
+                            && !w_meta.addr_rdy;
                         if best_class == 1 {
                             PsqForwardResp {
                                 valid: true,
@@ -2761,6 +3336,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 data: [0; VLENB],
                                 mask: 0,
                                 block_ref: win.vsq_id,
+                                is_snap: false,
+                                is_psq_bank: false,
+                                winner_ps_idx: PSQ_IDX_NONE,
                             }
                         } else if best_class == 3 {
                             PsqForwardResp {
@@ -2773,6 +3351,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 data: [0; VLENB],
                                 mask: 0,
                                 block_ref: win.vsq_id,
+                                is_snap: false,
+                                is_psq_bank: false,
+                                winner_ps_idx: PSQ_IDX_NONE,
                             }
                         } else {
                             let full_cover = (win.byte_present & q.byte_set) == q.byte_set
@@ -2786,6 +3367,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                     data: [0; VLENB],
                                     mask: 0,
                                     block_ref: 0,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: PSQ_IDX_NONE,
                                 }
                             } else if !full_cover {
                                 PsqForwardResp {
@@ -2794,6 +3378,31 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                     data: [0; VLENB],
                                     mask: 0,
                                     block_ref: win.vsq_id,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: PSQ_IDX_NONE,
+                                }
+                            } else if !(win.cbo_class == CBO_ZERO || (win.data_valid && !sc_pending)) {
+                                PsqForwardResp {
+                                    valid: true,
+                                    outcome: FWD_OUT_DATA_INVALID,
+                                    data: [0; VLENB],
+                                    mask: 0,
+                                    block_ref: win.vsq_id,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: PSQ_IDX_NONE,
+                                }
+                            } else if dup_pending {
+                                PsqForwardResp {
+                                    valid: true,
+                                    outcome: FWD_OUT_INCOMPLETE,
+                                    data: [0; VLENB],
+                                    mask: 0,
+                                    block_ref: win.vsq_id,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: PSQ_IDX_NONE,
                                 }
                             } else if win.cbo_class == CBO_ZERO {
                                 PsqForwardResp {
@@ -2802,22 +3411,20 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                     data: [0; VLENB],
                                     mask: q.byte_set,
                                     block_ref: win.vsq_id,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: best_idx as u32,
                                 }
-                            } else if win.data_valid && !sc_pending {
+                            } else {
                                 PsqForwardResp {
                                     valid: true,
                                     outcome: FWD_OUT_HIT,
                                     data: win.data,
                                     mask: q.byte_set,
                                     block_ref: win.vsq_id,
-                                }
-                            } else {
-                                PsqForwardResp {
-                                    valid: true,
-                                    outcome: FWD_OUT_DATA_INVALID,
-                                    data: [0; VLENB],
-                                    mask: 0,
-                                    block_ref: win.vsq_id,
+                                    is_snap: false,
+                                    is_psq_bank: false,
+                                    winner_ps_idx: best_idx as u32,
                                 }
                             }
                         }
@@ -2844,12 +3451,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         valid: true,
                         tid: ob.tid,
                         fault_type: ASYNC_FAULT_NC_STORE_COMP,
-                        addr: ob.paddr,
+                        addr: pure::reconstruct_paddr(ob.ppn_hi, ob.page_offset, ob.fwd_hash),
                         priv_mode: ob.fault_priv,
                     };
                     self.staged_async_fault.len += 1;
                 }
-                if ob.nc_sc {
+                if ob.atomic_kind == ATOMIC_KIND_NC_SC {
                     assert!(
                         self.staged_nc_sc_verdict.len < PSQ_STAGED_Q_DEPTH,
                         "PSQ nc_sc_verdict skid overflow: verdict would be lost"
@@ -2896,7 +3503,18 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 self.uop_meta[mi].raw_rdy = full_arr;
                             }
                         } else {
-                            self.entries[txn.ps_idx].line_paddr = tr.line_paddr;
+                            let tr_ppn = tr.line_paddr.wrapping_shr(12);
+                            let tr_po = (tr.line_paddr & 0x0FFF) as u16;
+                            if tr_po != 0 && self.entries[txn.ps_idx].page_offset != 0 {
+                                assert_eq!(
+                                    self.entries[txn.ps_idx].page_offset, tr_po,
+                                    "PSQ §2: vaddr[11:0] must equal line_paddr[11:0] on TLB hit"
+                                );
+                            } else if tr_po != 0 {
+                                self.entries[txn.ps_idx].page_offset = tr_po;
+                            }
+                            self.entries[txn.ps_idx].ppn = tr_ppn;
+                            self.entries[txn.ps_idx].fwd_hash = pure::compute_fwd_hash(tr_ppn);
                             self.entries[txn.ps_idx].memory_type = tr.memory_type;
                             if !self.entries[txn.ps_idx].addr_valid {
                                 self.entries[txn.ps_idx].addr_valid = true;
@@ -2958,7 +3576,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         valid: true,
                         tid: e.tid,
                         vsq_id: e.vsq_id,
-                        line_paddr: e.line_paddr,
+                        line_paddr: pure::entry_line_paddr(e.ppn, e.page_offset),
                         byte_present: e.byte_present,
                     };
                     self.staged_deferred_raw.len += 1;
@@ -3104,7 +3722,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         valid: true,
                         tid: e.tid,
                         vsq_id: e.vsq_id,
-                        vaddr: e.vaddr,
+                        vaddr: pure::entry_vaddr(e.vpn, e.page_offset),
                         cmd: if e.is_atom_w {
                             CMD_ATOM_W
                         } else if e.cbo_class != CBO_NONE && e.cbo_class != CBO_ZERO {
@@ -3239,7 +3857,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         && e.alloc_gen == ob.alloc_gen
                         && e.vsq_pos == ob.vsq_pos
                         && e.tid == ob.tid
+                        && !lq_support::pure::mask_get(standing_pins, eid)
                     {
+                        removed_this_cycle = lq_support::pure::mask_set(removed_this_cycle, eid);
                         let mi = ob.tid * pt + ((ob.vsq_pos as usize) % pt);
                         if self.uop_meta[mi].link_head as usize == eid {
                             self.uop_meta[mi].link_head = e.link_next;
@@ -3379,7 +3999,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         node_idx = ci;
                         break;
                     }
-                    if meta.ordered {
+                    if meta.ordered || meta.may_duplicate {
                         break;
                     }
                     cur = e.link_next;
@@ -3463,14 +4083,49 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         uop_drained_out.len += 1;
                     }
                 } else {
+                    // 2R3W bank read port check for drain beat (LSQ-84/95):
+                    // if s4 forwarding consumed all PSQ_DATA_READ_PORTS_PER_BANK ports in this bank,
+                    // increment drain_deny_cnt[bank] (saturating 3-bit) and defer drain issue.
+                    let dr_bk = node_idx & (PSQ_BANKS - 1);
+                    let vstd_wants_same = self.pending_vstd_req_hold.valid
+                        && (self.pending_vstd_req_hold.ps_idx & (PSQ_BANKS - 1)) == dr_bk
+                        && self.bg_read_turn[dr_bk];
+                    let dr_has_port = (s4_bank_reads[dr_bk] < PSQ_DATA_READ_PORTS_PER_BANK)
+                        && (!vstd_wants_same
+                            || s4_bank_reads[dr_bk] + 1 < PSQ_DATA_READ_PORTS_PER_BANK);
+                    if !dr_has_port {
+                        if self.drain_deny_cnt[dr_bk] < 7 {
+                            self.drain_deny_cnt[dr_bk] += 1;
+                        }
+                        if self.drain_deny_cnt[dr_bk] as usize >= MAX_DRAIN_DENIALS {
+                            self.drain_reserve_bank[dr_bk] = true;
+                        }
+                        break;
+                    }
+                    // Captured drain port -> consume bank read, reset own-bank deny counter, toggle turn.
+                    s4_bank_reads[dr_bk] = s4_bank_reads[dr_bk].wrapping_add(1);
+                    self.drain_deny_cnt[dr_bk] = 0;
+                    self.drain_reserve_bank[dr_bk] = false;
+                    self.bg_read_turn[dr_bk] = true;
+
                     let tag = self.find_free_beat_tag().expect("beat tag");
+                    let e_lp = pure::entry_line_paddr(e.ppn, e.page_offset);
                     self.outstanding_beats[tag] = OutstandingBeat {
                         valid: true,
                         tid: t,
                         vsq_id: e.vsq_id,
                         vsq_pos: e.vsq_pos,
-                        nc_sc: nc_sc_excl,
-                        paddr: e.line_paddr,
+                        atomic_kind: if nc_sc_excl {
+                            ATOMIC_KIND_NC_SC
+                        } else {
+                            ATOMIC_KIND_NONE
+                        },
+                        ppn_hi: pure::split_ppn_hi(e.ppn),
+                        page_offset: e.page_offset,
+                        fwd_hash: e.fwd_hash,
+                        chunk_present: e.chunk_present,
+                        memory_type: e.memory_type,
+                        cbo_class: e.cbo_class,
                         fault_priv: e.fault_priv,
                         ps_idx: node_idx,
                         alloc_gen: e.alloc_gen,
@@ -3481,16 +4136,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     } else {
                         e.data
                     };
+                    let derived_bm = pure::derive_bank_map_from_byte_present(e.byte_present);
                     let qi = self.staged_drain_pa.len;
                     self.staged_drain_pa.items[qi] = PsqDrainPaReq {
                         valid: true,
                         tid: t,
                         vsq_pos: e.vsq_pos,
-                        phys_addr: e.line_paddr & !0x3F,
+                        phys_addr: e_lp & !0x3F,
                         size: e.size,
                         beat: CflowBeat {
                             data: beat_data,
-                            bank_map: e.bank_map,
+                            bank_map: derived_bm,
                         },
                         cbo_type: if e.cbo_class == CBO_INVAL {
                             CBO_FLUSH
@@ -3644,6 +4300,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                     PSQ_IDX_NONE
                                 };
                                 if idx < PSQ_SZ && self.entries[idx].allocated {
+                                    if lq_support::pure::mask_get(standing_pins, idx) {
+                                        break;
+                                    }
+                                    removed_this_cycle =
+                                        lq_support::pure::mask_set(removed_this_cycle, idx);
+                                    if self.state_vstd_latch.valid && self.state_vstd_latch.ps_idx == idx {
+                                        self.state_vstd_latch = PSQ_VSTD_LATCH_EMPTY;
+                                    }
+                                    if self.pending_vstd_req_hold.valid && self.pending_vstd_req_hold.ps_idx == idx {
+                                        self.pending_vstd_req_hold = PSQ_VSTD_PREFETCH_EMPTY;
+                                    }
                                     self.entries[idx].allocated = false;
                                     self.entries[idx].addr_valid = false;
                                     self.entries[idx].data_valid = false;
@@ -3696,6 +4363,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 self.uop_meta[mi].addr_rdy = false;
                                 self.uop_meta[mi].data_rdy = false;
                                 self.uop_meta[mi].raw_rdy = false;
+                                self.uop_meta[mi].may_duplicate = false;
                                 self.uop_meta[mi].replay_freed = true;
                                 self.replay_free_fires = self.replay_free_fires.wrapping_add(1);
                                 self.state_window_cancel[wc_t].mask = lq_support::pure::mask_clear(
@@ -3899,6 +4567,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 self.uop_meta[t_mi].addr_rdy = false;
                 self.uop_meta[t_mi].data_rdy = false;
                 self.uop_meta[t_mi].raw_rdy = false;
+                self.uop_meta[t_mi].may_duplicate = false;
                 self.uop_meta[t_mi].replay_freed = true;
                 if !(victim_mi >= VSQ_SZ && rs.from_park) {
                     self.replay_free_fires = self.replay_free_fires.wrapping_add(1);
@@ -3987,6 +4656,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     addr_rdy: false,
                     data_rdy: false,
                     raw_rdy: false,
+                    may_duplicate: false,
                 };
                 self.beats_accepted[mi] = 0;
                 self.beats_responded[mi] = 0;
@@ -4075,6 +4745,28 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 types::pure::expand_bank_map_to_line_mask(&wa.bank_map)
             };
             let is_addr_valid = !wa.nack && !wa.has_exception;
+            let va_po = (wa.vaddr & 0x0FFF) as u16;
+            let pa_po = (wa.line_paddr & 0x0FFF) as u16;
+            if is_addr_valid && wa.vaddr != 0 && wa.line_paddr != 0 {
+                assert_eq!(
+                    va_po, pa_po,
+                    "PSQ §2: vaddr[11:0] must equal line_paddr[11:0] on valid translation hit"
+                );
+            }
+            let shared_po = if is_addr_valid && pa_po != 0 { pa_po } else { va_po };
+            let entry_vpn = wa.vaddr.wrapping_shr(12);
+            let entry_ppn = wa.line_paddr.wrapping_shr(12);
+            let entry_hash = if is_addr_valid {
+                pure::compute_fwd_hash(entry_ppn)
+            } else {
+                0
+            };
+            let entry_chunk = pure::compute_chunk_present(bp);
+            // Vector park-reuse clears dataValid even if a park slot existed (LSQ-99).
+            if park_idx < PSQ_SZ && self.entries[park_idx].data_only && wa.may_duplicate {
+                init_data_valid = false;
+                init_data_arrived = false;
+            }
 
             self.entries[slot] = PsqEntry {
                 allocated: true,
@@ -4083,9 +4775,11 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 vsq_id: wa.vsq_id,
                 vsq_pos: wa.vsq_pos,
                 link_next: PSQ_IDX_NONE,
-                vaddr: wa.vaddr,
-                line_paddr: wa.line_paddr,
-                bank_map: wa.bank_map,
+                vpn: entry_vpn,
+                ppn: entry_ppn,
+                page_offset: shared_po,
+                fwd_hash: entry_hash,
+                chunk_present: entry_chunk,
                 bank_to_reg: wa.bank_to_reg,
                 byte_present: bp,
                 size: wa.size,
@@ -4122,6 +4816,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 let old_tail = self.uop_meta[mi].link_tail as usize;
                 self.entries[old_tail].link_next = slot as u32;
                 self.uop_meta[mi].link_tail = slot as u32;
+            }
+            if self.uop_meta[mi].addr_arrived_cnt == 0 {
+                self.uop_meta[mi].may_duplicate = wa.may_duplicate;
             }
             self.uop_meta[mi].addr_arrived_cnt =
                 self.uop_meta[mi].addr_arrived_cnt.wrapping_add(1);
@@ -4235,7 +4932,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             let was_dv = self.entries[eid].data_valid;
                             let mut b = 0usize;
                             while b < VLENB {
-                                if self.entries[eid].bank_map[b].present {
+                                if pure::derive_bank_map_from_byte_present(self.entries[eid].byte_present)[b].present {
                                     let rb =
                                         (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
                                     self.entries[eid].data[b] =
@@ -4292,8 +4989,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         pi = pi.wrapping_add(1);
                     }
                     if existing < PSQ_SZ {
-                        self.entries[existing].data =
-                            if wd.cbo_zero { [0u8; VLENB] } else { wd.data };
+                        if !wd.is_vec_park {
+                            self.entries[existing].data =
+                                if wd.cbo_zero { [0u8; VLENB] } else { wd.data };
+                        }
                         self.entries[existing].data_arrived = true;
                         if wd.amo_is_capture {
                             self.entries[existing].amo_state = AMO_STATE_PENDING;
@@ -4317,7 +5016,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             tid: wd.tid,
                             vsq_id: wd.vsq_id,
                             vsq_pos: vsq_pos_u64,
-                            data: if wd.cbo_zero { [0u8; VLENB] } else { wd.data },
+                            data: if wd.cbo_zero || wd.is_vec_park { [0u8; VLENB] } else { wd.data },
                             data_arrived: true,
                             amo_state: if wd.amo_is_capture {
                                 AMO_STATE_PENDING
@@ -4348,7 +5047,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             let was_dv = self.entries[eid].data_valid;
                             let mut b = 0usize;
                             while b < VLENB {
-                                if self.entries[eid].bank_map[b].present {
+                                if pure::derive_bank_map_from_byte_present(self.entries[eid].byte_present)[b].present {
                                     let rb =
                                         (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
                                     self.entries[eid].data[b] =
@@ -4464,6 +5163,523 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         }
                     }
                 }
+            }
+        }
+
+        // 13b. 1-cycle-ahead 64-bit VStd `elem_set` prefetch using idle/reserved bank port (LSQ-84/95).
+        if self.pending_vstd_req_hold.valid {
+            let vp = self.pending_vstd_req_hold;
+            let mi = vp.tid * pt + ((vp.vsq_pos as usize) % pt);
+            let win_c = lq_support::pure::mask_get(
+                self.state_window_cancel[vp.tid].mask,
+                (vp.vsq_pos as usize) % pt,
+            );
+            let valid_entry = vp.ps_idx < PSQ_SZ
+                && self.entries[vp.ps_idx].allocated
+                && !self.entries[vp.ps_idx].cancel_marked
+                && self.entries[vp.ps_idx].tid == vp.tid
+                && self.entries[vp.ps_idx].vsq_pos == vp.vsq_pos
+                && self.entries[vp.ps_idx].alloc_gen == vp.alloc_gen
+                && !self.uop_meta[mi].cancelled
+                && !self.uop_meta[mi].replay_freed
+                && !win_c;
+            if !valid_entry {
+                // Withdrawn/cancelled -> reset bank deny counter if no drain waits.
+                let vbk = vp.ps_idx & (PSQ_BANKS - 1);
+                self.pending_vstd_req_hold = PSQ_VSTD_PREFETCH_EMPTY;
+                self.drain_deny_cnt[vbk] = 0;
+                self.drain_reserve_bank[vbk] = false;
+            } else {
+                let vbk = vp.ps_idx & (PSQ_BANKS - 1);
+                if s4_bank_reads[vbk] < PSQ_DATA_READ_PORTS_PER_BANK {
+                    self.state_vstd_latch = PsqVstdLatchState {
+                        valid: true,
+                        tid: vp.tid,
+                        vsq_pos: vp.vsq_pos,
+                        ps_idx: vp.ps_idx,
+                        alloc_gen: vp.alloc_gen,
+                        elem_set: self.entries[vp.ps_idx].elem_set,
+                    };
+                    self.pending_vstd_req_hold = PSQ_VSTD_PREFETCH_EMPTY;
+                    self.drain_deny_cnt[vbk] = 0;
+                    self.drain_reserve_bank[vbk] = false;
+                    self.bg_read_turn[vbk] = false;
+                } else {
+                    if self.drain_deny_cnt[vbk] < 7 {
+                        self.drain_deny_cnt[vbk] += 1;
+                    }
+                    if self.drain_deny_cnt[vbk] as usize >= MAX_DRAIN_DENIALS {
+                        self.drain_reserve_bank[vbk] = true;
+                    }
+                }
+            }
+        }
+
+        // 13c. Staged Forwarding s3 verify + pre-pin 2R3W bank arbitration -> s2 batch select -> s1 prefilter (PSQ §3.3, LSQ-44/54/55/63/64/69/95).
+        // Step A (s3): verify current batch for each active slot, accumulate metadata, and if final batch,
+        //              run pre-pin 2R3W bank arbitration for hit candidates before setting winner_pin!
+        let mut s3_hit_cand = [false; LOAD_PORTS];
+        let mut s3_hit_ps = [0usize; LOAD_PORTS];
+        let mut s3_hit_cbo_zero = [false; LOAD_PORTS];
+        let mut s3_hit_tid = [0usize; LOAD_PORTS];
+        let mut s3_hit_lq = [0u32; LOAD_PORTS];
+        let mut s3_hit_vsq = [0u32; LOAD_PORTS];
+        let mut s3_hit_mask = [0u64; LOAD_PORTS];
+
+        let mut l3 = 0usize;
+        while l3 < LOAD_PORTS {
+            let mut fs = self.fwd_slots[l3];
+            if fs.s2_active && fs.s2_batch_valid {
+                let q = fs.s2_query;
+                let q_ppn_hi = pure::split_ppn_hi(q.line_paddr.wrapping_shr(12));
+                let q_loff = ((q.line_paddr.wrapping_shr(6)) & 0x3F) as u8;
+                let q_cacheable = types::pure::is_cacheable(q.memory_type);
+                let q_side_effect = (q.memory_type & 0b110) != 0;
+
+                if fs.conflict_replay {
+                    // Step 1-4 removal collided with s2 candidate -> conservative incomplete (LSQ-69).
+                    fs.s2_active = false;
+                    fs.s2_batch_valid = false;
+                    fs.s2_batch_mask = ENTRY_MASK_EMPTY;
+                    fs.s2_remaining_mask = ENTRY_MASK_EMPTY;
+                    fs.conflict_replay = false;
+                    fs.s3_settled = true;
+                    fs.s3_outcome = FWD_OUT_INCOMPLETE;
+                    fs.s3_block_ref = q.sq_snap;
+                    fs.s3_is_snap = true;
+                    fs.s3_is_psq_bank = false;
+                    fs.winner_pin = false;
+                    self.fwd_slots[l3] = fs;
+                } else {
+                    // Verify each candidate in s2_batch_mask (high 28b PPN + line_offset + exact 64b byte_present).
+                    let mut ci = 0usize;
+                    while ci < PSQ_SZ {
+                        if lq_support::pure::mask_get(fs.s2_batch_mask, ci) {
+                            let e = self.entries[ci];
+                            let e_mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                            let win_c = e.allocated
+                                && lq_support::pure::mask_get(
+                                    self.state_window_cancel[e.tid].mask,
+                                    (e.vsq_pos as usize) % pt,
+                                );
+                            let meta_dead = e.allocated
+                                && self.uop_meta[e_mi].live
+                                && self.uop_meta[e_mi].vsq_pos == e.vsq_pos
+                                && (self.uop_meta[e_mi].cancelled || self.uop_meta[e_mi].replay_freed);
+                            let live_ok = e.allocated
+                                && !e.data_only
+                                && !e.cancel_marked
+                                && !meta_dead
+                                && !win_c
+                                && !e.has_exception
+                                && !(e.is_sc && e.sc_state == SC_STATE_FAILED)
+                                && !e.no_valid_translation
+                                && e.addr_valid
+                                && e.tid == q.tid;
+                            let hi_match = pure::split_ppn_hi(e.ppn) == q_ppn_hi
+                                && (((e.page_offset.wrapping_shr(6)) & 0x3F) as u8) == q_loff;
+                            if live_ok && hi_match && (e.byte_present & q.byte_set) != 0 {
+                                let cls = if !(q_cacheable && types::pure::is_cacheable(e.memory_type)) {
+                                    3u8
+                                } else if e.cbo_class != CBO_NONE && e.cbo_class != CBO_ZERO {
+                                    1u8
+                                } else {
+                                    2u8
+                                };
+                                let full_cov = (e.byte_present & q.byte_set) == q.byte_set;
+                                if !fs.acc_found
+                                    || types::pure::is_after(e.vsq_id, fs.acc_vsq_id, self.vsq_id_w)
+                                {
+                                    fs.acc_found = true;
+                                    fs.acc_class = cls;
+                                    fs.acc_ps_idx = ci;
+                                    fs.acc_vsq_id = e.vsq_id;
+                                    fs.acc_vsq_pos = e.vsq_pos;
+                                    fs.acc_full_cover = full_cov;
+                                    fs.acc_full_cover_cnt = if cls == 2 && full_cov { 1 } else { 0 };
+                                    fs.acc_data_valid = e.data_valid;
+                                    fs.acc_cbo_zero = e.cbo_class == CBO_ZERO;
+                                    fs.acc_sc_pending = e.is_sc && e.sc_state == SC_STATE_PENDING;
+                                    fs.acc_sc_failed = e.is_sc && e.sc_state == SC_STATE_FAILED;
+                                } else if e.vsq_id == fs.acc_vsq_id && cls == 2 && full_cov {
+                                    fs.acc_full_cover_cnt += 1;
+                                }
+                            }
+                        }
+                        ci += 1;
+                    }
+                    fs.s2_batch_valid = false;
+                    fs.s2_batch_mask = ENTRY_MASK_EMPTY;
+
+                    // If no remaining overflow batches, settle s3 outcome!
+                    if lq_support::pure::mask_is_empty(fs.s2_remaining_mask) {
+                        fs.s2_active = false;
+                        if !fs.acc_found {
+                            fs.s3_settled = true;
+                            fs.s3_outcome = FWD_OUT_MISS;
+                            fs.s3_block_ref = 0;
+                            fs.s3_is_snap = false;
+                            fs.s3_is_psq_bank = false;
+                            fs.winner_pin = false;
+                        } else if fs.acc_class == 1 {
+                            fs.s3_settled = true;
+                            fs.s3_outcome = FWD_OUT_CBO_BLOCKED;
+                            fs.s3_block_ref = fs.acc_vsq_id;
+                            fs.s3_is_snap = false;
+                            fs.s3_is_psq_bank = false;
+                            fs.winner_pin = false;
+                        } else if fs.acc_class == 3 {
+                            fs.s3_settled = true;
+                            fs.s3_outcome = if q_side_effect {
+                                FWD_OUT_MISS
+                            } else {
+                                FWD_OUT_INCOMPLETE
+                            };
+                            fs.s3_block_ref = fs.acc_vsq_id;
+                            fs.s3_is_snap = false;
+                            fs.s3_is_psq_bank = false;
+                            fs.winner_pin = false;
+                        } else {
+                            let w_mi = q.tid * pt + ((fs.acc_vsq_pos as usize) % pt);
+                            let w_meta = self.uop_meta[w_mi];
+                            let dup_pending = w_meta.live
+                                && w_meta.vsq_pos == fs.acc_vsq_pos
+                                && w_meta.may_duplicate
+                                && !w_meta.addr_rdy;
+                            let full_cover = fs.acc_full_cover && fs.acc_full_cover_cnt == 1;
+                            if fs.acc_sc_failed {
+                                fs.s3_settled = true;
+                                fs.s3_outcome = FWD_OUT_MISS;
+                                fs.s3_block_ref = 0;
+                                fs.s3_is_snap = false;
+                                fs.s3_is_psq_bank = false;
+                                fs.winner_pin = false;
+                            } else if !full_cover {
+                                fs.s3_settled = true;
+                                fs.s3_outcome = FWD_OUT_INCOMPLETE;
+                                fs.s3_block_ref = fs.acc_vsq_id;
+                                fs.s3_is_snap = false;
+                                fs.s3_is_psq_bank = false;
+                                fs.winner_pin = false;
+                            } else if !(fs.acc_cbo_zero || (fs.acc_data_valid && !fs.acc_sc_pending)) {
+                                fs.s3_settled = true;
+                                fs.s3_outcome = FWD_OUT_DATA_INVALID;
+                                fs.s3_block_ref = fs.acc_vsq_id;
+                                fs.s3_is_snap = false;
+                                fs.s3_is_psq_bank = false;
+                                fs.winner_pin = false;
+                            } else if dup_pending {
+                                fs.s3_settled = true;
+                                fs.s3_outcome = FWD_OUT_INCOMPLETE;
+                                fs.s3_block_ref = fs.acc_vsq_id;
+                                fs.s3_is_snap = false;
+                                fs.s3_is_psq_bank = false;
+                                fs.winner_pin = false;
+                            } else {
+                                // Eligible HIT candidate -> enters pre-pin 2R3W bank arbitration!
+                                s3_hit_cand[l3] = true;
+                                s3_hit_ps[l3] = fs.acc_ps_idx;
+                                s3_hit_cbo_zero[l3] = fs.acc_cbo_zero;
+                                s3_hit_tid[l3] = q.tid;
+                                s3_hit_lq[l3] = q.lq_idx;
+                                s3_hit_vsq[l3] = fs.acc_vsq_id;
+                                s3_hit_mask[l3] = q.byte_set;
+                            }
+                        }
+                    } else {
+                        // Multi-batch overflow: select next bank-local batch of ForwardSelectWidth!
+                        let mut next_batch = ENTRY_MASK_EMPTY;
+                        let mut picked = 0usize;
+                        let mut bk = 0usize;
+                        while bk < PSQ_BANKS && picked < FORWARD_SELECT_WIDTH {
+                            let mut loc = 0usize;
+                            while loc < bd && picked < FORWARD_SELECT_WIDTH {
+                                let idx = loc * PSQ_BANKS + bk;
+                                if lq_support::pure::mask_get(fs.s2_remaining_mask, idx) {
+                                    next_batch = lq_support::pure::mask_set(next_batch, idx);
+                                    fs.s2_remaining_mask =
+                                        lq_support::pure::mask_clear(fs.s2_remaining_mask, idx);
+                                    picked += 1;
+                                }
+                                loc += 1;
+                            }
+                            bk += 1;
+                        }
+                        fs.s2_batch_mask = next_batch;
+                        fs.s2_batch_valid = picked > 0;
+                    }
+                    self.fwd_slots[l3] = fs;
+                }
+            }
+            l3 += 1;
+        }
+
+        // Pre-pin 2R3W bank arbitration across s3 hit candidates (LSQ-84/95):
+        // available ports per bank = PSQ_DATA_READ_PORTS_PER_BANK - (1 if drain_reserve_bank[bank] else 0).
+        // Identical winner_ps_idx hits coalesce onto 1 bank port; cbo_zero uses 0 bank ports.
+        let mut bank_used_ports = [0usize; PSQ_BANKS];
+        let mut bank_granted_ps = [[PSQ_SZ; LOAD_PORTS]; PSQ_BANKS];
+        let mut bank_granted_len = [0usize; PSQ_BANKS];
+        let mut lane_done = [false; LOAD_PORTS];
+        let mut arb_step = 0usize;
+        while arb_step < LOAD_PORTS {
+            // Pick highest-priority pending hit lane: cross-thread RR, then per-thread lq_idx age, then lane index.
+            let mut best_l = LOAD_PORTS;
+            let mut best_tid_rank = usize::MAX;
+            let mut best_lq = 0u32;
+            let mut l = 0usize;
+            while l < LOAD_PORTS {
+                if s3_hit_cand[l] && !lane_done[l] {
+                    let tr = (s3_hit_tid[l] + NT - (self.fwd_bank_rr_tid % NT)) % NT;
+                    let better = if best_l >= LOAD_PORTS {
+                        true
+                    } else if tr != best_tid_rank {
+                        tr < best_tid_rank
+                    } else if s3_hit_lq[l] != best_lq {
+                        types::pure::is_before(s3_hit_lq[l], best_lq, self.vsq_id_w)
+                    } else {
+                        l < best_l
+                    };
+                    if better {
+                        best_l = l;
+                        best_tid_rank = tr;
+                        best_lq = s3_hit_lq[l];
+                    }
+                }
+                l += 1;
+            }
+            if best_l >= LOAD_PORTS {
+                break;
+            }
+            lane_done[best_l] = true;
+            let ps = s3_hit_ps[best_l];
+            let bk = ps & (PSQ_BANKS - 1);
+            let max_rp = PSQ_DATA_READ_PORTS_PER_BANK;
+            let avail = if self.drain_reserve_bank[bk] {
+                max_rp.saturating_sub(1)
+            } else {
+                max_rp
+            };
+            let mut coalesced = false;
+            let mut gi = 0usize;
+            while gi < bank_granted_len[bk] {
+                if bank_granted_ps[bk][gi] == ps {
+                    coalesced = true;
+                    break;
+                }
+                gi += 1;
+            }
+            let granted = s3_hit_cbo_zero[best_l] || coalesced || bank_used_ports[bk] < avail;
+            if granted {
+                if !s3_hit_cbo_zero[best_l] && !coalesced {
+                    bank_granted_ps[bk][bank_granted_len[bk]] = ps;
+                    bank_granted_len[bk] += 1;
+                    bank_used_ports[bk] += 1;
+                }
+                self.fwd_slots[best_l].s3_settled = true;
+                self.fwd_slots[best_l].s3_outcome = FWD_OUT_HIT;
+                self.fwd_slots[best_l].s3_block_ref = s3_hit_vsq[best_l];
+                self.fwd_slots[best_l].s3_is_snap = false;
+                self.fwd_slots[best_l].s3_is_psq_bank = false;
+                self.fwd_slots[best_l].s3_mask = s3_hit_mask[best_l];
+                self.fwd_slots[best_l].winner_ps_idx = ps;
+                self.fwd_slots[best_l].winner_cbo_zero = s3_hit_cbo_zero[best_l];
+                self.fwd_slots[best_l].winner_pin = !s3_hit_cbo_zero[best_l];
+                self.fwd_bank_rr_tid = (s3_hit_tid[best_l] + 1) % NT;
+            } else {
+                // Losing lane replays cleanly under C_PSQ_BANK without pinning (LSQ-95).
+                self.fwd_slots[best_l].s3_settled = true;
+                self.fwd_slots[best_l].s3_outcome = FWD_OUT_PSQ_BANK;
+                self.fwd_slots[best_l].s3_block_ref = 0;
+                self.fwd_slots[best_l].s3_is_snap = false;
+                self.fwd_slots[best_l].s3_is_psq_bank = true;
+                self.fwd_slots[best_l].winner_pin = false;
+            }
+            arb_step += 1;
+        }
+
+        // Step B (s2): staged forward_query -> fwd_hash + eligibility + beat/waiting-victim C_SMF_SNAP + bank-local batch select.
+        if let Some(fqs) = self.pending_fwd_staged.try_consume() {
+            let mut q_i = 0usize;
+            while q_i < fqs.len {
+                let q = fqs.reqs[q_i];
+                if q.valid && q.slot < LOAD_PORTS {
+                    let sl = q.slot;
+                    let q_ppn = q.line_paddr.wrapping_shr(12);
+                    let q_hash = pure::compute_fwd_hash(q_ppn);
+                    let q_loff = ((q.line_paddr.wrapping_shr(6)) & 0x3F) as u8;
+                    let q_chunk = pure::compute_chunk_present(q.byte_set);
+                    let q_side_effect = (q.memory_type & 0b110) != 0;
+                    let prev_s1 = self.fwd_slots[sl];
+
+                    // 1) Potential-match check on direct-indexed outstanding_beats (no byte_present[64], LSQ-93).
+                    let mut potential_match = false;
+                    let mut oi = 0usize;
+                    while oi < PSQ_SZ {
+                        let ob = self.outstanding_beats[oi];
+                        if ob.valid
+                            && ob.tid == q.tid
+                            && (((ob.page_offset.wrapping_shr(6)) & 0x3F) as u8) == q_loff
+                            && (ob.chunk_present & q_chunk) != 0
+                            && ob.fwd_hash == q_hash
+                            && types::pure::is_before(ob.vsq_id, q.sq_snap, self.vsq_id_w)
+                            && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == ob.vsq_id)
+                        {
+                            let type_ok = types::pure::is_cacheable(q.memory_type)
+                                && types::pure::is_cacheable(ob.memory_type);
+                            if !(q_side_effect && !type_ok) {
+                                potential_match = true;
+                                break;
+                            }
+                        }
+                        oi += 1;
+                    }
+
+                    // 2) Resident entry s2 hash + eligibility + epoch side-check + waiting-victim check.
+                    let mut matched = ENTRY_MASK_EMPTY;
+                    let mut hit_removed = false;
+                    if !potential_match {
+                        let mut i = 0usize;
+                        while i < PSQ_SZ {
+                            let e = self.entries[i];
+                            let s1_hit = !prev_s1.s1_valid
+                                || lq_support::pure::mask_get(prev_s1.s1_entry_mask, i)
+                                || ((((e.page_offset.wrapping_shr(6)) & 0x3F) as u8) == q_loff
+                                    && (e.chunk_present & q_chunk) != 0);
+                            if e.allocated
+                                && !e.data_only
+                                && !e.cancel_marked
+                                && !e.has_exception
+                                && !e.no_valid_translation
+                                && e.addr_valid
+                                && e.tid == q.tid
+                                && s1_hit
+                                && e.fwd_hash == q_hash
+                                && types::pure::is_before(e.vsq_id, q.sq_snap, self.vsq_id_w)
+                                && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == e.vsq_id)
+                            {
+                                let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                                let win_c = lq_support::pure::mask_get(
+                                    self.state_window_cancel[e.tid].mask,
+                                    (e.vsq_pos as usize) % pt,
+                                );
+                                let dead = self.uop_meta[mi].live
+                                    && self.uop_meta[mi].vsq_pos == e.vsq_pos
+                                    && (self.uop_meta[mi].cancelled || self.uop_meta[mi].replay_freed);
+                                if !win_c && !dead {
+                                    // Waiting-victim rule: drain-eligible/in-flight entry with standing pin takes C_SMF_SNAP!
+                                    let is_waiting_victim = self.uop_meta[mi].can_wb
+                                        && lq_support::pure::mask_get(standing_pins, i);
+                                    if is_waiting_victim {
+                                        potential_match = true;
+                                        break;
+                                    }
+                                    matched = lq_support::pure::mask_set(matched, i);
+                                }
+                            } else if lq_support::pure::mask_get(removed_this_cycle, i)
+                                && prev_s1.s1_valid
+                                && lq_support::pure::mask_get(prev_s1.s1_entry_mask, i)
+                            {
+                                hit_removed = true;
+                            }
+                            i += 1;
+                        }
+                    }
+
+                    let mut ns = PSQ_FWD_SLOT_STATE_EMPTY;
+                    ns.s2_query = q;
+                    if potential_match {
+                        // Settle immediately at s2 -> C_SMF_SNAP (block_ref = sq_snap), no batch, no pin!
+                        ns.s3_settled = true;
+                        ns.s3_outcome = FWD_OUT_INCOMPLETE;
+                        ns.s3_block_ref = q.sq_snap;
+                        ns.s3_is_snap = true;
+                    } else if lq_support::pure::mask_is_empty(matched) && !hit_removed {
+                        // No candidate -> immediate s3 miss (or rule-1 drained-in-window exception).
+                        ns.s3_settled = true;
+                        ns.s3_outcome = FWD_OUT_MISS;
+                        ns.s3_block_ref = 0;
+                    } else {
+                        // Bank-local batch selection of at most ForwardSelectWidth (8) candidates.
+                        let mut first_batch = ENTRY_MASK_EMPTY;
+                        let mut rem_mask = matched;
+                        let mut picked = 0usize;
+                        let mut bk = 0usize;
+                        while bk < PSQ_BANKS && picked < FORWARD_SELECT_WIDTH {
+                            let mut loc = 0usize;
+                            while loc < bd && picked < FORWARD_SELECT_WIDTH {
+                                let idx = loc * PSQ_BANKS + bk;
+                                if lq_support::pure::mask_get(rem_mask, idx) {
+                                    first_batch = lq_support::pure::mask_set(first_batch, idx);
+                                    rem_mask = lq_support::pure::mask_clear(rem_mask, idx);
+                                    picked += 1;
+                                }
+                                loc += 1;
+                            }
+                            bk += 1;
+                        }
+                        ns.s2_active = true;
+                        ns.s2_batch_mask = first_batch;
+                        ns.s2_remaining_mask = rem_mask;
+                        ns.s2_batch_valid = true;
+                        ns.conflict_replay = hit_removed;
+                    }
+                    self.fwd_slots[sl] = ns;
+                }
+                q_i += 1;
+            }
+        }
+
+        // Step C (s1): forward_prefilter latch (line_offset[11:6] + chunk_present; beat compare clock-gated when empty).
+        if let Some(pf) = self.pending_fwd_prefilter.try_consume() {
+            let mut any_beat = false;
+            let mut bi0 = 0usize;
+            while bi0 < PSQ_SZ {
+                if self.outstanding_beats[bi0].valid {
+                    any_beat = true;
+                    break;
+                }
+                bi0 += 1;
+            }
+            let mut p_i = 0usize;
+            while p_i < pf.len {
+                let it = pf.reqs[p_i];
+                if it.valid && it.slot < LOAD_PORTS && !self.fwd_slots[it.slot].s2_active {
+                    let mut emask = ENTRY_MASK_EMPTY;
+                    let mut i = 0usize;
+                    while i < PSQ_SZ {
+                        let e = self.entries[i];
+                        if e.allocated
+                            && !e.data_only
+                            && e.addr_valid
+                            && e.tid == it.tid
+                            && (((e.page_offset.wrapping_shr(6)) & 0x3F) as u8) == it.line_offset
+                            && (e.chunk_present & it.chunk_mask) != 0
+                        {
+                            emask = lq_support::pure::mask_set(emask, i);
+                        }
+                        i += 1;
+                    }
+                    let mut bmask = ENTRY_MASK_EMPTY;
+                    if any_beat {
+                        let mut oi = 0usize;
+                        while oi < PSQ_SZ {
+                            let ob = self.outstanding_beats[oi];
+                            if ob.valid
+                                && ob.tid == it.tid
+                                && (((ob.page_offset.wrapping_shr(6)) & 0x3F) as u8) == it.line_offset
+                                && (ob.chunk_present & it.chunk_mask) != 0
+                            {
+                                bmask = lq_support::pure::mask_set(bmask, oi);
+                            }
+                            oi += 1;
+                        }
+                    }
+                    self.fwd_slots[it.slot].s1_valid = true;
+                    self.fwd_slots[it.slot].s1_entry_mask = emask;
+                    self.fwd_slots[it.slot].s1_beat_mask = bmask;
+                }
+                p_i += 1;
             }
         }
 

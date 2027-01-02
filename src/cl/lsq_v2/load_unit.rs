@@ -1262,6 +1262,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     memory_type: p.memory_type,
                     pair_vsq_ref_valid: false,
                     pair_vsq_ref: 0,
+                    lq_idx: p.uop.lq_idx,
                 };
             }
             return PSQ_FWD_QUERY_ITEM_EMPTY;
@@ -1294,6 +1295,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
             memory_type: p.memory_type,
             pair_vsq_ref_valid: false,
             pair_vsq_ref: 0,
+                    lq_idx: p.uop.lq_idx,
         }
     }
 

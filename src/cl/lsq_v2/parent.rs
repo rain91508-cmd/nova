@@ -4768,6 +4768,7 @@ if self.ext_dtlb_req.rdy()
                                 sc_outcome: 0,
                                 amo_is_capture: false,
                                 cbo_zero: false,
+                            is_vec_park: false,
                             });
                             if n {
                                 nacked = true;
@@ -4800,6 +4801,7 @@ if self.ext_dtlb_req.rdy()
                         sc_outcome: 0,
                         amo_is_capture: false,
                         cbo_zero: false,
+                            is_vec_park: false,
                     });
                 }
                 if nacked && form == WD_FORM_PARK && !replay_search_fired {
@@ -4893,6 +4895,7 @@ if self.ext_dtlb_req.rdy()
                             sc_outcome: 0,
                             amo_is_capture: amo_capture,
                             cbo_zero: std.cbo_zero,
+                            is_vec_park: false,
                         });
                         if n {
                             any_nack = true;
@@ -4913,6 +4916,7 @@ if self.ext_dtlb_req.rdy()
                         sc_outcome: 0,
                         amo_is_capture: amo_capture,
                         cbo_zero: std.cbo_zero,
+                            is_vec_park: false,
                     })
                 };
                 if !nacked {
@@ -4992,6 +4996,7 @@ if self.ext_dtlb_req.rdy()
                 sc_outcome: 0,
                 amo_is_capture: false,
                 cbo_zero: false,
+                            is_vec_park: false,
             }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
             if vsq_exec_cnt < VSQ_EXEC_MAX {
                 vsq_exec_tid = amo_r.tid;
@@ -5032,6 +5037,7 @@ if self.ext_dtlb_req.rdy()
                             sc_outcome: ev.sc_outcome,
                             amo_is_capture: false,
                             cbo_zero: false,
+                            is_vec_park: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
                         assert!(self.c_su_clear_rsv.try_call(sc_t).is_some(), "DEV2-S3 exactly-once: c_su_clear_rsv refused a payload (callee capacity below producer rate)");
                         assert!(self.c_vsq_sc_pend_clr.try_call(VsqEntryRef {
@@ -5170,6 +5176,7 @@ if self.ext_dtlb_req.rdy()
                     is_atom_w: st.is_atomic,
                     force_virt: st.force_virt,
                     priv_mode: st.priv_mode,
+                    may_duplicate: false,
                 });
                 if !wr.ok && wr.free_list_empty && !replay_search_fired {
                     let rsr = self.c_psq_replay_search.call(PsqReplaySearchReq {
@@ -5291,6 +5298,7 @@ if self.ext_dtlb_req.rdy()
                             sc_outcome: 0,
                             amo_is_capture: false,
                             cbo_zero: false,
+                            is_vec_park: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_psq_wdata refused a payload (callee capacity below producer rate)");
                         assert!(self.c_su_vstd_delivered.try_call(VstdDeliveredReq {
                             tid: st.tid,

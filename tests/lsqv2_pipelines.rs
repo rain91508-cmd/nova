@@ -288,6 +288,9 @@ fn load_unit_coalescing_bank_conflict_and_s0_to_s3_pipeline() {
                     data: f1,
                     mask: 0xF0,
                     block_ref: 0,
+                    is_snap: false,
+                    is_psq_bank: false,
+                    winner_ps_idx: 0,
                 },
             ))
         }),
