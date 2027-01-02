@@ -8226,6 +8226,7 @@ mod dev2 {
             rob_head: 0,
             blocked_pos: u64::MAX,
             data_ready_pos: 0,
+            ld_wb_pos: u64::MAX,
         };
         sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk(10)))]);
         sim.tick();
@@ -8893,6 +8894,7 @@ mod dev2 {
             rob_head: 10,
             blocked_pos: 3,
             data_ready_pos: 3,
+            ld_wb_pos: u64::MAX,
         };
         sim.tick_parts(&mut [(id_retire, &mut || retire.call(walk))]);
         for _ in 0..4 {
@@ -11020,6 +11022,7 @@ mod dev2 {
             rob_head: 9,
             blocked_pos: u64::MAX,
             data_ready_pos: 2,
+            ld_wb_pos: u64::MAX,
         };
         sim.tick_parts(&mut [
             (id_exec, &mut || {
@@ -12429,9 +12432,12 @@ mod dev2 {
         let mut fault = None;
         for _ in 0..24 {
             env.sim.tick();
-            let f = env.sub.vsq.borrow().entries.iter()
-                .find(|e| e.allocated && e.executed && e.fault.valid)
-                .map(|e| e.fault);
+            let f = if env.sub.vsq.borrow().entries.iter().any(|e| e.allocated && e.executed && e.fault) {
+                let fd = env.sub.vsq.borrow().state_fault_detail[0];
+                if fd.valid { Some(fd) } else { None }
+            } else {
+                None
+            };
             if f.is_some() { fault = f; break; }
         }
         let fault = fault.expect("first-cflow fault lost (last-cflow only)");
@@ -12451,8 +12457,12 @@ mod dev2 {
             }
             env.sim.tick();
         }
-        let fault = env.sub.vsq.borrow().entries.iter()
-            .find(|e| e.allocated && e.fault.valid).map(|e| e.fault);
+        let fault = if env.sub.vsq.borrow().entries.iter().any(|e| e.allocated && e.fault) {
+            let fd = env.sub.vsq.borrow().state_fault_detail[0];
+            if fd.valid { Some(fd) } else { None }
+        } else {
+            None
+        };
         let fault = fault.expect("unordered vec NC access did not fault");
         assert_eq!(fault.fault_info.fault_code, 7, "NC fault cause: {fault:?}");
     }
@@ -13010,5 +13020,196 @@ mod dev2 {
             cacheable: false,
         }]);
         assert_eq!(custom.len, 1);
+    }
+
+
+    #[test]
+    fn dev3_s2_uvm_vlq120_wrap_and_w50_scoreboard() {
+        use nova::cl::lsq_v2::config::LOAD_INSERT_PORTS;
+        use nova::cl::lsq_v2::vlq::{
+            VirtualLoadQueueCL, VlqCflowBirthReq, VlqCflowReturnReq, VlqEnqAllocReq,
+            VlqEnqAllocResp, VlqEnqItem, VlqMarkCommittedReq, VlqMarkItem, VLQ_ENQ_ITEM_EMPTY,
+            VLQ_MARK_ITEM_EMPTY,
+        };
+        use ratchet::{bind, Caller, Sim};
+
+        let mut sim = Sim::new();
+        let vlq = sim.add(VirtualLoadQueueCL::<120, 1>::construct());
+        let mut enq: Caller<VlqEnqAllocReq, VlqEnqAllocResp> = Caller::unbound();
+        let mut mark: Caller<VlqMarkCommittedReq, ()> = Caller::unbound();
+        let mut birth: Caller<VlqCflowBirthReq, ()> = Caller::unbound();
+        let mut ret: Caller<VlqCflowReturnReq, ()> = Caller::unbound();
+        let mut rd_slot: Caller<usize, usize> = Caller::unbound();
+        let mut rd_wb: Caller<usize, u64> = Caller::unbound();
+
+        bind(&mut enq, &vlq, VirtualLoadQueueCL::<120, 1>::enq_alloc_ref());
+        bind(&mut mark, &vlq, VirtualLoadQueueCL::<120, 1>::mark_committed_ref());
+        bind(&mut birth, &vlq, VirtualLoadQueueCL::<120, 1>::cflow_live_birth_ref());
+        bind(&mut ret, &vlq, VirtualLoadQueueCL::<120, 1>::cflow_live_return_ref());
+        bind(&mut rd_slot, &vlq, VirtualLoadQueueCL::<120, 1>::deq_slot_ref());
+        bind(&mut rd_wb, &vlq, VirtualLoadQueueCL::<120, 1>::ld_wb_pos_ref());
+
+        let id_enq = sim.declare_external(&enq);
+        let id_mark = sim.declare_external(&mark);
+        let id_birth = sim.declare_external(&birth);
+        let id_ret = sim.declare_external(&ret);
+        let id_slot = sim.declare_external(&rd_slot);
+        let id_wb = sim.declare_external(&rd_wb);
+        sim.elaborate().expect("elaborate VLQ120 UVM");
+
+        let mut expected_deq = 0u64;
+        for step in 0..150u32 {
+            let mut items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+            for i in 0..LOAD_INSERT_PORTS {
+                items[i] = VlqEnqItem { tid: 0, rob_idx: step * 4 + i as u32, ..VLQ_ENQ_ITEM_EMPTY };
+            }
+            let mut resp = VlqEnqAllocResp::default();
+            sim.tick_parts(&mut [(id_enq, &mut || {
+                resp = enq.call(VlqEnqAllocReq { tid: 0, len: LOAD_INSERT_PORTS, items });
+            })]);
+            assert!(resp.accepted);
+
+            let use_w50 = (step % 5) == 0;
+            let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+            for i in 0..LOAD_INSERT_PORTS {
+                marks[i] = VlqMarkItem {
+                    tid: 0,
+                    pos: resp.positions[i],
+                    rob_idx: step * 4 + i as u32,
+                    fault_echo_hold: use_w50 && i == 0,
+                    debug_paddr: 0,
+                };
+            }
+            if use_w50 {
+                sim.tick_parts(&mut [
+                    (id_mark, &mut || { mark.call(VlqMarkCommittedReq { tid: 0, len: LOAD_INSERT_PORTS, marks }); }),
+                    (id_birth, &mut || { birth.call(VlqCflowBirthReq { tid: 0, pos: resp.positions[0], count: 3, gen_done: true }); }),
+                ]);
+                sim.tick_parts(&mut [(id_ret, &mut || {
+                    ret.call(VlqCflowReturnReq { tid: 0, pos: resp.positions[0], count: 3 });
+                })]);
+            } else {
+                sim.tick_parts(&mut [(id_mark, &mut || {
+                    mark.call(VlqMarkCommittedReq { tid: 0, len: LOAD_INSERT_PORTS, marks });
+                })]);
+            }
+            sim.tick();
+            expected_deq += 4;
+            let mut got_wb = 0u64;
+            let mut got_slot = 0usize;
+            sim.tick_parts(&mut [
+                (id_wb, &mut || { got_wb = rd_wb.call(0); }),
+                (id_slot, &mut || { got_slot = rd_slot.call(0); }),
+            ]);
+            assert_eq!(got_wb, expected_deq);
+            assert_eq!(got_slot, (expected_deq as usize) % 120);
+        }
+    }
+
+    #[test]
+    fn dev3_s2_uvm_vsq_fence_hold_and_fault_detail_oldest_wins() {
+        use nova::cl::lsq_v2::config::STORE_INSERT_PORTS;
+        use nova::cl::lsq_v2::vsq::{
+            VirtualStoreQueueCL, VsqCancelAfterReq, VsqEnqAllocReq, VsqEnqAllocResp, VsqEnqItem,
+            VsqExecItem, VsqFaultDetail, VsqFaultRec, VsqFenceHold, VsqRetireWalkReq,
+            VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY, VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_DETAIL_EMPTY,
+            VSQ_FENCE_HOLD_EMPTY, VSQ_RETIRE_WALK_EMPTY,
+        };
+        use nova::cl::types::FaultInfo;
+        use ratchet::{bind, Caller, Sim};
+
+        let mut sim = Sim::new();
+        let vsq = sim.add(VirtualStoreQueueCL::<32, 1>::construct());
+        let sink = sim.add(Dev2VsqSinkCL::cl_new());
+        {
+            let mut v = vsq.borrow_mut();
+            bind(&mut v.out_set_can_wb, &sink, Dev2VsqSinkCL::recv_can_wb_ref());
+            bind(&mut v.out_redirect_clean, &sink, Dev2VsqSinkCL::recv_redirect_ref());
+            bind(&mut v.out_free_notify, &sink, Dev2VsqSinkCL::recv_free_ref());
+            bind(&mut v.out_consumed_heads, &sink, Dev2VsqSinkCL::recv_consumed_ref());
+        }
+        let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
+        let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
+        let mut rw: Caller<VsqRetireWalkReq, ()> = Caller::unbound();
+        let mut cancel: Caller<VsqCancelAfterReq, ()> = Caller::unbound();
+        let mut rd_fd: Caller<usize, VsqFaultDetail> = Caller::unbound();
+        let mut rd_fh: Caller<usize, VsqFenceHold> = Caller::unbound();
+
+        bind(&mut enq, &vsq, VirtualStoreQueueCL::<32, 1>::enq_alloc_ref());
+        bind(&mut exec, &vsq, VirtualStoreQueueCL::<32, 1>::set_executed_ref());
+        bind(&mut rw, &vsq, VirtualStoreQueueCL::<32, 1>::retire_walk_ref());
+        bind(&mut cancel, &vsq, VirtualStoreQueueCL::<32, 1>::cancel_after_ref());
+        bind(&mut rd_fd, &vsq, VirtualStoreQueueCL::<32, 1>::fault_detail_ref());
+        bind(&mut rd_fh, &vsq, VirtualStoreQueueCL::<32, 1>::fence_hold_ref());
+
+        let id_enq = sim.declare_external(&enq);
+        let id_exec = sim.declare_external(&exec);
+        let id_rw = sim.declare_external(&rw);
+        let id_cancel = sim.declare_external(&cancel);
+        let id_fd = sim.declare_external(&rd_fd);
+        let id_fh = sim.declare_external(&rd_fh);
+        sim.elaborate().expect("elaborate VSQ UVM");
+
+        let mut items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0] = VsqEnqItem { tid: 0, rob_idx: 1, uop_idx: 0, ns_ls_elem: 2, ..VSQ_ENQ_ITEM_EMPTY };
+        items[1] = VsqEnqItem { tid: 0, rob_idx: 2, uop_idx: 0, ns_ls_elem: 2, ..VSQ_ENQ_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            assert!(enq.call(VsqEnqAllocReq { tid: 0, len: 2, items }).accepted);
+        })]);
+
+        let mut f_items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+        f_items[0] = VsqEnqItem {
+            tid: 0, rob_idx: 3, uop_idx: 0, ns_ls_elem: 0, barrier: true, is_fence: true,
+            fence_need_ld: true, fence_need_st: true, lq_snap: 5, ..VSQ_ENQ_ITEM_EMPTY
+        };
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            assert!(enq.call(VsqEnqAllocReq { tid: 0, len: 1, items: f_items }).accepted);
+        })]);
+        f_items[0].rob_idx = 4;
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            assert!(!enq.call(VsqEnqAllocReq { tid: 0, len: 1, items: f_items }).accepted);
+        })]);
+
+        let mut ex = [VSQ_EXEC_ITEM_EMPTY; 5];
+        ex[0] = VsqExecItem {
+            tid: 0, pos: 1, uop_idx: 0, zero_participation: false,
+            fault: VsqFaultRec { valid: true, elem: 2, fault_info: FaultInfo { fault_valid: true, fault_code: 15, fault_addr: 0x2000, ..FaultInfo::default() } },
+        };
+        sim.tick_parts(&mut [(id_exec, &mut || {
+            exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: ex });
+        })]);
+        ex[0] = VsqExecItem {
+            tid: 0, pos: 0, uop_idx: 0, zero_participation: false,
+            fault: VsqFaultRec { valid: true, elem: 0, fault_info: FaultInfo { fault_valid: true, fault_code: 7, fault_addr: 0x1000, ..FaultInfo::default() } },
+        };
+        sim.tick_parts(&mut [(id_exec, &mut || {
+            exec.call(VsqSetExecutedReq { tid: 0, len: 1, items: ex });
+        })]);
+        let mut fd = VSQ_FAULT_DETAIL_EMPTY;
+        let mut fh = VSQ_FENCE_HOLD_EMPTY;
+        sim.tick_parts(&mut [
+            (id_fd, &mut || { fd = rd_fd.call(0); }),
+            (id_fh, &mut || { fh = rd_fh.call(0); }),
+        ]);
+        assert!(fd.valid && fd.vsq_pos == 0 && fd.fault_info.fault_code == 7);
+        assert!(fh.valid && fh.vsq_pos == 2);
+
+        sim.tick_parts(&mut [(id_rw, &mut || {
+            rw.call(VsqRetireWalkReq { tid: 0, resp_frontier_pos: 2, ld_wb_pos: 4, ..VSQ_RETIRE_WALK_EMPTY });
+        })]);
+        sim.tick_parts(&mut [(id_fh, &mut || { fh = rd_fh.call(0); })]);
+        assert!(fh.valid, "need_ld must hold fence until ld_wb_pos >= lq_snap");
+
+        sim.tick_parts(&mut [(id_rw, &mut || {
+            rw.call(VsqRetireWalkReq { tid: 0, resp_frontier_pos: 2, ld_wb_pos: 5, ..VSQ_RETIRE_WALK_EMPTY });
+        })]);
+        sim.tick_parts(&mut [(id_fh, &mut || { fh = rd_fh.call(0); })]);
+        assert!(!fh.valid, "fence_hold must clear once both need_ld and need_st are satisfied");
+
+        sim.tick_parts(&mut [(id_cancel, &mut || {
+            cancel.call(VsqCancelAfterReq { tid: 0, boundary_rob_idx: 1, vsq_snap: 0, include: true });
+        })]);
+        sim.tick_parts(&mut [(id_fd, &mut || { fd = rd_fd.call(0); })]);
+        assert!(!fd.valid, "cancel covering fault owner must clear state_fault_detail");
     }
 }

@@ -6,7 +6,7 @@
 //! counters; physical slot is `ptr % (VLQ_SZ / NT)` and the exported `lq_idx` /
 //! `ld_wb_ptr` age key is `ptr mod 2^LQIdW`.
 
-use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, VLOAD_PORTS};
+use crate::cl::lsq_v2::config::{LOAD_INSERT_PORTS, LOAD_PORTS, VLOAD_PORTS, VLQ_WALK_CHUNK};
 use crate::cl::lsq_v2::types;
 use ratchet::{cl_component, cl_impl, probe, ClTrace, Pending, PendingBatch, ProbeState, ProbeVal};
 
@@ -29,6 +29,75 @@ pub mod pure {
 pub const VLQ_MARK_MAX: usize = LOAD_PORTS + VLOAD_PORTS; // 4
 pub const VLQ_FS_IDX_INVALID: u32 = u32::MAX;
 
+/// Integrated per-uop dispatch marks stored in VLQ (LSQ-27, VLQ §2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqEntryMarks {
+    pub sq_snap: u32,
+    pub ss_dep_valid: bool,
+    pub ss_dep_sq_idx: u32,
+    pub ss_dep_strict: bool,
+    pub aq_class: bool,
+    pub aq_ref_valid: bool,
+    pub aq_ref_lq_idx: u32,
+    pub strictly_ordered: bool,
+    pub amo_sq_phys_idx: u32,
+    pub force_virt: bool,
+    pub load_execute: bool,
+    pub amo_std_done: bool,
+    pub pair_live: bool,
+}
+
+pub const VLQ_ENTRY_MARKS_EMPTY: VlqEntryMarks = VlqEntryMarks {
+    sq_snap: 0,
+    ss_dep_valid: false,
+    ss_dep_sq_idx: 0,
+    ss_dep_strict: false,
+    aq_class: false,
+    aq_ref_valid: false,
+    aq_ref_lq_idx: 0,
+    strictly_ordered: false,
+    amo_sq_phys_idx: 0,
+    force_virt: false,
+    load_execute: false,
+    amo_std_done: false,
+    pair_live: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqCflowBirthReq {
+    pub tid: usize,
+    pub pos: u64,
+    pub count: u8,
+    pub gen_done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqCflowReturnReq {
+    pub tid: usize,
+    pub pos: u64,
+    pub count: u8,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqPairLiveReq {
+    pub tid: usize,
+    pub pos: u64,
+    pub pair_live: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VlqMarkedRange {
+    pub valid: bool,
+    pub start_pos: u64,
+    pub end_pos: u64,
+}
+
+pub const VLQ_MARKED_RANGE_EMPTY: VlqMarkedRange = VlqMarkedRange {
+    valid: false,
+    start_pos: 0,
+    end_pos: 0,
+};
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct VlqEntry {
     pub allocated: bool,
@@ -39,8 +108,14 @@ pub struct VlqEntry {
     /// Executed and result valid (VLQ §0: "committed" == completed).
     pub committed: bool,
     pub dst_initialised: bool,
-    pub retired: bool,
-    /// True once LRQ §3.5 delivers `lq_free_edge(lq_idx)` for this occupancy.
+    /// Integrated dispatch marks (LSQ-27, VLQ §2).
+    pub marks: VlqEntryMarks,
+    /// Split W50a/W50b live cflow counters (LSQ-30, LSQ-58, LSQ-66).
+    pub cflow_births: u8,
+    pub cflow_returns: u8,
+    pub cflow_gen_done: bool,
+    pub w50_active: bool,
+    /// Compatibility release flag for legacy `deliver_lq_free_edge` callers until DEV3-S10.
     pub echo_released: bool,
     /// True if a fault-completed or commit-gated entry must wait for echo/commit.
     pub fault_echo_hold: bool,
@@ -56,7 +131,11 @@ pub const VLQ_ENTRY_EMPTY: VlqEntry = VlqEntry {
     amo_hold: false,
     committed: false,
     dst_initialised: false,
-    retired: false,
+    marks: VLQ_ENTRY_MARKS_EMPTY,
+    cflow_births: 0,
+    cflow_returns: 0,
+    cflow_gen_done: false,
+    w50_active: false,
     echo_released: false,
     fault_echo_hold: false,
     commit_gated: false,
@@ -70,6 +149,7 @@ pub struct VlqEnqItem {
     pub isvec: bool,
     pub is_amo: bool,
     pub fs_idx: u32,
+    pub marks: VlqEntryMarks,
 }
 
 pub const VLQ_ENQ_ITEM_EMPTY: VlqEnqItem = VlqEnqItem {
@@ -78,6 +158,7 @@ pub const VLQ_ENQ_ITEM_EMPTY: VlqEnqItem = VlqEnqItem {
     isvec: false,
     is_amo: false,
     fs_idx: VLQ_FS_IDX_INVALID,
+    marks: VLQ_ENTRY_MARKS_EMPTY,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -165,6 +246,13 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     pub enq_ptr: [u64; NT],
     #[state(default = [0; NT])]
     pub deq_ptr: [u64; NT],
+    /// Separate physical slot cursors (ADR-0014, VLQ §1/§2/§3.4) — immune to non-power-of-two depth 120 age wrap.
+    #[state(default = [0; NT])]
+    pub state_enq_slot: [usize; NT],
+    #[state(default = [0; NT])]
+    pub state_deq_slot: [usize; NT],
+    #[state(default = [VLQ_MARKED_RANGE_EMPTY; NT])]
+    pub state_marked_range: [VlqMarkedRange; NT],
     #[state(default = [-1; NT])]
     pub retire_pos: [i64; NT],
     #[state(default = [0; NT])]
@@ -202,6 +290,14 @@ pub struct VirtualLoadQueueCL<const VLQ_SZ: usize = 24, const NT: usize = 1> {
     pending_recovering: PendingBatch<VlqRecoveringReq, 4>,
     #[pending]
     pending_commit_gated: PendingBatch<VlqCommitGatedReq, 4>,
+    #[pending]
+    pending_amo_std: PendingBatch<VlqEntryRef, 4>,
+    #[pending]
+    pending_pair_live: PendingBatch<VlqPairLiveReq, 4>,
+    #[pending]
+    pending_cflow_birth: PendingBatch<VlqCflowBirthReq, 4>,
+    #[pending]
+    pending_cflow_return: PendingBatch<VlqCflowReturnReq, 4>,
 }
 
 impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
@@ -235,7 +331,8 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
 
     fn slot_idx(&self, tid: usize, pos: u64) -> usize {
         let pt = self.pt();
-        tid * pt + ((pos as usize) % pt)
+        let d = pos.wrapping_sub(self.deq_ptr[tid]) as usize;
+        tid * pt + ((self.state_deq_slot[tid] + d) % pt)
     }
 
     fn cur_free_reg(&self, tid: usize) -> usize {
@@ -344,7 +441,56 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         self.pending_commit_gated.push(req);
     }
 
+    #[callee]
+    pub fn set_amo_std_done(&mut self, req: VlqEntryRef) {
+        assert!(req.tid < NT, "VLQ::set_amo_std_done tid out of range");
+        self.pending_amo_std.push(req);
+    }
+
+    #[callee]
+    pub fn set_pair_live(&mut self, req: VlqPairLiveReq) {
+        assert!(req.tid < NT, "VLQ::set_pair_live tid out of range");
+        self.pending_pair_live.push(req);
+    }
+
+    #[callee]
+    pub fn cflow_live_birth(&mut self, req: VlqCflowBirthReq) {
+        assert!(req.tid < NT, "VLQ::cflow_live_birth tid out of range");
+        self.pending_cflow_birth.push(req);
+    }
+
+    #[callee]
+    pub fn cflow_live_return(&mut self, req: VlqCflowReturnReq) {
+        assert!(req.tid < NT, "VLQ::cflow_live_return tid out of range");
+        self.pending_cflow_return.push(req);
+    }
+
     // ---- Combinational reads (VLQ §1.2) ----
+
+    #[callee]
+    pub fn deq_slot(&self, tid: usize) -> usize {
+        assert!(tid < NT, "VLQ::deq_slot tid out of range");
+        self.state_deq_slot[tid]
+    }
+
+    #[callee]
+    pub fn marked_range(&self, tid: usize) -> VlqMarkedRange {
+        assert!(tid < NT, "VLQ::marked_range tid out of range");
+        self.state_marked_range[tid]
+    }
+
+    #[callee]
+    pub fn entry_marks(&self, req: VlqEntryRef) -> VlqEntryMarks {
+        assert!(req.tid < NT, "VLQ::entry_marks tid out of range");
+        if req.pos < self.deq_ptr[req.tid] || req.pos >= self.enq_ptr[req.tid] {
+            return VLQ_ENTRY_MARKS_EMPTY;
+        }
+        let idx = self.slot_idx(req.tid, req.pos);
+        if !self.entries[idx].allocated {
+            return VLQ_ENTRY_MARKS_EMPTY;
+        }
+        self.entries[idx].marks
+    }
 
     #[callee]
     pub fn ld_wb_ptr(&self, tid: usize) -> u32 {
@@ -440,9 +586,10 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                 cancel_end[tid] = end;
                 let mut p = start;
                 while p < end {
-                    let idx = tid * pt + ((p as usize) % pt);
+                    let idx = self.slot_idx(tid, p);
                     if self.entries[idx].allocated {
                         self.entries[idx].allocated = false;
+                        self.entries[idx].cflow_gen_done = true;
                         probe!(
                             self.cancel_count_total =
                                 pure::arr_inc_u64(self.cancel_count_total, tid)
@@ -450,31 +597,62 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                     }
                     p += 1;
                 }
+                let mr = self.state_marked_range[tid];
+                if !mr.valid {
+                    self.state_marked_range[tid] = VlqMarkedRange {
+                        valid: true,
+                        start_pos: start,
+                        end_pos: end,
+                    };
+                } else if start <= mr.end_pos && end >= mr.start_pos {
+                    self.state_marked_range[tid] = VlqMarkedRange {
+                        valid: true,
+                        start_pos: if start < mr.start_pos { start } else { mr.start_pos },
+                        end_pos: if end > mr.end_pos { end } else { mr.end_pos },
+                    };
+                }
             }
         }
 
-        // Step 2: Completion-driven dequeue scan on committed state (VLQ §3.3).
+        // Step 2: Completion-driven dequeue scan on committed state, bounded by VlqWalkChunk (VLQ §3.3).
         let mut tid = 0;
         while tid < NT {
             let mut freed = 0usize;
-            while self.deq_ptr[tid] < self.enq_ptr[tid] {
+            while self.deq_ptr[tid] < self.enq_ptr[tid] && freed < VLQ_WALK_CHUNK {
                 let p = self.deq_ptr[tid];
-                let idx = tid * pt + ((p as usize) % pt);
+                let idx = tid * pt + self.state_deq_slot[tid];
                 let e = self.entries[idx];
                 let fresh_cancel = cancel_active[tid] && p >= cancel_start[tid] && p < cancel_end[tid];
+                let mut same_pass_birth = false;
+                for b in self.pending_cflow_birth.iter() {
+                    if b.tid == tid && b.pos == p {
+                        same_pass_birth = true;
+                    }
+                }
+                let w50_clear = e.cflow_gen_done
+                    && e.cflow_births == e.cflow_returns
+                    && !same_pass_birth;
+                let echo_clear = if e.w50_active { w50_clear } else { e.echo_released };
                 let can_pass = if e.allocated {
                     // Class 1 (normal) vs Class 3 (amo_hold) vs fault_echo_hold.
-                    e.committed && !e.amo_hold && (!e.fault_echo_hold || e.echo_released)
+                    e.committed && !e.amo_hold && (!e.fault_echo_hold || echo_clear)
                 } else {
-                    // Class 2 (cancel-marked hole): stops in the mark pass, passes once echo_released.
-                    !fresh_cancel && e.echo_released
+                    // Class 2 (cancel-marked hole): stops in the mark pass, passes once echo_clear.
+                    !fresh_cancel && echo_clear
                 };
                 if !can_pass {
                     break;
                 }
                 self.entries[idx].allocated = false;
-                self.deq_ptr[tid] += 1;
-                freed += 1;
+                self.deq_ptr[tid] = self.deq_ptr[tid].wrapping_add(1);
+                let next_slot = self.state_deq_slot[tid].wrapping_add(1);
+                self.state_deq_slot[tid] = if next_slot == pt { 0 } else { next_slot };
+                freed = freed.wrapping_add(1);
+            }
+            if self.state_marked_range[tid].valid
+                && self.deq_ptr[tid] >= self.state_marked_range[tid].end_pos
+            {
+                self.state_marked_range[tid] = VLQ_MARKED_RANGE_EMPTY;
             }
             probe!(self.deq_per_cycle = pure::arr_set_usize(self.deq_per_cycle, tid, freed));
             tid += 1;
@@ -504,10 +682,11 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                 let mut p = (old_wm + 1) as u64;
                 let end = r.retire_pos as u64;
                 while p <= end {
-                    let idx = tid * pt + ((p as usize) % pt);
                     if p >= self.deq_ptr[tid] {
+                        let idx = self.slot_idx(tid, p);
                         let e = self.entries[idx];
                         let exempt = (!e.allocated) // cancel-hole exemption
+                            || e.committed // younger completed load behind older held head (LSQ-98)
                             || e.amo_hold // AMO-hold exemption
                             || e.fault_echo_hold // fault-path exemption
                             || e.commit_gated; // IO/device or NC LR commit-gated exemption
@@ -516,7 +695,6 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                             "VLQ::pop_by_retire_pos non-exempt un-dequeued entry at retire"
                         );
                     }
-                    self.entries[idx].retired = true;
                     p += 1;
                 }
                 self.retire_pos[tid] = r.retire_pos;
@@ -546,7 +724,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                         item.pos >= self.deq_ptr[tid] && item.pos < self.enq_ptr[tid],
                         "VLQ::mark_committed position outside live window"
                     );
-                    let idx = tid * pt + ((item.pos as usize) % pt);
+                    let idx = self.slot_idx(tid, item.pos);
                     assert!(
                         self.entries[idx].allocated,
                         "VLQ::mark_committed on unallocated/earlier-canceled entry"
@@ -575,7 +753,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         // it releases the cancel hole itself.
         for d in self.pending_dst_init.drain() {
             if d.pos >= self.deq_ptr[d.tid] && d.pos < self.enq_ptr[d.tid] {
-                let idx = d.tid * pt + ((d.pos as usize) % pt);
+                let idx = self.slot_idx(d.tid, d.pos);
                 if self.entries[idx].allocated {
                     self.entries[idx].dst_initialised = true;
                 }
@@ -583,7 +761,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         }
         for a in self.pending_amo_rel.drain() {
             if a.pos >= self.deq_ptr[a.tid] && a.pos < self.enq_ptr[a.tid] {
-                let idx = a.tid * pt + ((a.pos as usize) % pt);
+                let idx = self.slot_idx(a.tid, a.pos);
                 if self.entries[idx].allocated {
                     self.entries[idx].amo_hold = false;
                 }
@@ -591,7 +769,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         }
         for g in self.pending_commit_gated.drain() {
             if g.pos >= self.deq_ptr[g.tid] && g.pos < self.enq_ptr[g.tid] {
-                let idx = g.tid * pt + ((g.pos as usize) % pt);
+                let idx = self.slot_idx(g.tid, g.pos);
                 if self.entries[idx].allocated {
                     self.entries[idx].commit_gated = g.gated;
                 }
@@ -599,8 +777,44 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
         }
         for fe in self.pending_free_edge.drain() {
             if fe.pos >= self.deq_ptr[fe.tid] && fe.pos < self.enq_ptr[fe.tid] {
-                let idx = fe.tid * pt + ((fe.pos as usize) % pt);
+                let idx = self.slot_idx(fe.tid, fe.pos);
                 self.entries[idx].echo_released = true;
+            }
+        }
+        for s in self.pending_amo_std.drain() {
+            if s.pos >= self.deq_ptr[s.tid] && s.pos < self.enq_ptr[s.tid] {
+                let idx = self.slot_idx(s.tid, s.pos);
+                if self.entries[idx].allocated && self.entries[idx].marks.pair_live {
+                    self.entries[idx].marks.amo_std_done = true;
+                }
+            }
+        }
+        for pl in self.pending_pair_live.drain() {
+            if pl.pos >= self.deq_ptr[pl.tid] && pl.pos < self.enq_ptr[pl.tid] {
+                let idx = self.slot_idx(pl.tid, pl.pos);
+                if self.entries[idx].allocated {
+                    self.entries[idx].marks.pair_live = pl.pair_live;
+                    self.entries[idx].marks.amo_std_done = false;
+                }
+            }
+        }
+        for b in self.pending_cflow_birth.drain() {
+            if b.pos >= self.deq_ptr[b.tid] && b.pos < self.enq_ptr[b.tid] {
+                let idx = self.slot_idx(b.tid, b.pos);
+                if self.entries[idx].allocated {
+                    self.entries[idx].w50_active = true;
+                    self.entries[idx].cflow_births =
+                        self.entries[idx].cflow_births.wrapping_add(b.count);
+                    self.entries[idx].cflow_gen_done = b.gen_done;
+                }
+            }
+        }
+        for r in self.pending_cflow_return.drain() {
+            if r.pos >= self.deq_ptr[r.tid] && r.pos < self.enq_ptr[r.tid] {
+                let idx = self.slot_idx(r.tid, r.pos);
+                self.entries[idx].w50_active = true;
+                self.entries[idx].cflow_returns =
+                    self.entries[idx].cflow_returns.wrapping_add(r.count);
             }
         }
         for rec in self.pending_recovering.drain() {
@@ -614,8 +828,7 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
             let mut i = 0;
             while i < enq.len {
                 let item = enq.items[i];
-                let p = self.enq_ptr[tid];
-                let idx = tid * pt + ((p as usize) % pt);
+                let idx = tid * pt + self.state_enq_slot[tid];
                 assert!(
                     !self.entries[idx].allocated,
                     "VLQ::enq_alloc target slot already allocated"
@@ -628,13 +841,23 @@ impl<const VLQ_SZ: usize, const NT: usize> VirtualLoadQueueCL<VLQ_SZ, NT> {
                     amo_hold: item.is_amo,
                     committed: false,
                     dst_initialised: false,
-                    retired: false,
+                    marks: VlqEntryMarks {
+                        amo_std_done: false,
+                        pair_live: true,
+                        ..item.marks
+                    },
+                    cflow_births: 0,
+                    cflow_returns: 0,
+                    cflow_gen_done: false,
+                    w50_active: false,
                     echo_released: false,
                     fault_echo_hold: false,
                     commit_gated: false,
                     debug_paddr: 0,
                 };
-                self.enq_ptr[tid] += 1;
+                self.enq_ptr[tid] = self.enq_ptr[tid].wrapping_add(1);
+                let next_eslot = self.state_enq_slot[tid].wrapping_add(1);
+                self.state_enq_slot[tid] = if next_eslot == pt { 0 } else { next_eslot };
                 i += 1;
             }
             probe!(self.enq_per_cycle = pure::arr_set_usize(self.enq_per_cycle, tid, enq.len));

@@ -1347,7 +1347,7 @@ fn lsqv2_s1_scalar_cross_line_split_load_and_store_fault() {
     assert_eq!(sink.borrow().scalar_cnt, 2);
     let st_resp = sink.borrow().scalar_resps[1];
     assert!(st_resp.fault.fault_valid && st_resp.fault.fault_code == 15 && st_resp.fault.fault_addr == 0xDEAD_0000);
-    assert!(sub.vsq.borrow().entries[0].executed && sub.vsq.borrow().entries[0].fault.valid);
+    assert!(sub.vsq.borrow().entries[0].executed && sub.vsq.borrow().entries[0].fault);
 }
 
 

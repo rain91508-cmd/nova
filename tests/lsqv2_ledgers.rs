@@ -25,7 +25,7 @@ use nova::cl::lsq_v2::vsq::{
     VsqIdLookupResp,
     VsqRedirectCleanReq, VsqRetireWalkReq, VsqSetCanWbReq, VsqSetExecutedReq, VSQ_ENQ_ITEM_EMPTY,
     VSQ_EXEC_ITEM_EMPTY, VSQ_FAULT_NONE, VSQ_FREE_NOTIFY_EMPTY, VSQ_REDIRECT_CLEAN_EMPTY,
-    VSQ_RETIRE_HEADS_MAX, VSQ_SET_CAN_WB_EMPTY,
+    VSQ_RETIRE_HEADS_MAX, VSQ_RETIRE_WALK_EMPTY, VSQ_SET_CAN_WB_EMPTY,
 };
 use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
 
@@ -205,6 +205,7 @@ fn run_vlq_lifecycle(seed: Option<u64>) -> (u64, u64, u64) {
         isvec: false,
         is_amo: false,
         fs_idx: VLQ_FS_IDX_INVALID,
+        ..VLQ_ENQ_ITEM_EMPTY
     };
     items[1] = VlqEnqItem {
         tid: 0,
@@ -212,6 +213,7 @@ fn run_vlq_lifecycle(seed: Option<u64>) -> (u64, u64, u64) {
         isvec: false,
         is_amo: true,
         fs_idx: VLQ_FS_IDX_INVALID,
+        ..VLQ_ENQ_ITEM_EMPTY
     };
     items[2] = VlqEnqItem {
         tid: 0,
@@ -219,6 +221,7 @@ fn run_vlq_lifecycle(seed: Option<u64>) -> (u64, u64, u64) {
         isvec: false,
         is_amo: false,
         fs_idx: VLQ_FS_IDX_INVALID,
+        ..VLQ_ENQ_ITEM_EMPTY
     };
     sim.tick_parts(&mut [(id_enq, &mut || {
         let resp = enq.call(VlqEnqAllocReq {
@@ -347,6 +350,7 @@ fn vlq_retire_pos_panics_on_uncompleted_non_exempt_entry() {
         isvec: false,
         is_amo: false,
         fs_idx: VLQ_FS_IDX_INVALID,
+        ..VLQ_ENQ_ITEM_EMPTY
     };
     sim.tick_parts(&mut [(id_enq, &mut || {
         let _ = enq.call(VlqEnqAllocReq {
@@ -556,6 +560,7 @@ fn vsq_retire_vs_dealloc_placeholders_zero_part_and_cancel() {
                 rob_head: 0,
                 blocked_pos: u64::MAX,
                 data_ready_pos: 0,
+                ld_wb_pos: u64::MAX,
             })
         }),
         (id_can, &mut || {
@@ -688,6 +693,7 @@ fn vsq_cancel_boundary_below_retire_safe_arm_i4() {
             rob_head: 0,
             blocked_pos: u64::MAX,
             data_ready_pos: 0,
+            ld_wb_pos: u64::MAX,
         })
     })]);
     // Now pos 0 has canWB = true and is retired; a cancel
@@ -887,4 +893,327 @@ fn storeset_train_strict_lfst_wakeup_replay_squash_and_vec_gate() {
     assert!(ss.borrow().vec_lfst_enable);
     assert_eq!(sink.borrow().cnt, 1);
     assert_eq!(sink.borrow().log[0].items[0].vsq_id, 3);
+}
+
+
+
+// =========================================================================
+// DEV3-S2: VLQ & VSQ Ledger Modernization Tests
+// =========================================================================
+
+#[test]
+fn dev3_s2_vlq120_two_age_wraps_separate_slot_cursor() {
+    let mut sim = Sim::new();
+    let vlq = sim.add(VirtualLoadQueueCL::<120, 1>::construct());
+
+    let mut enq: Caller<VlqEnqAllocReq, VlqEnqAllocResp> = Caller::unbound();
+    let mut mark: Caller<VlqMarkCommittedReq, ()> = Caller::unbound();
+    let mut deq_slot: Caller<usize, usize> = Caller::unbound();
+    let mut ld_wb_ptr: Caller<usize, u32> = Caller::unbound();
+    let mut enq_pos: Caller<usize, u64> = Caller::unbound();
+
+    bind(&mut enq, &vlq, VirtualLoadQueueCL::<120, 1>::enq_alloc_ref());
+    bind(&mut mark, &vlq, VirtualLoadQueueCL::<120, 1>::mark_committed_ref());
+    bind(&mut deq_slot, &vlq, VirtualLoadQueueCL::<120, 1>::deq_slot_ref());
+    bind(&mut ld_wb_ptr, &vlq, VirtualLoadQueueCL::<120, 1>::ld_wb_ptr_ref());
+    bind(&mut enq_pos, &vlq, VirtualLoadQueueCL::<120, 1>::enq_pos_ref());
+
+    let id_enq = sim.declare_external(&enq);
+    let id_mark = sim.declare_external(&mark);
+    let id_slot = sim.declare_external(&deq_slot);
+    let id_age = sim.declare_external(&ld_wb_ptr);
+    let id_epos = sim.declare_external(&enq_pos);
+    sim.elaborate().expect("elaborate VLQ120");
+
+    // 256 batches * 4 = 1024 allocations (2 full 9-bit LQIdW age wraps on depth 120).
+    for batch in 0..256u32 {
+        let mut items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+        for i in 0..LOAD_INSERT_PORTS {
+            items[i] = VlqEnqItem {
+                tid: 0,
+                rob_idx: batch * 4 + i as u32,
+                ..VLQ_ENQ_ITEM_EMPTY
+            };
+        }
+        let mut resp = VlqEnqAllocResp::default();
+        sim.tick_parts(&mut [(id_enq, &mut || {
+            resp = enq.call(VlqEnqAllocReq { tid: 0, len: LOAD_INSERT_PORTS, items });
+        })]);
+        assert!(resp.accepted);
+
+        let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+        for i in 0..LOAD_INSERT_PORTS {
+            marks[i] = VlqMarkItem {
+                tid: 0,
+                pos: resp.positions[i],
+                rob_idx: batch * 4 + i as u32,
+                fault_echo_hold: false,
+                debug_paddr: 0,
+            };
+        }
+        sim.tick_parts(&mut [(id_mark, &mut || {
+            mark.call(VlqMarkCommittedReq { tid: 0, len: LOAD_INSERT_PORTS, marks });
+        })]);
+        sim.tick();
+
+        if batch == 127 {
+            let mut slot = 0usize;
+            let mut age = 0u32;
+            let mut pos = 0u64;
+            sim.tick_parts(&mut [
+                (id_slot, &mut || { slot = deq_slot.call(0); }),
+                (id_age, &mut || { age = ld_wb_ptr.call(0); }),
+                (id_epos, &mut || { pos = enq_pos.call(0); }),
+            ]);
+            assert_eq!(pos, 512);
+            assert_eq!(age, 0, "after 512 allocs, 9-bit LQIdW age wraps to 0");
+            assert_eq!(slot, 32, "after 512 allocs on VLQ120, physical slot must be 512 % 120 = 32");
+        }
+    }
+
+    let mut slot = 0usize;
+    let mut age = 0u32;
+    sim.tick_parts(&mut [
+        (id_slot, &mut || { slot = deq_slot.call(0); }),
+        (id_age, &mut || { age = ld_wb_ptr.call(0); }),
+    ]);
+    assert_eq!(age, 0, "after 1024 allocs (2 wraps), age wraps to 0");
+    assert_eq!(slot, 64, "after 1024 allocs on VLQ120, physical slot must be 1024 % 120 = 64");
+}
+
+#[test]
+fn dev3_s2_vlq_w50_split_planes_marks_and_walk_chunk() {
+    use nova::cl::lsq_v2::vlq::{
+        VlqCflowBirthReq, VlqCflowReturnReq, VlqEntryMarks, VlqPairLiveReq, VLQ_ENTRY_MARKS_EMPTY,
+    };
+    let mut sim = Sim::new();
+    let vlq = sim.add(VirtualLoadQueueCL::<24, 1>::construct());
+
+    let mut enq: Caller<VlqEnqAllocReq, VlqEnqAllocResp> = Caller::unbound();
+    let mut mark: Caller<VlqMarkCommittedReq, ()> = Caller::unbound();
+    let mut birth: Caller<VlqCflowBirthReq, ()> = Caller::unbound();
+    let mut ret: Caller<VlqCflowReturnReq, ()> = Caller::unbound();
+    let mut amo_std: Caller<VlqEntryRef, ()> = Caller::unbound();
+    let mut pair_live: Caller<VlqPairLiveReq, ()> = Caller::unbound();
+    let mut rd_marks: Caller<VlqEntryRef, VlqEntryMarks> = Caller::unbound();
+    let mut rd_wb: Caller<usize, u64> = Caller::unbound();
+
+    bind(&mut enq, &vlq, VirtualLoadQueueCL::<24, 1>::enq_alloc_ref());
+    bind(&mut mark, &vlq, VirtualLoadQueueCL::<24, 1>::mark_committed_ref());
+    bind(&mut birth, &vlq, VirtualLoadQueueCL::<24, 1>::cflow_live_birth_ref());
+    bind(&mut ret, &vlq, VirtualLoadQueueCL::<24, 1>::cflow_live_return_ref());
+    bind(&mut amo_std, &vlq, VirtualLoadQueueCL::<24, 1>::set_amo_std_done_ref());
+    bind(&mut pair_live, &vlq, VirtualLoadQueueCL::<24, 1>::set_pair_live_ref());
+    bind(&mut rd_marks, &vlq, VirtualLoadQueueCL::<24, 1>::entry_marks_ref());
+    bind(&mut rd_wb, &vlq, VirtualLoadQueueCL::<24, 1>::ld_wb_pos_ref());
+
+    let id_enq = sim.declare_external(&enq);
+    let id_mark = sim.declare_external(&mark);
+    let id_birth = sim.declare_external(&birth);
+    let id_ret = sim.declare_external(&ret);
+    let id_amo = sim.declare_external(&amo_std);
+    let id_pl = sim.declare_external(&pair_live);
+    let id_marks = sim.declare_external(&rd_marks);
+    let id_wb = sim.declare_external(&rd_wb);
+    sim.elaborate().expect("elaborate VLQ W50");
+
+    let mut items = [VLQ_ENQ_ITEM_EMPTY; LOAD_INSERT_PORTS];
+    items[0] = VlqEnqItem {
+        tid: 0,
+        rob_idx: 10,
+        marks: VlqEntryMarks { sq_snap: 7, force_virt: true, ..VLQ_ENTRY_MARKS_EMPTY },
+        ..VLQ_ENQ_ITEM_EMPTY
+    };
+    items[1] = VlqEnqItem { tid: 0, rob_idx: 11, isvec: true, ..VLQ_ENQ_ITEM_EMPTY };
+    sim.tick_parts(&mut [(id_enq, &mut || {
+        let r = enq.call(VlqEnqAllocReq { tid: 0, len: 2, items });
+        assert!(r.accepted);
+    })]);
+
+    let mut m0 = VLQ_ENTRY_MARKS_EMPTY;
+    sim.tick_parts(&mut [(id_marks, &mut || {
+        m0 = rd_marks.call(VlqEntryRef { tid: 0, pos: 0 });
+    })]);
+    assert_eq!(m0.sq_snap, 7);
+    assert!(m0.force_virt && m0.pair_live && !m0.amo_std_done);
+
+    sim.tick_parts(&mut [(id_amo, &mut || {
+        amo_std.call(VlqEntryRef { tid: 0, pos: 0 });
+    })]);
+    sim.tick_parts(&mut [(id_marks, &mut || {
+        m0 = rd_marks.call(VlqEntryRef { tid: 0, pos: 0 });
+    })]);
+    assert!(m0.amo_std_done);
+    sim.tick_parts(&mut [(id_pl, &mut || {
+        pair_live.call(VlqPairLiveReq { tid: 0, pos: 0, pair_live: false });
+    })]);
+    sim.tick_parts(&mut [(id_marks, &mut || {
+        m0 = rd_marks.call(VlqEntryRef { tid: 0, pos: 0 });
+    })]);
+    assert!(!m0.pair_live && !m0.amo_std_done);
+
+    let mut marks = [VLQ_MARK_ITEM_EMPTY; 4];
+    marks[0] = VlqMarkItem { tid: 0, pos: 0, rob_idx: 10, fault_echo_hold: true, debug_paddr: 0 };
+    marks[1] = VlqMarkItem { tid: 0, pos: 1, rob_idx: 11, fault_echo_hold: true, debug_paddr: 0 };
+    sim.tick_parts(&mut [
+        (id_mark, &mut || { mark.call(VlqMarkCommittedReq { tid: 0, len: 2, marks }); }),
+        (id_birth, &mut || {
+            birth.call(VlqCflowBirthReq { tid: 0, pos: 0, count: 2, gen_done: true });
+            birth.call(VlqCflowBirthReq { tid: 0, pos: 1, count: 0, gen_done: true });
+        }),
+    ]);
+
+    let mut wb = 0u64;
+    sim.tick_parts(&mut [(id_wb, &mut || { wb = rd_wb.call(0); })]);
+    assert_eq!(wb, 0);
+
+    sim.tick_parts(&mut [(id_ret, &mut || {
+        ret.call(VlqCflowReturnReq { tid: 0, pos: 0, count: 1 });
+    })]);
+    sim.tick_parts(&mut [(id_wb, &mut || { wb = rd_wb.call(0); })]);
+    assert_eq!(wb, 0);
+
+    sim.tick_parts(&mut [(id_ret, &mut || {
+        ret.call(VlqCflowReturnReq { tid: 0, pos: 0, count: 1 });
+    })]);
+    sim.tick();
+    sim.tick_parts(&mut [(id_wb, &mut || { wb = rd_wb.call(0); })]);
+    assert_eq!(wb, 2, "both W50a/W50b entry and zero-count close entry must dequeue");
+}
+
+#[test]
+fn dev3_s2_vsq_marked_range_trap_vstart_floor_and_segment_head_grant() {
+    use nova::cl::lsq_v2::vsq::{
+        VsqChunkAuth, VsqChunkValidated, VsqMarkedRange, VsqSetValidatedReq,
+        VSQ_CHUNK_AUTH_EMPTY, VSQ_MARKED_RANGE_EMPTY,
+    };
+    use nova::cl::types::FaultInfo;
+
+    assert_eq!(vsq_pure::store_trap_vstart_floor(3, 0, 32), 3);
+    assert_eq!(vsq_pure::store_trap_vstart_floor(3, 1, 32), 4);
+    assert_eq!(vsq_pure::store_trap_vstart_floor(0, 2, 16), 16);
+
+    let mut sim = Sim::new();
+    let vsq = sim.add(VirtualStoreQueueCL::<32, 1>::construct());
+    let sink = sim.add(VsqSinkCL::cl_new());
+
+    bind(&mut vsq.borrow_mut().out_set_can_wb, &sink, VsqSinkCL::recv_can_wb_ref());
+    bind(&mut vsq.borrow_mut().out_redirect_clean, &sink, VsqSinkCL::recv_redirect_ref());
+    bind(&mut vsq.borrow_mut().out_free_notify, &sink, VsqSinkCL::recv_free_ref());
+    bind(&mut vsq.borrow_mut().out_consumed_heads, &sink, VsqSinkCL::recv_consumed_ref());
+
+    let mut enq: Caller<VsqEnqAllocReq, VsqEnqAllocResp> = Caller::unbound();
+    let mut exec: Caller<VsqSetExecutedReq, ()> = Caller::unbound();
+    let mut val: Caller<VsqSetValidatedReq, ()> = Caller::unbound();
+    let mut rwalk: Caller<VsqRetireWalkReq, ()> = Caller::unbound();
+    let mut cancel: Caller<VsqCancelAfterReq, ()> = Caller::unbound();
+    let mut rd_mr: Caller<usize, VsqMarkedRange> = Caller::unbound();
+    let mut rd_ca: Caller<usize, VsqChunkAuth> = Caller::unbound();
+    let mut rd_rp: Caller<usize, u64> = Caller::unbound();
+
+    bind(&mut enq, &vsq, VirtualStoreQueueCL::<32, 1>::enq_alloc_ref());
+    bind(&mut exec, &vsq, VirtualStoreQueueCL::<32, 1>::set_executed_ref());
+    bind(&mut val, &vsq, VirtualStoreQueueCL::<32, 1>::set_validated_ref());
+    bind(&mut rwalk, &vsq, VirtualStoreQueueCL::<32, 1>::retire_walk_ref());
+    bind(&mut cancel, &vsq, VirtualStoreQueueCL::<32, 1>::cancel_after_ref());
+    bind(&mut rd_mr, &vsq, VirtualStoreQueueCL::<32, 1>::marked_range_ref());
+    bind(&mut rd_ca, &vsq, VirtualStoreQueueCL::<32, 1>::chunk_auth_ref());
+    bind(&mut rd_rp, &vsq, VirtualStoreQueueCL::<32, 1>::retire_pos_ptr_ref());
+
+    let id_enq = sim.declare_external(&enq);
+    let id_exec = sim.declare_external(&exec);
+    let id_val = sim.declare_external(&val);
+    let id_rw = sim.declare_external(&rwalk);
+    let id_cancel = sim.declare_external(&cancel);
+    let id_mr = sim.declare_external(&rd_mr);
+    let id_ca = sim.declare_external(&rd_ca);
+    let id_rp = sim.declare_external(&rd_rp);
+    sim.elaborate().expect("elaborate VSQ DEV3-S2");
+
+    // 4-field segment chunk (nf = 3, uop_idx 0..3, rob_idx 20..23) at pos 0..3.
+    let mut items = [VSQ_ENQ_ITEM_EMPTY; STORE_INSERT_PORTS];
+    for i in 0..2 {
+        items[i] = VsqEnqItem {
+            tid: 0, rob_idx: 20 + i as u32, uop_idx: i as u8, ns_ls_elem: 8, nf: 3, ..VSQ_ENQ_ITEM_EMPTY
+        };
+    }
+    sim.tick_parts(&mut [(id_enq, &mut || {
+        assert!(enq.call(VsqEnqAllocReq { tid: 0, len: 2, items }).accepted);
+    })]);
+    for i in 0..2 {
+        items[i] = VsqEnqItem {
+            tid: 0, rob_idx: 22 + i as u32, uop_idx: (2 + i) as u8, ns_ls_elem: 8, nf: 3, ..VSQ_ENQ_ITEM_EMPTY
+        };
+    }
+    sim.tick_parts(&mut [(id_enq, &mut || {
+        assert!(enq.call(VsqEnqAllocReq { tid: 0, len: 2, items }).accepted);
+    })]);
+
+    let mut ex_items = [VSQ_EXEC_ITEM_EMPTY; 5];
+    ex_items[0] = VsqExecItem { tid: 0, pos: 0, uop_idx: 0, zero_participation: false, fault: VSQ_FAULT_NONE };
+    ex_items[1] = VsqExecItem { tid: 0, pos: 1, uop_idx: 1, zero_participation: false, fault: VSQ_FAULT_NONE };
+    sim.tick_parts(&mut [(id_exec, &mut || {
+        exec.call(VsqSetExecutedReq { tid: 0, len: 2, items: ex_items });
+    })]);
+
+    // Unvalidated fields 2..3 must block head grant.
+    sim.tick_parts(&mut [(id_rw, &mut || {
+        rwalk.call(VsqRetireWalkReq {
+            tid: 0,
+            retire_ready_pos: 2,
+            rob_head: 20,
+            blocked_pos: 2,
+            ..VSQ_RETIRE_WALK_EMPTY
+        });
+    })]);
+    let mut rp = 0u64;
+    let mut ca = VSQ_CHUNK_AUTH_EMPTY;
+    sim.tick_parts(&mut [
+        (id_rp, &mut || { rp = rd_rp.call(0); }),
+        (id_ca, &mut || { ca = rd_ca.call(0); }),
+    ]);
+    assert_eq!(rp, 0, "unvalidated segment chunk must not head-grant");
+    assert!(!ca.valid);
+
+    // Probe-validate all 4 fields -> head grant authorizes chunk and grants prefix 0..2.
+    sim.tick_parts(&mut [(id_val, &mut || {
+        val.call(VsqSetValidatedReq {
+            tid: 0,
+            chunk: VsqChunkValidated { valid: true, base_pos: 0, count: 4, fault_mask: 0 },
+            scalar_len: 0,
+            scalar_pos: [0; 2],
+            scalar_fault: [false; 2],
+            fault_detail_valid: false,
+            fault_pos: 0,
+            fault_elem: 0,
+            fault_info: FaultInfo::default(),
+        });
+    })]);
+    sim.tick_parts(&mut [(id_rw, &mut || {
+        rwalk.call(VsqRetireWalkReq {
+            tid: 0,
+            retire_ready_pos: 2,
+            rob_head: 20,
+            blocked_pos: 2,
+            ..VSQ_RETIRE_WALK_EMPTY
+        });
+    })]);
+    sim.tick_parts(&mut [
+        (id_rp, &mut || { rp = rd_rp.call(0); }),
+        (id_ca, &mut || { ca = rd_ca.call(0); }),
+    ]);
+    assert_eq!(rp, 2, "validated oversized segment chunk must head-grant resident prefix 0..2");
+    assert!(ca.valid && ca.base_pos == 0 && ca.nf == 3, "chunk_auth must latch");
+
+    // Cancel 2..4 -> state_marked_range latches [2, 4), retire_ptr jumps over it in O(1).
+    sim.tick_parts(&mut [(id_cancel, &mut || {
+        cancel.call(VsqCancelAfterReq { tid: 0, boundary_rob_idx: 22, vsq_snap: 2, include: true });
+    })]);
+    let mut mr = VSQ_MARKED_RANGE_EMPTY;
+    sim.tick_parts(&mut [
+        (id_mr, &mut || { mr = rd_mr.call(0); }),
+        (id_rp, &mut || { rp = rd_rp.call(0); }),
+    ]);
+    assert!(mr.valid && mr.start_pos == 2 && mr.end_pos == 4);
+    assert_eq!(rp, 4, "retire_ptr must jump over state_marked_range [2, 4)");
 }

@@ -6,7 +6,7 @@
 //! are monotone extended `u64` counters; `VSQIdW = ceil_log2(VSQ_SZ / NT) + 2`.
 
 use crate::cl::lsq_v2::config::{
-    MAX_FLOW_NUM, STORE_INSERT_PORTS, UOP_NUM_MAX,
+    MAX_FLOW_NUM, STORE_ADDR_PORTS, STORE_INSERT_PORTS, UOP_NUM_MAX, VSQ_WALK_CHUNK,
 };
 use crate::cl::lsq_v2::types;
 use crate::cl::types::{FaultInfo, FAULT_NONE};
@@ -57,6 +57,9 @@ pub struct VsqEntry {
     pub chunk_idx: u8,
     pub sew: u8,
     pub ordered: bool,
+    pub nf: u8,
+    pub fence_need_ld: bool,
+    pub fence_need_st: bool,
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
     pub iq_local_id: usize,
@@ -70,11 +73,13 @@ pub struct VsqEntry {
     pub barrier_processed: bool,
     pub can_wb: bool,
     pub executed: bool,
-    pub fault: VsqFaultRec,
+    pub fault: bool,
     pub link_head: u32,
     pub marked: bool,
     pub retired: bool,
     pub resp_pending: bool,
+    pub resp_sealed: bool,
+    pub validated: bool,
     pub sc_verdict_pending: bool,
     pub dest_release_pending: bool,
 
@@ -98,6 +103,9 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     chunk_idx: 0,
     sew: 0,
     ordered: false,
+    nf: 0,
+    fence_need_ld: false,
+    fence_need_st: false,
     dest_phys_reg: 0,
     cluster_id: 0,
     iq_local_id: 0,
@@ -106,11 +114,13 @@ pub const VSQ_ENTRY_EMPTY: VsqEntry = VsqEntry {
     barrier_processed: false,
     can_wb: false,
     executed: false,
-    fault: VSQ_FAULT_NONE,
+    fault: false,
     link_head: VSQ_LINK_NONE,
     marked: false,
     retired: false,
     resp_pending: false,
+    resp_sealed: false,
+    validated: false,
     sc_verdict_pending: false,
     dest_release_pending: false,
     drained_armed: false,
@@ -135,6 +145,9 @@ pub struct VsqEnqItem {
     pub chunk_idx: u8,
     pub sew: u8,
     pub ordered: bool,
+    pub nf: u8,
+    pub fence_need_ld: bool,
+    pub fence_need_st: bool,
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
     pub iq_local_id: usize,
@@ -157,12 +170,106 @@ pub const VSQ_ENQ_ITEM_EMPTY: VsqEnqItem = VsqEnqItem {
     chunk_idx: 0,
     sew: 0,
     ordered: false,
+    nf: 0,
+    fence_need_ld: false,
+    fence_need_st: false,
     dest_phys_reg: 0,
     cluster_id: 0,
     iq_local_id: 0,
     is_release: false,
     lq_snap: 0,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqFaultDetail {
+    pub valid: bool,
+    pub vsq_pos: u64,
+    pub rob_idx: u32,
+    pub elem: u16,
+    pub fault_info: FaultInfo,
+}
+
+pub const VSQ_FAULT_DETAIL_EMPTY: VsqFaultDetail = VsqFaultDetail {
+    valid: false,
+    vsq_pos: 0,
+    rob_idx: 0,
+    elem: 0,
+    fault_info: FAULT_NONE,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqFenceHold {
+    pub valid: bool,
+    pub vsq_id: u32,
+    pub vsq_pos: u64,
+    pub lq_snap: u32,
+    pub need_ld: bool,
+    pub need_st: bool,
+}
+
+pub const VSQ_FENCE_HOLD_EMPTY: VsqFenceHold = VsqFenceHold {
+    valid: false,
+    vsq_id: 0,
+    vsq_pos: 0,
+    lq_snap: 0,
+    need_ld: false,
+    need_st: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqChunkAuth {
+    pub valid: bool,
+    pub base_pos: u64,
+    pub nf: u8,
+}
+
+pub const VSQ_CHUNK_AUTH_EMPTY: VsqChunkAuth = VsqChunkAuth {
+    valid: false,
+    base_pos: 0,
+    nf: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqMarkedRange {
+    pub valid: bool,
+    pub start_pos: u64,
+    pub end_pos: u64,
+}
+
+pub const VSQ_MARKED_RANGE_EMPTY: VsqMarkedRange = VsqMarkedRange {
+    valid: false,
+    start_pos: 0,
+    end_pos: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqChunkValidated {
+    pub valid: bool,
+    pub base_pos: u64,
+    pub count: usize,
+    pub fault_mask: u8,
+}
+
+pub const VSQ_CHUNK_VALIDATED_NONE: VsqChunkValidated = VsqChunkValidated {
+    valid: false,
+    base_pos: 0,
+    count: 0,
+    fault_mask: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct VsqSetValidatedReq {
+    pub tid: usize,
+    pub chunk: VsqChunkValidated,
+    pub scalar_len: usize,
+    pub scalar_pos: [u64; STORE_ADDR_PORTS],
+    pub scalar_fault: [bool; STORE_ADDR_PORTS],
+    /// Optional oldest fault detail offer from validation probe (VSQ §1.1, §2).
+    pub fault_detail_valid: bool,
+    pub fault_pos: u64,
+    pub fault_elem: u16,
+    pub fault_info: FaultInfo,
+}
 
 /// Result of VSQ ROB-keyed / SC-pending lookup for Parent nonSpecInstReady & SC verdict poll (S2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -175,6 +282,7 @@ pub struct VsqRobLookupResp {
     pub barrier: bool,
     pub is_fence: bool,
     pub is_sc: bool,
+    pub is_atomic: bool,
     pub amo_op: u8,
     pub dest_phys_reg: usize,
     pub cluster_id: usize,
@@ -194,6 +302,7 @@ pub const VSQ_ROB_LOOKUP_EMPTY: VsqRobLookupResp = VsqRobLookupResp {
     barrier: false,
     is_fence: false,
     is_sc: false,
+    is_atomic: false,
     amo_op: 0,
     dest_phys_reg: 0,
     cluster_id: 0,
@@ -241,6 +350,8 @@ pub struct VsqRetireWalkReq {
     /// Parent-published `data_ready` hold position
     /// (trap-grant data condition, PSQ §3.4).
     pub data_ready_pos: u64,
+    /// Parent-published `ld_wb_pos` for FENCE `need_ld` release (VSQ §3.6 rule 8).
+    pub ld_wb_pos: u64,
 }
 
 pub const VSQ_RETIRE_WALK_EMPTY: VsqRetireWalkReq = VsqRetireWalkReq {
@@ -254,6 +365,7 @@ pub const VSQ_RETIRE_WALK_EMPTY: VsqRetireWalkReq = VsqRetireWalkReq {
     rob_head: 0,
     blocked_pos: u64::MAX,
     data_ready_pos: 0,
+    ld_wb_pos: u64::MAX,
 };
 
 /// Barrier hold positions for the Parent frontier fold
@@ -481,13 +593,23 @@ pub mod pure {
         a
     }
 
+    /// Compute store trap `vstart = max(incoming_vstart, chunk_idx * (VLEN / data_bits))` (VSQ §3.2 #3, LSQ-72).
+    pub fn store_trap_vstart_floor(incoming_vstart: u16, chunk_idx: u8, data_bits: u8) -> u16 {
+        assert!(
+            data_bits == 8 || data_bits == 16 || data_bits == 32 || data_bits == 64,
+            "VSQ store_trap_vstart: invalid data_bits"
+        );
+        let chunk_base = (chunk_idx as u16) * ((VLEN / (data_bits as usize)) as u16);
+        if incoming_vstart > chunk_base {
+            incoming_vstart
+        } else {
+            chunk_base
+        }
+    }
+
     /// Compute store trap `vstart = chunk_idx * (VLEN / sew)` (VSQ §3.2 #3).
     pub fn store_trap_vstart(chunk_idx: u8, sew: u8) -> u16 {
-        assert!(
-            sew == 8 || sew == 16 || sew == 32 || sew == 64,
-            "VSQ store_trap_vstart: invalid SEW"
-        );
-        (chunk_idx as u16) * ((VLEN / (sew as usize)) as u16)
+        store_trap_vstart_floor(0, chunk_idx, sew)
     }
 }
 
@@ -506,6 +628,14 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     pub recovering: [bool; NT],
     #[state(default = [0; NT])]
     pub last_resp_frontier: [u64; NT],
+    #[state(default = [VSQ_FAULT_DETAIL_EMPTY; NT])]
+    pub state_fault_detail: [VsqFaultDetail; NT],
+    #[state(default = [VSQ_FENCE_HOLD_EMPTY; NT])]
+    pub state_fence_hold: [VsqFenceHold; NT],
+    #[state(default = [VSQ_CHUNK_AUTH_EMPTY; NT])]
+    pub state_chunk_auth: [VsqChunkAuth; NT],
+    #[state(default = [VSQ_MARKED_RANGE_EMPTY; NT])]
+    pub state_marked_range: [VsqMarkedRange; NT],
 
     // Observability counters (VSQ §3.4).
     #[probe(state, layer = "perf", default = [0; NT])]
@@ -579,6 +709,8 @@ pub struct VirtualStoreQueueCL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     pending_grant: Pending<VsqGrantReq>,
     #[pending]
     pending_recovering: PendingBatch<VsqRecoveringReq, 4>,
+    #[pending]
+    pending_validated: PendingBatch<VsqSetValidatedReq, 4>,
 
     // Outbound callers (VSQ §1.2, §3.2).
     #[caller]
@@ -628,7 +760,15 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         );
         let used = (self.enq_ptr[req.tid] - self.dealloc_ptr[req.tid]) as usize;
         let free = self.pt() - used;
-        if self.recovering[req.tid] || free < req.len {
+        let mut has_fence = false;
+        let mut fi = 0;
+        while fi < req.len {
+            if req.items[fi].is_fence {
+                has_fence = true;
+            }
+            fi += 1;
+        }
+        if self.recovering[req.tid] || free < req.len || (has_fence && self.state_fence_hold[req.tid].valid) {
             return VsqEnqAllocResp {
                 accepted: false,
                 len: 0,
@@ -749,6 +889,36 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
     pub fn set_recovering(&mut self, req: VsqRecoveringReq) {
         assert!(req.tid < NT, "VSQ::set_recovering tid out of range");
         self.pending_recovering.push(req);
+    }
+
+    #[callee]
+    pub fn set_validated(&mut self, req: VsqSetValidatedReq) {
+        assert!(req.tid < NT, "VSQ::set_validated tid out of range");
+        self.pending_validated.push(req);
+    }
+
+    #[callee]
+    pub fn fault_detail(&self, tid: usize) -> VsqFaultDetail {
+        assert!(tid < NT, "VSQ::fault_detail tid out of range");
+        self.state_fault_detail[tid]
+    }
+
+    #[callee]
+    pub fn fence_hold(&self, tid: usize) -> VsqFenceHold {
+        assert!(tid < NT, "VSQ::fence_hold tid out of range");
+        self.state_fence_hold[tid]
+    }
+
+    #[callee]
+    pub fn chunk_auth(&self, tid: usize) -> VsqChunkAuth {
+        assert!(tid < NT, "VSQ::chunk_auth tid out of range");
+        self.state_chunk_auth[tid]
+    }
+
+    #[callee]
+    pub fn marked_range(&self, tid: usize) -> VsqMarkedRange {
+        assert!(tid < NT, "VSQ::marked_range tid out of range");
+        self.state_marked_range[tid]
     }
 
     // ---- Combinational reads (VSQ §1.3) ----
@@ -918,6 +1088,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier: e.barrier,
                     is_fence: e.is_fence,
                     is_sc: e.is_sc,
+                    is_atomic: e.is_atomic,
                     amo_op: e.amo_op,
                     dest_phys_reg: e.dest_phys_reg,
                     cluster_id: e.cluster_id,
@@ -954,6 +1125,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier: e.barrier,
                     is_fence: e.is_fence,
                     is_sc: e.is_sc,
+                    is_atomic: e.is_atomic,
                     amo_op: e.amo_op,
                     dest_phys_reg: e.dest_phys_reg,
                     cluster_id: e.cluster_id,
@@ -1114,6 +1286,26 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     }
                     p += 1;
                 }
+                let mr = self.state_marked_range[tid];
+                if !mr.valid {
+                    self.state_marked_range[tid] = VsqMarkedRange {
+                        valid: true,
+                        start_pos: start,
+                        end_pos: end,
+                    };
+                } else if start <= mr.end_pos && end >= mr.start_pos {
+                    self.state_marked_range[tid] = VsqMarkedRange {
+                        valid: true,
+                        start_pos: if start < mr.start_pos { start } else { mr.start_pos },
+                        end_pos: if end > mr.end_pos { end } else { mr.end_pos },
+                    };
+                }
+                if self.state_fault_detail[tid].valid && self.state_fault_detail[tid].vsq_pos >= start {
+                    self.state_fault_detail[tid] = VSQ_FAULT_DETAIL_EMPTY;
+                }
+                if self.state_fence_hold[tid].valid && self.state_fence_hold[tid].vsq_pos >= start {
+                    self.state_fence_hold[tid] = VSQ_FENCE_HOLD_EMPTY;
+                }
             }
             // Stage, never overwrite an unsent redirect (DEV2 (5)).
             {
@@ -1141,7 +1333,23 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
         // + pending_retire_walk + head/trap grants.
         let mut tid_skip = 0;
         while tid_skip < NT {
-            while self.retire_ptr[tid_skip] < self.enq_ptr[tid_skip] {
+            let mr = self.state_marked_range[tid_skip];
+            if mr.valid && self.retire_ptr[tid_skip] >= mr.start_pos && self.retire_ptr[tid_skip] < mr.end_pos {
+                let jump_end = if mr.end_pos <= self.enq_ptr[tid_skip] { mr.end_pos } else { self.enq_ptr[tid_skip] };
+                let mut jp = self.retire_ptr[tid_skip];
+                while jp < jump_end {
+                    let idx = tid_skip * pt + ((jp as usize) % pt);
+                    if consumed_len[tid_skip] < 64 {
+                        consumed_rob[tid_skip][consumed_len[tid_skip]] =
+                            self.entries[idx].rob_idx;
+                        consumed_len[tid_skip] += 1;
+                    }
+                    jp += 1;
+                }
+                self.retire_ptr[tid_skip] = jump_end;
+            }
+            let mut skip_steps = 0usize;
+            while self.retire_ptr[tid_skip] < self.enq_ptr[tid_skip] && skip_steps < VSQ_WALK_CHUNK {
                 let p = self.retire_ptr[tid_skip];
                 let idx = tid_skip * pt + ((p as usize) % pt);
                 if self.entries[idx].marked {
@@ -1151,6 +1359,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         consumed_len[tid_skip] += 1;
                     }
                     self.retire_ptr[tid_skip] += 1;
+                    skip_steps += 1;
                 } else {
                     break;
                 }
@@ -1260,11 +1469,39 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         stop_pos = p;
                         break;
                     }
+                    // Conjunct 5 (VSQ §3.2 #1b): segment store (nf > 0) requires all nf+1
+                    // chunk siblings validated && !fault (or already authorized via state_chunk_auth).
+                    let mut chunk_ok = true;
+                    if e.nf > 0 {
+                        let cnt = (e.nf as usize) + 1;
+                        let field_idx = (e.uop_idx as usize) % cnt;
+                        let cbase = p - (field_idx as u64);
+                        let ca = self.state_chunk_auth[tid];
+                        let already_auth = ca.valid && cbase == ca.base_pos && e.nf == ca.nf;
+                        if !already_auth {
+                            if cbase + (cnt as u64) > self.enq_ptr[tid] {
+                                chunk_ok = false;
+                            } else {
+                                let mut si = 0usize;
+                                while si < cnt {
+                                    let sp = cbase + (si as u64);
+                                    let sidx = tid * pt + ((sp as usize) % pt);
+                                    let se = self.entries[sidx];
+                                    if !se.allocated || se.marked || !se.validated || se.fault {
+                                        chunk_ok = false;
+                                        break;
+                                    }
+                                    si += 1;
+                                }
+                            }
+                        }
+                    }
                     let ready = e.allocated
                         && !e.retired
                         && e.executed
-                        && !e.fault.valid
+                        && !e.fault
                         && !e.zero_participation
+                        && chunk_ok
                         && p < rw.retire_ready_pos;
                     if ready && grant_len < UOP_NUM_MAX {
                         if grant_len == 0 {
@@ -1278,7 +1515,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         continue;
                     }
                     stop_pos = p;
-                    stop_fault = e.fault.valid && e.executed;
+                    stop_fault = e.fault && e.executed;
                     stop_chunk = e.chunk_idx;
                     stop_rob = e.rob_idx;
                     break;
@@ -1324,6 +1561,16 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         let idx = tid * pt + ((gp as usize) % pt);
                         self.entries[idx].can_wb = true;
                         self.entries[idx].retired = true;
+                        if self.entries[idx].nf > 0 {
+                            let cnt = (self.entries[idx].nf as usize) + 1;
+                            let field_idx = (self.entries[idx].uop_idx as usize) % cnt;
+                            let cbase = gp - (field_idx as u64);
+                            self.state_chunk_auth[tid] = VsqChunkAuth {
+                                valid: true,
+                                base_pos: cbase,
+                                nf: self.entries[idx].nf,
+                            };
+                        }
                         if consumed_len[tid] < 64 {
                             consumed_rob[tid][consumed_len[tid]] =
                                 self.entries[idx].rob_idx;
@@ -1381,7 +1628,23 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
             }
             can_wb_batch.tid = tid;
             let mut retired_cnt = 0usize;
-            while self.retire_ptr[tid] < self.enq_ptr[tid] {
+            let mut walk_steps = 0usize;
+            if self.state_fence_hold[tid].valid {
+                let fh = self.state_fence_hold[tid];
+                let ld_ok = !fh.need_ld || (rw.ld_wb_pos >= fh.lq_snap as u64);
+                let st_ok = !fh.need_st || (rw.resp_frontier_pos >= fh.vsq_pos);
+                if ld_ok && st_ok {
+                    self.state_fence_hold[tid] = VSQ_FENCE_HOLD_EMPTY;
+                }
+            }
+            while self.retire_ptr[tid] < self.enq_ptr[tid] && walk_steps < VSQ_WALK_CHUNK {
+                let mr = self.state_marked_range[tid];
+                if mr.valid && self.retire_ptr[tid] >= mr.start_pos && self.retire_ptr[tid] < mr.end_pos {
+                    let jump_end = if mr.end_pos <= self.enq_ptr[tid] { mr.end_pos } else { self.enq_ptr[tid] };
+                    self.retire_ptr[tid] = jump_end;
+                    continue;
+                }
+                walk_steps += 1;
                 let p = self.retire_ptr[tid];
                 let idx = tid * pt + ((p as usize) % pt);
                 let e = self.entries[idx];
@@ -1427,8 +1690,31 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     self.retire_ptr[tid] += 1;
                     retired_cnt += 1;
                 } else {
-                    if e.fault.valid || !e.executed {
+                    if e.fault || !e.executed {
                         break;
+                    }
+                    if e.nf > 0 {
+                        let cnt = (e.nf as usize) + 1;
+                        let field_idx = (e.uop_idx as usize) % cnt;
+                        let cbase = p - (field_idx as u64);
+                        let ca = self.state_chunk_auth[tid];
+                        let already_auth = ca.valid && cbase == ca.base_pos && e.nf == ca.nf;
+                        if !already_auth {
+                            let mut all_val = cbase + (cnt as u64) <= self.enq_ptr[tid];
+                            let mut si = 0usize;
+                            while all_val && si < cnt {
+                                let sp = cbase + (si as u64);
+                                let sidx = tid * pt + ((sp as usize) % pt);
+                                let se = self.entries[sidx];
+                                if !se.allocated || se.marked || !se.validated || se.fault {
+                                    all_val = false;
+                                }
+                                si += 1;
+                            }
+                            if !all_val {
+                                break;
+                            }
+                        }
                     }
                     let ready_ok = e.zero_participation || (p < rw.retire_ready_pos);
                     if !ready_ok {
@@ -1445,6 +1731,16 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     }
                     if !e.zero_participation {
                         self.entries[idx].can_wb = true;
+                        if e.nf > 0 {
+                            let cnt = (e.nf as usize) + 1;
+                            let field_idx = (e.uop_idx as usize) % cnt;
+                            let cbase = p - (field_idx as u64);
+                            self.state_chunk_auth[tid] = VsqChunkAuth {
+                                valid: true,
+                                base_pos: cbase,
+                                nf: e.nf,
+                            };
+                        }
                         if can_wb_batch.len < VSQ_CAN_WB_MAX {
                             can_wb_batch.vsq_ids[can_wb_batch.len] = types::pure::age_key(p, w);
                             can_wb_batch.positions[can_wb_batch.len] = p;
@@ -1453,6 +1749,12 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     }
                     self.retire_ptr[tid] += 1;
                     retired_cnt += 1;
+                }
+            }
+            if self.state_chunk_auth[tid].valid {
+                let ca = self.state_chunk_auth[tid];
+                if self.retire_ptr[tid] >= ca.base_pos + (ca.nf as u64) + 1 {
+                    self.state_chunk_auth[tid] = VSQ_CHUNK_AUTH_EMPTY;
                 }
             }
             probe!(
@@ -1518,6 +1820,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 let idx = d.tid * pt + ((d.pos as usize) % pt);
                 if self.entries[idx].allocated && !self.entries[idx].marked {
                     self.entries[idx].drained_armed = true;
+                    self.entries[idx].resp_sealed = true;
                 }
             }
         }
@@ -1548,8 +1851,8 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     // Trigger (b) zero-participation store: retired, link-less.
                     e.retired
                 } else {
-                    // Trigger (a) drainable store: uop_drained armed + resp_pending clear + sc_verdict_pending clear.
-                    e.drained_armed && !e.resp_pending && !e.sc_verdict_pending
+                    // Trigger (a) drainable store: uop_drained armed + resp_sealed + resp_pending clear + sc_verdict_pending clear.
+                    e.drained_armed && e.resp_sealed && !e.resp_pending && !e.sc_verdict_pending
                 };
                 if !can_free {
                     break;
@@ -1560,7 +1863,7 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 // order 8b/8c) even in a bulk squash burst
                 // wider than one batch; the remainder frees
                 // next pass.
-                if notify_blocked || free_notify.len >= VSQ_FREE_NOTIFY_MAX {
+                if notify_blocked || free_notify.len >= VSQ_FREE_NOTIFY_MAX || dealloc_cnt >= VSQ_WALK_CHUNK {
                     break;
                 }
                 self.entries[idx].allocated = false;
@@ -1577,6 +1880,11 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     };
                     free_notify.len += 1;
                 }
+            }
+            if self.state_marked_range[tid_d].valid
+                && self.dealloc_ptr[tid_d] >= self.state_marked_range[tid_d].end_pos
+            {
+                self.state_marked_range[tid_d] = VSQ_MARKED_RANGE_EMPTY;
             }
             assert!(
                 self.dealloc_ptr[tid_d] <= self.retire_ptr[tid_d],
@@ -1620,6 +1928,9 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     chunk_idx: item.chunk_idx,
                     sew: item.sew,
                     ordered: item.ordered,
+                    nf: item.nf,
+                    fence_need_ld: item.fence_need_ld,
+                    fence_need_st: item.fence_need_st,
                     dest_phys_reg: item.dest_phys_reg,
                     cluster_id: item.cluster_id,
                     iq_local_id: item.iq_local_id,
@@ -1628,16 +1939,28 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                     barrier_processed: false,
                     can_wb: false,
                     executed: false,
-                    fault: VSQ_FAULT_NONE,
+                    fault: false,
                     link_head: VSQ_LINK_NONE,
                     marked: false,
                     retired: false,
                     resp_pending: false,
+                    resp_sealed: item.ns_ls_elem == 0,
+                    validated: false,
                     sc_verdict_pending: false,
                     dest_release_pending: false,
                     drained_armed: false,
                     zero_participation: false,
                 };
+                if item.is_fence {
+                    self.state_fence_hold[tid] = VsqFenceHold {
+                        valid: true,
+                        vsq_id: types::pure::age_key(p, w),
+                        vsq_pos: p,
+                        lq_snap: item.lq_snap,
+                        need_ld: item.fence_need_ld,
+                        need_st: item.fence_need_st,
+                    };
+                }
                 self.enq_ptr[tid] += 1;
                 i += 1;
             }
@@ -1659,8 +1982,23 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                         );
                         self.entries[idx].executed = true;
                         self.entries[idx].zero_participation = item.zero_participation;
+                        if item.zero_participation {
+                            self.entries[idx].resp_sealed = true;
+                        }
                         if item.fault.valid {
-                            self.entries[idx].fault = item.fault;
+                            self.entries[idx].fault = true;
+                            let fd = self.state_fault_detail[item.tid];
+                            if !fd.valid || item.pos < fd.vsq_pos {
+                                self.state_fault_detail[item.tid] = VsqFaultDetail {
+                                    valid: true,
+                                    vsq_pos: item.pos,
+                                    rob_idx: self.entries[idx].rob_idx,
+                                    elem: item.fault.elem,
+                                    fault_info: item.fault.fault_info,
+                                };
+                            }
+                        } else {
+                            self.entries[idx].validated = true;
                         }
                     }
                 }
@@ -1689,6 +2027,56 @@ impl<const VSQ_SZ: usize, const NT: usize> VirtualStoreQueueCL<VSQ_SZ, NT> {
                 let idx = lu.tid * pt + ((lu.pos as usize) % pt);
                 if self.entries[idx].allocated && !self.entries[idx].marked {
                     self.entries[idx].link_head = lu.link_head;
+                }
+            }
+        }
+        for v in self.pending_validated.drain() {
+            let tid = v.tid;
+            if v.chunk.valid {
+                let mut ci = 0usize;
+                while ci < v.chunk.count {
+                    let p = v.chunk.base_pos + ci as u64;
+                    if p >= self.dealloc_ptr[tid] && p < self.enq_ptr[tid] {
+                        let idx = tid * pt + ((p as usize) % pt);
+                        if self.entries[idx].allocated && !self.entries[idx].marked {
+                            if (v.chunk.fault_mask.wrapping_shr(ci as u32) & 1) != 0 {
+                                self.entries[idx].fault = true;
+                            } else {
+                                self.entries[idx].validated = true;
+                            }
+                        }
+                    }
+                    ci += 1;
+                }
+            }
+            let mut si = 0usize;
+            while si < v.scalar_len && si < STORE_ADDR_PORTS {
+                let p = v.scalar_pos[si];
+                if p >= self.dealloc_ptr[tid] && p < self.enq_ptr[tid] {
+                    let idx = tid * pt + ((p as usize) % pt);
+                    if self.entries[idx].allocated && !self.entries[idx].marked {
+                        if v.scalar_fault[si] {
+                            self.entries[idx].fault = true;
+                        } else {
+                            self.entries[idx].validated = true;
+                        }
+                    }
+                }
+                si += 1;
+            }
+            if v.fault_detail_valid && v.fault_pos >= self.dealloc_ptr[tid] && v.fault_pos < self.enq_ptr[tid] {
+                let idx = tid * pt + ((v.fault_pos as usize) % pt);
+                if self.entries[idx].allocated && !self.entries[idx].marked {
+                    let fd = self.state_fault_detail[tid];
+                    if !fd.valid || v.fault_pos < fd.vsq_pos {
+                        self.state_fault_detail[tid] = VsqFaultDetail {
+                            valid: true,
+                            vsq_pos: v.fault_pos,
+                            rob_idx: self.entries[idx].rob_idx,
+                            elem: v.fault_elem,
+                            fault_info: v.fault_info,
+                        };
+                    }
                 }
             }
         }

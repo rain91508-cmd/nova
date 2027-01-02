@@ -5515,6 +5515,7 @@ if self.ext_dtlb_req.rdy()
                     rob_head: self.state_rob_head[cw_tid],
                     blocked_pos,
                     data_ready_pos: data_ready_pos[cw_tid],
+                    ld_wb_pos: self.c_vlq_ld_wb_pos.call(cw_tid),
                 }).is_some(), "DEV2-S3 exactly-once: c_vsq_retire refused a payload (callee capacity below producer rate)");
                 cw_tid += 1;
             }
@@ -5635,6 +5636,7 @@ if self.ext_dtlb_req.rdy()
                     isvec: il.vec_uop.isvec,
                     is_amo: il.is_atomic,
                     fs_idx,
+                    ..crate::cl::lsq_v2::vlq::VLQ_ENQ_ITEM_EMPTY
                 };
                 vlq_len[il.tid] += 1;
                 cnt = cnt.wrapping_add(1);
@@ -5701,6 +5703,9 @@ if self.ext_dtlb_req.rdy()
                     chunk_idx: is.vec_uop.chunk_idx,
                     sew: is.vec_uop.sew,
                     ordered: is.vec_uop.ordered,
+                    nf: is.vec_uop.nf,
+                    fence_need_ld: is.is_fence,
+                    fence_need_st: is.is_fence,
                     dest_phys_reg: is.dest_phys_reg,
                     cluster_id: is.cluster_id,
                     iq_local_id: is.iq_local_id,
