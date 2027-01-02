@@ -7,15 +7,17 @@
 
 use crate::cl::lsq_v2::config::{LOAD_PORTS, MAX_FLOW_NUM, REISSUE_PREEMPT_BOUND, VLEN, VLENB};
 use crate::cl::lsq_v2::lrq::{
-    LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_AQ, C_DM, C_FF, C_MA, C_RAR,
-    C_RAW, C_SMF, C_SO, C_ST, C_TM, LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY,
-    LRQ_UOP_INFO_EMPTY,
+    LrqKillCflowReq, LrqReissueItem, LrqResolvedAddr, LrqUopInfo, C_AQ, C_DM, C_FF, C_MA,
+    C_PSQ_BANK, C_RAR, C_RAW, C_SMF, C_SMF_SNAP, C_SO, C_ST, C_ST_FENCE, C_TM,
+    LRQ_REISSUE_ITEM_EMPTY, LRQ_RESOLVED_ADDR_EMPTY, LRQ_UOP_INFO_EMPTY,
 };
 
 const LRQ_HINT_BIT: usize = 1usize << 12;
 use crate::cl::lsq_v2::psq::{
-    PsqForwardResp, PsqFwdQueryItem, FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT,
-    FWD_OUT_INCOMPLETE, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_FWD_RESP_EMPTY,
+    self, PsqForwardResp, PsqForwardS4Resp, PsqFwdPrefilterItem, PsqFwdQueryItem,
+    FWD_OUT_CBO_BLOCKED, FWD_OUT_DATA_INVALID, FWD_OUT_HIT, FWD_OUT_INCOMPLETE, FWD_OUT_PSQ_BANK,
+    PSQ_FWD_PREFILTER_ITEM_EMPTY, PSQ_FWD_QUERY_ITEM_EMPTY, PSQ_FWD_RESP_EMPTY,
+    PSQ_FWD_S4_RESP_EMPTY, PSQ_IDX_NONE,
 };
 use crate::cl::lsq_v2::rar::{
     RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_QUERY_ITEM_EMPTY, RAR_RESP_EMPTY,
@@ -575,7 +577,10 @@ pub const PAIRED_RESP_BUF_EMPTY: PairedRespBuf = PairedRespBuf {
 pub mod pure {
     use super::{CoalescePlan, BANK_BYTE_EMPTY, COALESCED_CFLOW_EMPTY, COALESCE_PLAN_EMPTY};
     use crate::cl::lsq_v2::config::{MAX_FLOW_NUM, VLEN, VLENB};
-    use crate::cl::lsq_v2::lrq::{C_AQ, C_DM, C_FF, C_MA, C_RAR, C_RAW, C_SMF, C_SO, C_ST, C_TM};
+    use crate::cl::lsq_v2::lrq::{
+        C_AQ, C_DM, C_FF, C_MA, C_PSQ_BANK, C_RAR, C_RAW, C_SMF, C_SMF_SNAP, C_SO, C_ST,
+        C_ST_FENCE, C_TM,
+    };
     use crate::cl::lsq_v2::types::BankByteEntry;
 
     /// Build a `bank_map` for a scalar access within one 64 B cache line.
@@ -816,15 +821,16 @@ pub mod pure {
         match cause {
             C_TM => 0,
             C_SO => 1,
-            C_ST => 2,
+            C_ST | C_ST_FENCE => 2,
             C_AQ => 3,
             C_MA => 4,
             C_RAW => 5,
             C_RAR => 6,
             C_FF => 7,
-            C_SMF => 8,
-            C_DM => 9,
-            _ => 10,
+            C_SMF | C_SMF_SNAP => 8,
+            C_PSQ_BANK => 9,
+            C_DM => 10,
+            _ => 11,
         }
     }
 
@@ -919,6 +925,12 @@ pub struct LoadPassLatch {
     /// Parent accepted this pass's PA read at the
     /// external port; park refresh retries until set.
     pub pa_accepted: bool,
+    /// DEV3-S7 C1 paired continuation / echo discard & committed_owner tracking (LSQ-75/98).
+    pub dcache_echo_issued: bool,
+    pub dcache_echo_landed: bool,
+    pub discard_spec_c4_echo: bool,
+    pub fwd_overflow_pending: bool,
+    pub committed_owner: bool,
 }
 
 pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
@@ -977,6 +989,11 @@ pub const LOAD_PASS_LATCH_EMPTY: LoadPassLatch = LoadPassLatch {
     amo_sq_phys_idx: 0,
     amo_std_done: false,
     pa_accepted: false,
+    dcache_echo_issued: false,
+    dcache_echo_landed: false,
+    discard_spec_c4_echo: false,
+    fwd_overflow_pending: false,
+    committed_owner: false,
 };
 
 /// Persistent split-load merge record keyed by `(tid, lq_idx)` (LoadUnit §3.6, B-3).
@@ -1023,6 +1040,344 @@ pub const SPLIT_LOAD_REC_EMPTY: SplitLoadRecord = SplitLoadRecord {
 pub const SPLIT_LOAD_CAP: usize = 8;
 const SPLIT_FRAG1_HINT_BIT: usize = 1usize << 14;
 
+// ============================================================================
+// DEV3-S7: 5-Stage (s0-s4) Latch, C1/C3/C4 Alignment, Unified W6b/W3/W53,
+//          Coalesce Pool & Fence Gates
+// ============================================================================
+
+pub const S4_FATE_NONE: u8 = 0;
+pub const S4_FATE_COMPLETE: u8 = 1;
+pub const S4_FATE_REPLAY: u8 = 2;
+pub const S4_FATE_FAULT: u8 = 3;
+pub const S4_FATE_DROP: u8 = 4;
+pub const S4_FATE_PARK: u8 = 5;
+
+/// Stage-4 (`s4_l`) pipeline latch aligned with L1D C4 and PSQ s4 readout (LoadUnit §2/§3.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadS4Latch {
+    pub valid: bool,
+    pub pass: LoadPassLatch,
+    pub winner_ps_idx: u32,
+    pub winner_cbo_zero: bool,
+    pub forward_hit: bool,
+    pub forward_data: [u8; VLENB],
+    pub data_on_time: bool,
+    pub s4_fate: u8,
+    pub s4_is_revoke: bool,
+    /// Structural kill exclusion (LSQ-98): set when the pass is committed at ROB head
+    /// (survives half-range ROB tag wrap; row-1 kill checks `¬committed_owner`).
+    pub committed_owner: bool,
+    /// WB bank credit hold (LSQ-98): holds s4_l until scalar/vector WB bank credit grants.
+    pub wb_bank_hold: bool,
+    pub rar_revoke_id: u32,
+    pub raw_revoke_id: u32,
+    pub replay_cause: u8,
+    pub replay_block_ref: u32,
+    pub block_ref_is_strict: bool,
+    pub rar_violation: bool,
+    pub dcache_resp_valid: bool,
+    pub dcache_resp_retry: bool,
+    pub dcache_resp_fault: u16,
+    pub dcache_resp_exok: bool,
+    pub dcache_resp_data: u64,
+    pub dcache_resp_beat: [u8; VLENB],
+}
+
+pub const LOAD_S4_LATCH_EMPTY: LoadS4Latch = LoadS4Latch {
+    valid: false,
+    pass: LOAD_PASS_LATCH_EMPTY,
+    winner_ps_idx: PSQ_IDX_NONE,
+    winner_cbo_zero: false,
+    forward_hit: false,
+    forward_data: [0; VLENB],
+    data_on_time: false,
+    s4_fate: S4_FATE_NONE,
+    s4_is_revoke: false,
+    committed_owner: false,
+    wb_bank_hold: false,
+    rar_revoke_id: RAR_ALLOC_NONE,
+    raw_revoke_id: RAW_ALLOC_NONE,
+    replay_cause: 0,
+    replay_block_ref: 0,
+    block_ref_is_strict: false,
+    rar_violation: false,
+    dcache_resp_valid: false,
+    dcache_resp_retry: false,
+    dcache_resp_fault: 0,
+    dcache_resp_exok: false,
+    dcache_resp_data: 0,
+    dcache_resp_beat: [0; VLENB],
+};
+
+/// Unified stage-4 disposition output including fused W3 `disposition_return` & W53 `pass_kill_settled`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadLaneS4Out {
+    pub valid: bool,
+    pub tid: usize,
+    pub lrq_idx: usize,
+    pub lq_idx: u32,
+    pub lq_pos: u64,
+    pub rob_idx: u32,
+    pub isvec: bool,
+    pub s4_fate: u8,
+    pub usable_data: bool,
+    pub completed: bool,
+    pub is_replay: bool,
+    pub dropped: bool,
+    pub replay_cause: u8,
+    pub replay_block_ref: u32,
+    pub fault: FaultInfo,
+    pub scalar_data: u64,
+    pub vec_beat_data: [u8; VLENB],
+    pub rar_violation: bool,
+    /// Fused W3 `disposition_return` (LSQ-69/73).
+    pub rar_disp_valid: bool,
+    pub rar_disp_id: u32,
+    pub rar_disp_revoke: bool,
+    pub raw_disp_valid: bool,
+    pub raw_disp_id: u32,
+    pub raw_disp_revoke: bool,
+    /// W53 `pass_kill_settled` on row-1 drop of an LRQ pass (LSQ-45).
+    pub fire_pass_kill_settled: bool,
+    pub committed_owner: bool,
+    pub wb_bank_held: bool,
+}
+
+pub const LOAD_LANE_S4_OUT_EMPTY: LoadLaneS4Out = LoadLaneS4Out {
+    valid: false,
+    tid: 0,
+    lrq_idx: 0,
+    lq_idx: 0,
+    lq_pos: 0,
+    rob_idx: 0,
+    isvec: false,
+    s4_fate: S4_FATE_NONE,
+    usable_data: false,
+    completed: false,
+    is_replay: false,
+    dropped: false,
+    replay_cause: 0,
+    replay_block_ref: 0,
+    fault: FAULT_NONE,
+    scalar_data: 0,
+    vec_beat_data: [0; VLENB],
+    rar_violation: false,
+    rar_disp_valid: false,
+    rar_disp_id: RAR_ALLOC_NONE,
+    rar_disp_revoke: false,
+    raw_disp_valid: false,
+    raw_disp_id: RAW_ALLOC_NONE,
+    raw_disp_revoke: false,
+    fire_pass_kill_settled: false,
+    committed_owner: false,
+    wb_bank_held: false,
+};
+
+/// Paired C1 continuation emitted at s1 (`pa_valid = 0` on miss/fault/squash/NC/IO, LSQ-75).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadS1C1Continuation {
+    pub valid: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub lrq_entry_id: usize,
+    pub pa_valid: bool,
+    pub line_paddr: u64,
+    pub dcache_echo_issued: bool,
+}
+
+pub const LOAD_S1_C1_CONT_EMPTY: LoadS1C1Continuation = LoadS1C1Continuation {
+    valid: false,
+    lane: 0,
+    tid: 0,
+    lrq_entry_id: 0,
+    pa_valid: false,
+    line_paddr: 0,
+    dcache_echo_issued: false,
+};
+
+/// Held s1 TLB-miss notice waiting for a W6b `LRQ.enqueue` slot (priority `s4 > s1 miss`, LSQ-90/95).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct S1MissNotice {
+    pub valid: bool,
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub lq_idx: u32,
+    pub lq_pos: u64,
+    pub lrq_entry_id: usize,
+    pub vaddr: u64,
+}
+
+pub const S1_MISS_NOTICE_EMPTY: S1MissNotice = S1MissNotice {
+    valid: false,
+    tid: 0,
+    rob_idx: 0,
+    lq_idx: 0,
+    lq_pos: 0,
+    lrq_entry_id: 0,
+    vaddr: 0,
+};
+
+/// One arbitrated W6b `LRQ.enqueue` item (`s4` dispositions have priority over `s1` miss notices).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadW6bItem {
+    pub valid: bool,
+    pub from_s4: bool,
+    pub lane: usize,
+    pub tid: usize,
+    pub lrq_entry_id: usize,
+    pub lq_idx: u32,
+    pub lq_pos: u64,
+    pub cause: u8,
+    pub block_ref: u32,
+}
+
+pub const LOAD_W6B_ITEM_EMPTY: LoadW6bItem = LoadW6bItem {
+    valid: false,
+    from_s4: false,
+    lane: 0,
+    tid: 0,
+    lrq_entry_id: 0,
+    lq_idx: 0,
+    lq_pos: 0,
+    cause: 0,
+    block_ref: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadW6bBundle {
+    pub len: usize,
+    pub items: [LoadW6bItem; LOAD_PORTS],
+    pub s1_held_mask: u8,
+}
+
+pub const LOAD_W6B_BUNDLE_EMPTY: LoadW6bBundle = LoadW6bBundle {
+    len: 0,
+    items: [LOAD_W6B_ITEM_EMPTY; LOAD_PORTS],
+    s1_held_mask: 0,
+};
+
+/// MergeBuffer s4-write scheduling hints exported by LoadUnit (LSQ-80/85/91/96).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadMbSchedHints {
+    pub s3_vec_hit_count: u8,
+    pub pl2_vec_resp_pending: bool,
+    pub s4_write_throttle_c1: bool,
+}
+
+pub const LOAD_MB_SCHED_HINTS_EMPTY: LoadMbSchedHints = LoadMbSchedHints {
+    s3_vec_hit_count: 0,
+    pl2_vec_resp_pending: false,
+    s4_write_throttle_c1: false,
+};
+
+/// Per-uop `state_coalesce[(tid, entry_id)]` tracking record (LSQ-46/58/73/84).
+pub const COALESCE_POOL_SZ: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct CoalescePoolEntry {
+    pub valid: bool,
+    pub tid: usize,
+    pub entry_id: u16,
+    pub lq_pos: u64,
+    pub lq_idx: u32,
+    pub rob_idx: u32,
+    pub gen_done: bool,
+    pub diverted_any: bool,
+    pub settled_count: u8,
+    pub birth_count: u8,
+    pub uop_early_fired: bool,
+    /// Empty-vector (0-cflow) W50a close pending arbitration before generation_alloc (LSQ-73/84).
+    pub empty_vec_close_pending: bool,
+}
+
+pub const COALESCE_POOL_ENTRY_EMPTY: CoalescePoolEntry = CoalescePoolEntry {
+    valid: false,
+    tid: 0,
+    entry_id: 0,
+    lq_pos: 0,
+    lq_idx: 0,
+    rob_idx: 0,
+    gen_done: false,
+    diverted_any: false,
+    settled_count: 0,
+    birth_count: 0,
+    uop_early_fired: false,
+    empty_vec_close_pending: false,
+};
+
+/// One slot in the coupled empty-vector W50a + age+RR `generation_alloc` bundle (LSQ-46/73/84).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadGenAllocItem {
+    pub valid: bool,
+    pub is_w50a_empty_close: bool,
+    pub tid: usize,
+    pub lq_pos: u64,
+    pub lq_idx: u32,
+    pub rob_idx: u32,
+    pub lane: usize,
+}
+
+pub const LOAD_GEN_ALLOC_ITEM_EMPTY: LoadGenAllocItem = LoadGenAllocItem {
+    valid: false,
+    is_w50a_empty_close: false,
+    tid: 0,
+    lq_pos: 0,
+    lq_idx: 0,
+    rob_idx: 0,
+    lane: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadGenAllocBundle {
+    pub len: usize,
+    pub items: [LoadGenAllocItem; LOAD_PORTS],
+    pub displaced_births: usize,
+}
+
+pub const LOAD_GEN_ALLOC_BUNDLE_EMPTY: LoadGenAllocBundle = LoadGenAllocBundle {
+    len: 0,
+    items: [LOAD_GEN_ALLOC_ITEM_EMPTY; LOAD_PORTS],
+    displaced_births: 0,
+};
+
+/// Per-thread ordered-store fence gate (`StoreUnit.state_ord_store_fence[tid]`, LSQ-89/94).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdStoreFenceState {
+    pub valid: bool,
+    pub base_vsq_id: u32,
+    pub last_vsq_id: u32,
+}
+
+pub const ORD_STORE_FENCE_EMPTY: OrdStoreFenceState = OrdStoreFenceState {
+    valid: false,
+    base_vsq_id: 0,
+    last_vsq_id: 0,
+};
+
+/// Per-thread architectural fence hold (`VSQ.state_fence_hold[tid]`, LSQ-81/86).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct FenceHoldState {
+    pub valid: bool,
+    pub vsq_id: u32,
+    pub lq_snap: u32,
+    pub need_ld: bool,
+    pub need_st: bool,
+}
+
+pub const FENCE_HOLD_EMPTY: FenceHoldState = FenceHoldState {
+    valid: false,
+    vsq_id: 0,
+    lq_snap: 0,
+    need_ld: false,
+    need_st: false,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct LoadFenceGates<const NT: usize = 1> {
+    pub ord_store_fence: [OrdStoreFenceState; NT],
+    pub fence_hold: [FenceHoldState; NT],
+}
+
 /// Redirect kill filter state pushed by Parent each cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
 pub struct LoadRedirectFilter<const NT: usize = 1> {
@@ -1042,6 +1397,40 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pub s2_l: [LoadPassLatch; LOAD_PORTS],
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
     pub s3_l: [LoadPassLatch; LOAD_PORTS],
+    #[state(default = [LOAD_S4_LATCH_EMPTY; LOAD_PORTS])]
+    pub s4_l: [LoadS4Latch; LOAD_PORTS],
+    /// Unconditional C3 paired status sink (LoadUnit §2, DEV3-S7).
+    #[state(default = [PairedLoadStatus { valid: false, lane: 0, tid: 0, idx: 0, is_frag1: false, cflow_hint: 0, hit: false, data_on_time: false }; LOAD_PORTS])]
+    pub c3_status_sink: [PairedLoadStatus; LOAD_PORTS],
+    /// Held s1 TLB-miss notices arbitrated into W6b behind s4 dispositions (LSQ-90/95).
+    #[state(default = [S1_MISS_NOTICE_EMPTY; LOAD_PORTS])]
+    pub s1_miss_notice: [S1MissNotice; LOAD_PORTS],
+    #[state(default = [LOAD_LANE_S4_OUT_EMPTY; LOAD_PORTS])]
+    pub s4_out: [LoadLaneS4Out; LOAD_PORTS],
+    #[state(default = LOAD_W6B_BUNDLE_EMPTY)]
+    pub w6b_out: LoadW6bBundle,
+    /// Per-uop `state_coalesce[(tid, entry_id)]` pool + age+RR `generation_alloc` state (LSQ-46/58/73/84).
+    #[state(default = [COALESCE_POOL_ENTRY_EMPTY; COALESCE_POOL_SZ])]
+    pub state_coalesce: [CoalescePoolEntry; COALESCE_POOL_SZ],
+    #[state(default = 0)]
+    pub state_generation_rr_last_served: usize,
+    #[state(default = LOAD_GEN_ALLOC_BUNDLE_EMPTY)]
+    pub gen_alloc_out: LoadGenAllocBundle,
+    /// MergeBuffer s4-write scheduling hints & throttle state (LSQ-80/85/91/96).
+    #[state(default = LOAD_MB_SCHED_HINTS_EMPTY)]
+    pub mb_sched_hints: LoadMbSchedHints,
+    #[state(default = false)]
+    pub pl2_vec_resp_pending: bool,
+    #[state(default = false)]
+    pub s4_write_throttle_c1: bool,
+    /// Per-thread s2 fence gates (`StoreUnit.state_ord_store_fence` & `VSQ.state_fence_hold`).
+    #[state(default = [ORD_STORE_FENCE_EMPTY; NT])]
+    pub state_ord_store_fence: [OrdStoreFenceState; NT],
+    #[state(default = [FENCE_HOLD_EMPTY; NT])]
+    pub state_fence_hold: [FenceHoldState; NT],
+    /// Scalar WB bank grant override (default true = granted; tests/parent can hold s4_l).
+    #[state(default = [true; LOAD_PORTS])]
+    pub wb_bank_grant: [bool; LOAD_PORTS],
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
     pub hold_park: [LoadPassLatch; LOAD_PORTS],
     #[state(default = [false; LOAD_PORTS])]
@@ -1163,6 +1552,24 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_amo_std: PendingBatch<(usize, u32), 4>,
     #[pending]
     pending_pa_accepted: PendingBatch<usize, LOAD_PORTS>,
+    #[pending]
+    pending_fwd_s4: PendingBatch<(usize, PsqForwardS4Resp), LOAD_PORTS>,
+    #[pending]
+    pending_s2_fwd_overflow: Pending<[bool; LOAD_PORTS]>,
+    #[pending]
+    pending_fence_gates: Pending<LoadFenceGates<NT>>,
+    #[pending]
+    pending_mb_throttle: Pending<bool>,
+    #[pending]
+    pending_pl2_vec_pending: Pending<bool>,
+    #[pending]
+    pending_wb_bank_grant: Pending<[bool; LOAD_PORTS]>,
+    #[pending]
+    pending_dcache_retry_resp: PendingBatch<(LoadPaResp, bool), LOAD_PORTS>,
+    #[pending]
+    pending_s1_miss_inject: PendingBatch<S1MissNotice, LOAD_PORTS>,
+    #[pending]
+    pending_s4_commit_owner: PendingBatch<usize, LOAD_PORTS>,
 
     pub rob_id_w: u32,
 }
@@ -1234,39 +1641,7 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn peek_s2_fwd_query(&self, lane: usize) -> PsqFwdQueryItem {
         assert!(lane < LOAD_PORTS, "LoadUnit::peek_s2_fwd_query lane OOB");
-        // Park refresh (section 3.5): a parked cacheable
-        // pass whose PA read is still unaccepted re-issues
-        // a fresh forward_query each cycle. Age >= 1 keeps
-        // the refresh response clear of the held s2 pass's
-        // response slot.
-        if self.s3_parked[lane] && self.park_age[lane] >= 1 {
-            let p = self.s3_l[lane];
-            if p.valid
-                && !p.fault.fault_valid
-                && !p.replay_valid
-                && !p.paired_demand
-                && !p.pa_accepted
-                && !p.uop.is_lr
-                && !p.uop.is_amo_half
-                && types::pure::is_cacheable(p.memory_type)
-                && p.byte_present != 0
-            {
-                return PsqFwdQueryItem {
-                    valid: true,
-                    tid: p.uop.tid,
-                    slot: lane,
-                    line_paddr: p.line_paddr & !0x3F,
-                    byte_set: p.byte_present,
-                    sq_snap: p.uop.sq_snap,
-                    visibility: 0,
-                    memory_type: p.memory_type,
-                    pair_vsq_ref_valid: false,
-                    pair_vsq_ref: 0,
-                    lq_idx: p.uop.lq_idx,
-                };
-            }
-            return PSQ_FWD_QUERY_ITEM_EMPTY;
-        }
+        // DEV3-S7 (LSQ-34): park forwarding reruns deleted; hold_park retries PA read + RAR requery only.
         let p = self.s2_l[lane];
         let eligible = p.valid
             && p.tlb_done
@@ -1447,6 +1822,120 @@ impl<const NT: usize> LoadUnitCL<NT> {
         let mut req = self.pa_req_out[lane];
         req.lane = lane;
         req
+    }
+
+    /// Stage-1 `forward_prefilter` output (refired on pre-grant s2 hold, LSQ-44/63).
+    #[callee]
+    pub fn peek_s1_fwd_prefilter(&self, lane: usize) -> PsqFwdPrefilterItem {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s1_fwd_prefilter lane OOB");
+        let p = if self.s2_l[lane].valid && !self.s2_l[lane].queried_s2 && !self.s2_l[lane].fwd_query_owed {
+            self.s2_l[lane]
+        } else {
+            self.s1_l[lane]
+        };
+        if !p.valid || p.fault.fault_valid || p.replay_valid || p.uop.is_lr || p.uop.is_amo_half {
+            return PSQ_FWD_PREFILTER_ITEM_EMPTY;
+        }
+        PsqFwdPrefilterItem {
+            valid: true,
+            tid: p.uop.tid,
+            slot: lane,
+            line_offset: ((p.vaddr.wrapping_shr(6)) & 0x3F) as u8,
+            chunk_mask: psq::pure::compute_chunk_present(p.byte_present),
+        }
+    }
+
+    /// Stage-1 paired C1 continuation (`pa_valid = 0` on miss/fault/squash/NC/IO, LSQ-75).
+    #[callee]
+    pub fn peek_s1_c1_continuation(&self, lane: usize) -> LoadS1C1Continuation {
+        assert!(lane < LOAD_PORTS, "LoadUnit::peek_s1_c1_continuation lane OOB");
+        let p = self.s1_l[lane];
+        if !p.valid || !p.paired_sent {
+            return LOAD_S1_C1_CONT_EMPTY;
+        }
+        let is_cacheable = types::pure::is_cacheable(p.memory_type);
+        let is_side_effect = (p.memory_type & 0b110) != 0;
+        let pa_valid = p.tlb_done
+            && !p.fault.fault_valid
+            && !p.paired_squashed
+            && is_cacheable
+            && !is_side_effect;
+        LoadS1C1Continuation {
+            valid: true,
+            lane,
+            tid: p.uop.tid,
+            lrq_entry_id: p.lrq_entry_id,
+            pa_valid,
+            line_paddr: if pa_valid { p.line_paddr } else { 0 },
+            dcache_echo_issued: pa_valid,
+        }
+    }
+
+    #[callee]
+    pub fn deliver_fwd_s4_resp(&mut self, pair: (usize, PsqForwardS4Resp)) {
+        self.pending_fwd_s4.push(pair);
+    }
+
+    #[callee]
+    pub fn deliver_s2_fwd_overflow(&mut self, overflow: [bool; LOAD_PORTS]) {
+        self.pending_s2_fwd_overflow.set(overflow);
+    }
+
+    #[callee]
+    pub fn deliver_fence_gates(&mut self, gates: LoadFenceGates<NT>) {
+        self.pending_fence_gates.set(gates);
+    }
+
+    #[callee]
+    pub fn deliver_mb_throttle(&mut self, throttle_c1: bool) {
+        self.pending_mb_throttle.set(throttle_c1);
+    }
+
+    #[callee]
+    pub fn deliver_pl2_vec_pending(&mut self, pending: bool) {
+        self.pending_pl2_vec_pending.set(pending);
+    }
+
+    #[callee]
+    pub fn deliver_wb_bank_grant(&mut self, grants: [bool; LOAD_PORTS]) {
+        self.pending_wb_bank_grant.set(grants);
+    }
+
+    #[callee]
+    pub fn deliver_dcache_resp_with_retry(&mut self, pair: (LoadPaResp, bool)) {
+        self.pending_dcache_retry_resp.push(pair);
+    }
+
+    #[callee]
+    pub fn inject_s1_miss_notice(&mut self, notice: S1MissNotice) {
+        self.pending_s1_miss_inject.push(notice);
+    }
+
+    #[callee]
+    pub fn mark_s4_committed_owner(&mut self, lane: usize) {
+        assert!(lane < LOAD_PORTS, "LoadUnit::mark_s4_committed_owner lane OOB");
+        self.pending_s4_commit_owner.push(lane);
+    }
+
+    #[callee]
+    pub fn read_s4_out(&self, lane: usize) -> LoadLaneS4Out {
+        assert!(lane < LOAD_PORTS, "LoadUnit::read_s4_out lane OOB");
+        self.s4_out[lane]
+    }
+
+    #[callee]
+    pub fn read_w6b_bundle(&self) -> LoadW6bBundle {
+        self.w6b_out
+    }
+
+    #[callee]
+    pub fn read_mb_sched_hints(&self) -> LoadMbSchedHints {
+        self.mb_sched_hints
+    }
+
+    #[callee]
+    pub fn read_gen_alloc_bundle(&self) -> LoadGenAllocBundle {
+        self.gen_alloc_out
     }
 
     /// Build a W3 `RarQueryItem` for lane `lane`'s s2 latch (called by Parent router).
@@ -2100,6 +2589,9 @@ impl<const NT: usize> LoadUnitCL<NT> {
         }
         for st in self.pending_paired_status.drain() {
             if st.valid && st.lane < LOAD_PORTS {
+                self.c3_status_sink[st.lane] = st;
+            }
+            if st.valid && st.lane < LOAD_PORTS {
                 // Exactly-once is Parent-accounted; here the first
                 // status for the key latches hit/data_on_time on
                 // whichever stage holds the pass.
@@ -2207,6 +2699,298 @@ impl<const NT: usize> LoadUnitCL<NT> {
                 self.paired_resp_len[resp.lane] = slot + 1;
             }
         }
+
+        // ---- DEV3-S7: drain fence gates, MB throttle, WB grants, s4 PSQ resp, retry resp, s1 miss ----
+        if let Some(fg) = self.pending_fence_gates.try_consume() {
+            self.state_ord_store_fence = fg.ord_store_fence;
+            self.state_fence_hold = fg.fence_hold;
+        }
+        if let Some(th) = self.pending_mb_throttle.try_consume() {
+            self.s4_write_throttle_c1 = th;
+        }
+        if let Some(pv) = self.pending_pl2_vec_pending.try_consume() {
+            self.pl2_vec_resp_pending = pv;
+        }
+        if let Some(wb) = self.pending_wb_bank_grant.try_consume() {
+            self.wb_bank_grant = wb;
+        }
+        let s2_ovf = self.pending_s2_fwd_overflow.try_consume().unwrap_or([false; LOAD_PORTS]);
+        let mut fwd_s4_r = [PSQ_FWD_S4_RESP_EMPTY; LOAD_PORTS];
+        for (l, resp) in self.pending_fwd_s4.drain() {
+            if l < LOAD_PORTS {
+                fwd_s4_r[l] = resp;
+            }
+        }
+        let mut dc_retry_resps = [(LOAD_PA_RESP_EMPTY, false); LOAD_PORTS];
+        let mut dc_retry_cnt = 0usize;
+        for pair in self.pending_dcache_retry_resp.drain() {
+            if dc_retry_cnt < LOAD_PORTS {
+                dc_retry_resps[dc_retry_cnt] = pair;
+                dc_retry_cnt += 1;
+            }
+        }
+        for notice in self.pending_s1_miss_inject.drain() {
+            let mut si = 0usize;
+            while si < LOAD_PORTS {
+                if !self.s1_miss_notice[si].valid {
+                    self.s1_miss_notice[si] = notice;
+                    break;
+                }
+                si += 1;
+            }
+        }
+        for co_lane in self.pending_s4_commit_owner.drain() {
+            if co_lane < LOAD_PORTS && self.s4_l[co_lane].valid {
+                self.s4_l[co_lane].committed_owner = true;
+                self.s4_l[co_lane].pass.committed_owner = true;
+            }
+        }
+
+        // Cancel any held s1_miss_notice killed by redirect (LSQ-90/95).
+        let mut mn_i = 0usize;
+        while mn_i < LOAD_PORTS {
+            let mn = self.s1_miss_notice[mn_i];
+            if mn.valid && self.is_killed(redir, mn.tid, mn.rob_idx) {
+                self.s1_miss_notice[mn_i] = S1_MISS_NOTICE_EMPTY;
+            }
+            mn_i += 1;
+        }
+
+        // ---- DEV3-S7 s4: evaluate s4_l[lane] (row 1 ¬committed_owner kill, unified usable_data 5c/5d/5f/6,
+        //                  WB bank hold, fused W3 disposition_return, W53 pass_kill_settled, W6b arbitration) ----
+        let mut s4_w6b_reqs = [LOAD_W6B_ITEM_EMPTY; LOAD_PORTS];
+        let mut s4_w6b_len = 0usize;
+        let mut l4 = 0usize;
+        while l4 < LOAD_PORTS {
+            self.s4_out[l4] = LOAD_LANE_S4_OUT_EMPTY;
+            let mut s4 = self.s4_l[l4];
+            if s4.valid {
+                // Incorporate any s4 PSQ readout arriving this cycle.
+                if fwd_s4_r[l4].valid {
+                    if fwd_s4_r[l4].outcome == FWD_OUT_HIT {
+                        s4.forward_hit = true;
+                        s4.forward_data = fwd_s4_r[l4].data;
+                        s4.winner_ps_idx = fwd_s4_r[l4].winner_ps_idx;
+                    } else if fwd_s4_r[l4].outcome == FWD_OUT_PSQ_BANK {
+                        s4.s4_fate = S4_FATE_REPLAY;
+                        s4.replay_cause = C_PSQ_BANK;
+                        s4.s4_is_revoke = true;
+                    } else if fwd_s4_r[l4].outcome == FWD_OUT_INCOMPLETE && fwd_s4_r[l4].is_snap {
+                        s4.s4_fate = S4_FATE_REPLAY;
+                        s4.replay_cause = C_SMF_SNAP;
+                        s4.replay_block_ref = fwd_s4_r[l4].block_ref;
+                        s4.s4_is_revoke = true;
+                    } else if fwd_s4_r[l4].outcome == FWD_OUT_INCOMPLETE || fwd_s4_r[l4].outcome == FWD_OUT_CBO_BLOCKED {
+                        s4.s4_fate = S4_FATE_REPLAY;
+                        s4.replay_cause = C_SMF;
+                        s4.replay_block_ref = fwd_s4_r[l4].block_ref;
+                        s4.s4_is_revoke = true;
+                    } else if fwd_s4_r[l4].outcome == FWD_OUT_DATA_INVALID {
+                        s4.s4_fate = S4_FATE_REPLAY;
+                        s4.replay_cause = C_FF;
+                        s4.replay_block_ref = fwd_s4_r[l4].block_ref;
+                        s4.s4_is_revoke = true;
+                    }
+                }
+                // Incorporate any D-Cache retry-capable response matching this s4 pass.
+                let mut di = 0usize;
+                while di < dc_retry_cnt {
+                    let (dr, dr_retry) = dc_retry_resps[di];
+                    if dr.valid && dr.cflow_hint == s4.pass.dcache_hint {
+                        s4.dcache_resp_valid = true;
+                        s4.dcache_resp_retry = dr_retry;
+                        s4.dcache_resp_fault = dr.fault;
+                        s4.dcache_resp_exok = dr.exok;
+                        s4.dcache_resp_beat = dr.beat.data;
+                        break;
+                    }
+                    di += 1;
+                }
+
+                let mut o4 = LoadLaneS4Out {
+                    valid: true,
+                    tid: s4.pass.uop.tid,
+                    lrq_idx: s4.pass.lrq_entry_id,
+                    lq_idx: s4.pass.uop.lq_idx,
+                    lq_pos: s4.pass.uop.lq_pos,
+                    rob_idx: s4.pass.uop.rob_idx,
+                    isvec: s4.pass.uop.isvec,
+                    rar_violation: s4.rar_violation,
+                    committed_owner: s4.committed_owner,
+                    ..LOAD_LANE_S4_OUT_EMPTY
+                };
+
+                // Row 1 structural kill exclusion (LSQ-98): kill iff redirect matches AND ¬committed_owner!
+                let killed_s4 = !s4.committed_owner
+                    && (s4.pass.paired_squashed || self.is_killed(redir, s4.pass.uop.tid, s4.pass.uop.rob_idx));
+                if killed_s4 || s4.s4_fate == S4_FATE_DROP {
+                    o4.s4_fate = S4_FATE_DROP;
+                    o4.dropped = true;
+                    o4.rar_disp_valid = s4.rar_revoke_id != RAR_ALLOC_NONE;
+                    o4.rar_disp_id = s4.rar_revoke_id;
+                    o4.rar_disp_revoke = true;
+                    o4.raw_disp_valid = s4.raw_revoke_id != RAW_ALLOC_NONE;
+                    o4.raw_disp_id = s4.raw_revoke_id;
+                    o4.raw_disp_revoke = true;
+                    o4.fire_pass_kill_settled = s4.pass.from_lrq || s4.pass.lrq_allocated;
+                    self.s4_l[l4] = LOAD_S4_LATCH_EMPTY;
+                    self.s4_out[l4] = o4;
+                } else if s4.s4_fate == S4_FATE_FAULT {
+                    o4.s4_fate = S4_FATE_FAULT;
+                    o4.completed = true;
+                    o4.fault = s4.pass.fault;
+                    o4.rar_disp_valid = s4.rar_revoke_id != RAR_ALLOC_NONE;
+                    o4.rar_disp_id = s4.rar_revoke_id;
+                    o4.rar_disp_revoke = true;
+                    o4.raw_disp_valid = s4.raw_revoke_id != RAW_ALLOC_NONE;
+                    o4.raw_disp_id = s4.raw_revoke_id;
+                    o4.raw_disp_revoke = true;
+                    self.s4_l[l4] = LOAD_S4_LATCH_EMPTY;
+                    self.s4_out[l4] = o4;
+                } else if s4.s4_fate == S4_FATE_REPLAY {
+                    o4.s4_fate = S4_FATE_REPLAY;
+                    o4.is_replay = true;
+                    o4.replay_cause = s4.replay_cause;
+                    o4.replay_block_ref = s4.replay_block_ref;
+                    o4.rar_disp_valid = s4.rar_revoke_id != RAR_ALLOC_NONE;
+                    o4.rar_disp_id = s4.rar_revoke_id;
+                    o4.rar_disp_revoke = true;
+                    o4.raw_disp_valid = s4.raw_revoke_id != RAW_ALLOC_NONE;
+                    o4.raw_disp_id = s4.raw_revoke_id;
+                    o4.raw_disp_revoke = true;
+                    if s4_w6b_len < LOAD_PORTS {
+                        s4_w6b_reqs[s4_w6b_len] = LoadW6bItem {
+                            valid: true,
+                            from_s4: true,
+                            lane: l4,
+                            tid: s4.pass.uop.tid,
+                            lrq_entry_id: s4.pass.lrq_entry_id,
+                            lq_idx: s4.pass.uop.lq_idx,
+                            lq_pos: s4.pass.uop.lq_pos,
+                            cause: s4.replay_cause,
+                            block_ref: s4.replay_block_ref,
+                        };
+                        s4_w6b_len += 1;
+                    }
+                    self.s4_l[l4] = LOAD_S4_LATCH_EMPTY;
+                    self.s4_out[l4] = o4;
+                } else {
+                    // Unified usable_data across rows 5c / 5d / 5f / 6 (LSQ-86/92/96):
+                    // `usable_data := forward_hit || (dcache_resp_valid && !dcache_resp_retry)`
+                    let usable_data = s4.forward_hit || (s4.dcache_resp_valid && !s4.dcache_resp_retry);
+                    o4.usable_data = usable_data;
+                    if !usable_data && s4.dcache_resp_valid && s4.dcache_resp_retry {
+                        // Row 5f: departure retry without forward_hit -> C_RAR reissue!
+                        o4.s4_fate = S4_FATE_REPLAY;
+                        o4.is_replay = true;
+                        o4.replay_cause = C_RAR;
+                        o4.replay_block_ref = s4.pass.uop.lq_idx;
+                        o4.rar_disp_valid = s4.rar_revoke_id != RAR_ALLOC_NONE;
+                        o4.rar_disp_id = s4.rar_revoke_id;
+                        o4.rar_disp_revoke = true;
+                        o4.raw_disp_valid = s4.raw_revoke_id != RAW_ALLOC_NONE;
+                        o4.raw_disp_id = s4.raw_revoke_id;
+                        o4.raw_disp_revoke = true;
+                        if s4_w6b_len < LOAD_PORTS {
+                            s4_w6b_reqs[s4_w6b_len] = LoadW6bItem {
+                                valid: true,
+                                from_s4: true,
+                                lane: l4,
+                                tid: s4.pass.uop.tid,
+                                lrq_entry_id: s4.pass.lrq_entry_id,
+                                lq_idx: s4.pass.uop.lq_idx,
+                                lq_pos: s4.pass.uop.lq_pos,
+                                cause: C_RAR,
+                                block_ref: s4.pass.uop.lq_idx,
+                            };
+                            s4_w6b_len += 1;
+                        }
+                        self.s4_l[l4] = LOAD_S4_LATCH_EMPTY;
+                        self.s4_out[l4] = o4;
+                    } else if usable_data {
+                        // Check WB bank credit hold (LSQ-98) before completing!
+                        if !self.wb_bank_grant[l4] {
+                            s4.wb_bank_hold = true;
+                            o4.wb_bank_held = true;
+                            o4.s4_fate = S4_FATE_PARK;
+                            self.s4_l[l4] = s4;
+                            self.s4_out[l4] = o4;
+                        } else {
+                            let bdata = if s4.forward_hit {
+                                if s4.winner_cbo_zero { [0u8; VLENB] } else { s4.forward_data }
+                            } else {
+                                s4.dcache_resp_beat
+                            };
+                            let loff = (s4.pass.line_paddr & 0x3F) as usize;
+                            o4.vec_beat_data = bdata;
+                            o4.scalar_data = pure::extract_scalar_from_beat(
+                                &bdata,
+                                loff,
+                                s4.pass.uop.size,
+                                s4.pass.uop.is_signed,
+                            );
+                            // Row 5c (unfinished split frag0 with usable_data, even if dcache_resp_retry == true)
+                            // vs Row 5d/6 (complete):
+                            if s4.pass.split_pair && !s4.pass.uop.is_frag1 {
+                                o4.s4_fate = S4_FATE_COMPLETE;
+                                o4.completed = true;
+                            } else {
+                                o4.s4_fate = S4_FATE_COMPLETE;
+                                o4.completed = true;
+                            }
+                            // Fused W3 commit disposition (revoke = false).
+                            o4.rar_disp_valid = s4.rar_revoke_id != RAR_ALLOC_NONE;
+                            o4.rar_disp_id = s4.rar_revoke_id;
+                            o4.rar_disp_revoke = false;
+                            o4.raw_disp_valid = s4.raw_revoke_id != RAW_ALLOC_NONE;
+                            o4.raw_disp_id = s4.raw_revoke_id;
+                            o4.raw_disp_revoke = false;
+                            self.s4_l[l4] = LOAD_S4_LATCH_EMPTY;
+                            self.s4_out[l4] = o4;
+                        }
+                    } else {
+                        // Still waiting for s4 data / echo: hold s4_l.
+                        self.s4_l[l4] = s4;
+                    }
+                }
+            }
+            l4 += 1;
+        }
+
+        // Arbitrate unified W6b `LRQ.enqueue` bundle: strict priority `s4` dispositions > `s1` miss notices (LSQ-90/95).
+        let mut w6b = LOAD_W6B_BUNDLE_EMPTY;
+        let mut wi = 0usize;
+        while wi < s4_w6b_len && w6b.len < LOAD_PORTS {
+            w6b.items[w6b.len] = s4_w6b_reqs[wi];
+            w6b.len += 1;
+            wi += 1;
+        }
+        let mut smi = 0usize;
+        while smi < LOAD_PORTS {
+            let mn = self.s1_miss_notice[smi];
+            if mn.valid {
+                if w6b.len < LOAD_PORTS {
+                    w6b.items[w6b.len] = LoadW6bItem {
+                        valid: true,
+                        from_s4: false,
+                        lane: smi,
+                        tid: mn.tid,
+                        lrq_entry_id: mn.lrq_entry_id,
+                        lq_idx: mn.lq_idx,
+                        lq_pos: mn.lq_pos,
+                        cause: C_TM,
+                        block_ref: 0,
+                    };
+                    w6b.len += 1;
+                    self.s1_miss_notice[smi] = S1_MISS_NOTICE_EMPTY;
+                } else {
+                    // Held in s1_miss_notice[smi], pausing lane replacement until a W6b slot opens!
+                    w6b.s1_held_mask |= 1u8.wrapping_shl(smi as u32);
+                }
+            }
+            smi += 1;
+        }
+        self.w6b_out = w6b;
 
         // ---- s3: evaluate §3.4 decision table on s3_l[lane] ----
         let mut hold_s3 = [false; LOAD_PORTS];
@@ -2427,10 +3211,18 @@ impl<const NT: usize> LoadUnitCL<NT> {
                                 rep_c = new_c;
                                 rep_ref = fwd_r[lane].block_ref;
                             }
+                        } else if fwd_r[lane].outcome == FWD_OUT_PSQ_BANK {
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_PSQ_BANK);
+                            if !rep_v || new_c != rep_c {
+                                rep_v = true;
+                                rep_c = new_c;
+                                rep_ref = 0;
+                            }
                         } else if fwd_r[lane].outcome == FWD_OUT_INCOMPLETE
                             || fwd_r[lane].outcome == FWD_OUT_CBO_BLOCKED
                         {
-                            let new_c = pure::pick_higher_cause(rep_v, rep_c, C_SMF);
+                            let cand_c = if fwd_r[lane].is_snap { C_SMF_SNAP } else { C_SMF };
+                            let new_c = pure::pick_higher_cause(rep_v, rep_c, cand_c);
                             if !rep_v || new_c != rep_c {
                                 rep_v = true;
                                 rep_c = new_c;
@@ -2487,10 +3279,10 @@ impl<const NT: usize> LoadUnitCL<NT> {
                             && !p.uop.is_amo_half;
 
                         if matched_paired && paired_buf.retry && !fwd_hit {
-                            // Retry echo consumes the original
-                            // demand; a new pass starts (ADR-0005).
+                            // Row 5f departure retry without forward_hit -> C_RAR reissue (LSQ-86/92/96).
                             out.is_replay = true;
-                            out.replay_cause = C_DM;
+                            out.replay_cause = C_RAR;
+                            out.replay_block_ref = p.uop.lq_idx;
                             if out.rar_revoke_id == RAR_ALLOC_NONE {
                                 out.rar_revoke_id = own_rar_id;
                             }
@@ -2718,6 +3510,65 @@ impl<const NT: usize> LoadUnitCL<NT> {
                     self.paired_resp_buf[lane][tail] = PAIRED_RESP_BUF_EMPTY;
                 }
             }
+            // Advance s3 -> s4_l latch for 5-stage C4/s4 alignment (when s4_l[lane] is not held).
+            if p.valid && !self.s3_parked[lane] && !self.s4_l[lane].valid {
+                let so = self.s3_out[lane];
+                let fate = if so.dropped {
+                    S4_FATE_DROP
+                } else if so.is_replay {
+                    S4_FATE_REPLAY
+                } else if so.completed && so.fault.fault_valid {
+                    S4_FATE_FAULT
+                } else if so.completed {
+                    S4_FATE_COMPLETE
+                } else {
+                    S4_FATE_NONE
+                };
+                let is_fwd = fwd_r[lane].valid && fwd_r[lane].outcome == FWD_OUT_HIT;
+                let mut has_dc = false;
+                let mut dc_beat = [0u8; VLENB];
+                let mut dc_flt = 0u16;
+                let mut dc_exok = false;
+                let mut di2 = 0usize;
+                while di2 < dc_cnt {
+                    if dc_resps[di2].valid && dc_resps[di2].cflow_hint == p.dcache_hint {
+                        has_dc = true;
+                        dc_beat = dc_resps[di2].beat.data;
+                        dc_flt = dc_resps[di2].fault;
+                        dc_exok = dc_resps[di2].exok;
+                        break;
+                    }
+                    di2 += 1;
+                }
+                let at_rob_head = p.uop.tid < NT
+                    && self.gate_tick.rob_head_valid[p.uop.tid]
+                    && self.gate_tick.rob_head[p.uop.tid] == p.uop.rob_idx;
+                self.s4_l[lane] = LoadS4Latch {
+                    valid: true,
+                    pass: p,
+                    winner_ps_idx: if is_fwd { fwd_r[lane].winner_ps_idx } else { PSQ_IDX_NONE },
+                    winner_cbo_zero: false,
+                    forward_hit: is_fwd,
+                    forward_data: if is_fwd { fwd_r[lane].data } else { [0; VLENB] },
+                    data_on_time: p.paired_data_on_time || is_fwd || has_dc,
+                    s4_fate: fate,
+                    s4_is_revoke: so.is_replay || so.dropped || so.fault.fault_valid,
+                    committed_owner: p.committed_owner || (p.committed && at_rob_head),
+                    wb_bank_hold: false,
+                    rar_revoke_id: if so.rar_revoke_id != RAR_ALLOC_NONE { so.rar_revoke_id } else { p.rar_alloc_id },
+                    raw_revoke_id: if so.raw_revoke_id != RAW_ALLOC_NONE { so.raw_revoke_id } else { p.raw_alloc_id },
+                    replay_cause: so.replay_cause,
+                    replay_block_ref: so.replay_block_ref,
+                    block_ref_is_strict: so.block_ref_is_strict,
+                    rar_violation: so.rar_violation,
+                    dcache_resp_valid: has_dc,
+                    dcache_resp_retry: false,
+                    dcache_resp_fault: dc_flt,
+                    dcache_resp_exok: dc_exok,
+                    dcache_resp_data: so.scalar_data,
+                    dcache_resp_beat: dc_beat,
+                };
+            }
             if self.s3_parked[lane] {
                 self.park_age[lane] = self.park_age[lane].saturating_add(1);
             } else {
@@ -2725,6 +3576,22 @@ impl<const NT: usize> LoadUnitCL<NT> {
             }
             lane += 1;
         }
+
+        // Export MergeBuffer s4-write scheduling hints (`s3_vec_hit_count`, `pl2_vec_resp_pending`, `s4_write_throttle_c1`).
+        let mut vec_hits = 0u8;
+        let mut vl = 0usize;
+        while vl < LOAD_PORTS {
+            let so = self.s3_out[vl];
+            if so.valid && so.isvec && so.completed && !so.fault.fault_valid {
+                vec_hits = vec_hits.wrapping_add(1);
+            }
+            vl += 1;
+        }
+        self.mb_sched_hints = LoadMbSchedHints {
+            s3_vec_hit_count: vec_hits,
+            pl2_vec_resp_pending: self.pl2_vec_resp_pending,
+            s4_write_throttle_c1: self.s4_write_throttle_c1,
+        };
 
         // ---- Advance s2 -> s3 and emit PA requests from s2 ----
         let mut hold_s2 = [false; LOAD_PORTS];
@@ -2767,6 +3634,33 @@ impl<const NT: usize> LoadUnitCL<NT> {
             } else {
                 let mut p = self.s2_l[l2];
                 if p.valid {
+                    // DEV3-S7 s2 fence gates (before C1/PA issue, LSQ-81/86/89/94):
+                    if !p.fault.fault_valid && !p.replay_valid && p.uop.tid < NT {
+                        let osf = self.state_ord_store_fence[p.uop.tid];
+                        if osf.valid && types::pure::is_after(p.uop.sq_snap, osf.base_vsq_id, self.gate_tick.vsq_id_w) {
+                            let mask = 1u32.wrapping_shl(self.gate_tick.vsq_id_w).wrapping_sub(1);
+                            p.replay_valid = true;
+                            p.replay_cause = C_ST;
+                            p.replay_block_ref = osf.last_vsq_id.wrapping_add(1) & mask;
+                        } else {
+                            let fh = self.state_fence_hold[p.uop.tid];
+                            if fh.valid
+                                && fh.need_ld
+                                && types::pure::is_not_before(p.uop.lq_idx, fh.lq_snap, self.gate_tick.lq_id_w)
+                            {
+                                p.replay_valid = true;
+                                p.replay_cause = C_ST_FENCE;
+                                p.replay_block_ref = p.uop.sq_snap;
+                            }
+                        }
+                    }
+                    // DEV3-S7 C1 discard on s2 forwarding overflow: discard speculative C4 echo
+                    // and reissue via independent PA read once echo lands (LSQ-44/75).
+                    if s2_ovf[l2] && p.paired_demand {
+                        p.discard_spec_c4_echo = true;
+                        p.fwd_overflow_pending = true;
+                        p.paired_demand = false;
+                    }
                     let is_nc_lr = p.uop.is_lr && !types::pure::is_cacheable(p.memory_type);
                     let is_side_effect = (p.memory_type & 0b110) != 0;
                     // Strictly-ordered waits park in the LRQ as
@@ -3424,6 +4318,133 @@ impl<const NT: usize> LoadUnitCL<NT> {
         } else {
             false
         };
+
+        // ---- DEV3-S7: per-uop state_coalesce empty-vector W50a close coupled before age+RR generation_alloc ----
+        // Cancel any state_coalesce entries killed by redirect.
+        let mut ci = 0usize;
+        while ci < COALESCE_POOL_SZ {
+            let ce = self.state_coalesce[ci];
+            if ce.valid && self.is_killed(redir, ce.tid, ce.rob_idx) {
+                self.state_coalesce[ci] = COALESCE_POOL_ENTRY_EMPTY;
+            }
+            ci += 1;
+        }
+        // Record newly arrived empty-vector (plan.count == 0) uop into state_coalesce for W50a zero-count close!
+        if self.vec_active.valid && self.vec_plan.count == 0 {
+            let va = self.vec_active;
+            let mut exists = false;
+            let mut free_i = COALESCE_POOL_SZ;
+            let mut k = 0usize;
+            while k < COALESCE_POOL_SZ {
+                if self.state_coalesce[k].valid
+                    && self.state_coalesce[k].tid == va.tid
+                    && self.state_coalesce[k].lq_pos == va.lq_pos
+                {
+                    exists = true;
+                    break;
+                }
+                if !self.state_coalesce[k].valid && free_i == COALESCE_POOL_SZ {
+                    free_i = k;
+                }
+                k += 1;
+            }
+            if !exists && free_i < COALESCE_POOL_SZ {
+                self.state_coalesce[free_i] = CoalescePoolEntry {
+                    valid: true,
+                    tid: va.tid,
+                    entry_id: va.mb_index,
+                    lq_pos: va.lq_pos,
+                    lq_idx: va.lq_idx,
+                    rob_idx: va.rob_idx,
+                    gen_done: true,
+                    diverted_any: false,
+                    settled_count: 0,
+                    birth_count: 0,
+                    uop_early_fired: false,
+                    empty_vec_close_pending: true,
+                };
+            }
+        }
+
+        // Build coupled LoadGenAllocBundle (width LOAD_PORTS = 3):
+        // Priority 1: empty-vector W50a zero-count closes (from state_coalesce).
+        // Priority 2: age+RR `generation_alloc` births from active s0_l lanes (displaced births counted!).
+        let mut gab = LOAD_GEN_ALLOC_BUNDLE_EMPTY;
+        let mut ek = 0usize;
+        while ek < COALESCE_POOL_SZ && gab.len < LOAD_PORTS {
+            let ce = self.state_coalesce[ek];
+            if ce.valid && ce.empty_vec_close_pending {
+                gab.items[gab.len] = LoadGenAllocItem {
+                    valid: true,
+                    is_w50a_empty_close: true,
+                    tid: ce.tid,
+                    lq_pos: ce.lq_pos,
+                    lq_idx: ce.lq_idx,
+                    rob_idx: ce.rob_idx,
+                    lane: 0,
+                };
+                gab.len += 1;
+                self.state_coalesce[ek].empty_vec_close_pending = false;
+                self.state_coalesce[ek].valid = false;
+            }
+            ek += 1;
+        }
+        // Gather fresh s0_l birth candidates and select by cross-thread RR + oldest lq_idx age.
+        let mut birth_used = [false; LOAD_PORTS];
+        let mut birth_total = 0usize;
+        let mut bl = 0usize;
+        while bl < LOAD_PORTS {
+            if self.s0_l[bl].valid && !self.s0_l[bl].from_lrq && !self.s0_l[bl].lrq_allocated {
+                birth_total += 1;
+            }
+            bl += 1;
+        }
+        let mut step = 0usize;
+        while step < LOAD_PORTS && gab.len < LOAD_PORTS {
+            let mut best_l = LOAD_PORTS;
+            let mut best_tr = usize::MAX;
+            let mut best_lq = 0u32;
+            let mut l = 0usize;
+            while l < LOAD_PORTS {
+                let sp = self.s0_l[l];
+                if sp.valid && !sp.from_lrq && !sp.lrq_allocated && !birth_used[l] {
+                    let tr = (sp.uop.tid + NT - (self.state_generation_rr_last_served % NT)) % NT;
+                    let better = if best_l >= LOAD_PORTS {
+                        true
+                    } else if tr != best_tr {
+                        tr < best_tr
+                    } else {
+                        types::pure::is_before(sp.uop.lq_idx, best_lq, self.gate_tick.lq_id_w)
+                    };
+                    if better {
+                        best_l = l;
+                        best_tr = tr;
+                        best_lq = sp.uop.lq_idx;
+                    }
+                }
+                l += 1;
+            }
+            if best_l >= LOAD_PORTS {
+                break;
+            }
+            birth_used[best_l] = true;
+            let sp = self.s0_l[best_l];
+            gab.items[gab.len] = LoadGenAllocItem {
+                valid: true,
+                is_w50a_empty_close: false,
+                tid: sp.uop.tid,
+                lq_pos: sp.uop.lq_pos,
+                lq_idx: sp.uop.lq_idx,
+                rob_idx: sp.uop.rob_idx,
+                lane: best_l,
+            };
+            gab.len += 1;
+            self.state_generation_rr_last_served = (sp.uop.tid + 1) % NT;
+            step += 1;
+        }
+        let admitted_births = step;
+        gab.displaced_births = birth_total.saturating_sub(admitted_births);
+        self.gen_alloc_out = gab;
 
         let _ = (VLEN, LRQ_RESOLVED_ADDR_EMPTY);
     }

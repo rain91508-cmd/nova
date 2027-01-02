@@ -13886,4 +13886,139 @@ mod dev2 {
         assert_eq!(r0.outcome, FWD_OUT_INCOMPLETE);
         assert!(r0.is_snap && r0.block_ref == 10, "beat potential-match must return C_SMF_SNAP with block_ref=sq_snap");
     }
+
+
+    #[test]
+    fn dev3_s7_uvm_loadunit_fence_gates_empty_vec_w50a_gen_alloc_and_s2_ovf_c1_discard() {
+        use nova::cl::lsq_v2::config::LOAD_PORTS;
+        use nova::cl::lsq_v2::load_unit::{
+            FenceHoldState, LoadFenceGates, LoadGenAllocBundle, LoadMbSchedHints, LoadUnitCL,
+            OrdStoreFenceState, LOAD_PASS_LATCH_EMPTY, VEC_EXEC_LOAD_EMPTY,
+        };
+        use nova::cl::lsq_v2::lrq::{C_ST, C_ST_FENCE};
+        use nova::cl::types::MEM_TYPE_CACHEABLE;
+        use ratchet::{bind, Caller, Sim};
+
+        let mut sim = Sim::new();
+        let lu = sim.add_named("lu_s7_uvm", LoadUnitCL::<1>::construct(7));
+
+        let mut fg_c: Caller<LoadFenceGates<1>, ()> = Caller::unbound();
+        let mut ovf_c: Caller<[bool; LOAD_PORTS], ()> = Caller::unbound();
+        let mut th_c: Caller<bool, ()> = Caller::unbound();
+        let mut pv_c: Caller<bool, ()> = Caller::unbound();
+        let mut ga_c: Caller<(), LoadGenAllocBundle> = Caller::unbound();
+        let mut mh_c: Caller<(), LoadMbSchedHints> = Caller::unbound();
+
+        bind(&mut fg_c, &lu, LoadUnitCL::<1>::deliver_fence_gates_ref());
+        bind(&mut ovf_c, &lu, LoadUnitCL::<1>::deliver_s2_fwd_overflow_ref());
+        bind(&mut th_c, &lu, LoadUnitCL::<1>::deliver_mb_throttle_ref());
+        bind(&mut pv_c, &lu, LoadUnitCL::<1>::deliver_pl2_vec_pending_ref());
+        bind(&mut ga_c, &lu, LoadUnitCL::<1>::read_gen_alloc_bundle_ref());
+        bind(&mut mh_c, &lu, LoadUnitCL::<1>::read_mb_sched_hints_ref());
+
+        let id_fg = sim.declare_external(&fg_c);
+        let id_ov = sim.declare_external(&ovf_c);
+        let id_th = sim.declare_external(&th_c);
+        let id_pv = sim.declare_external(&pv_c);
+        let id_ga = sim.declare_external(&ga_c);
+        let id_mh = sim.declare_external(&mh_c);
+        sim.elaborate().expect("elaborate LoadUnit DEV3-S7 UVM");
+
+        // 1. Stage fence gates, s2 overflow, and MB throttle inputs in ONCE, then seed s2_l/s0_l/vec_active
+        //    and tick COMMIT so the inputs apply to the exact s2 -> s3 edge!
+        sim.tick_parts(&mut [
+            (id_fg, &mut || {
+                fg_c.call(LoadFenceGates {
+                    ord_store_fence: [OrdStoreFenceState {
+                        valid: true,
+                        base_vsq_id: 5,
+                        last_vsq_id: 8,
+                    }],
+                    fence_hold: [FenceHoldState {
+                        valid: true,
+                        vsq_id: 3,
+                        lq_snap: 15,
+                        need_ld: true,
+                        need_st: false,
+                    }],
+                })
+            }),
+            (id_ov, &mut || ovf_c.call([false, false, true])),
+            (id_th, &mut || th_c.call(true)),
+            (id_pv, &mut || pv_c.call(true)),
+        ]);
+
+        {
+            let mut l = lu.borrow_mut();
+            let mut p0 = LOAD_PASS_LATCH_EMPTY;
+            p0.valid = true;
+            p0.tlb_done = true;
+            p0.uop.tid = 0;
+            p0.uop.sq_snap = 10;
+            p0.uop.lq_idx = 5;
+            p0.memory_type = MEM_TYPE_CACHEABLE;
+            l.s2_l[0] = p0;
+
+            let mut p1 = LOAD_PASS_LATCH_EMPTY;
+            p1.valid = true;
+            p1.tlb_done = true;
+            p1.uop.tid = 0;
+            p1.uop.sq_snap = 2; // older than ord_store_fence base_vsq_id=5
+            p1.uop.lq_idx = 20; // >= fence_hold lq_snap=15
+            p1.memory_type = MEM_TYPE_CACHEABLE;
+            l.s2_l[1] = p1;
+
+            let mut p2 = LOAD_PASS_LATCH_EMPTY;
+            p2.valid = true;
+            p2.tlb_done = true;
+            p2.paired_demand = true;
+            p2.uop.tid = 0;
+            p2.uop.sq_snap = 2;
+            p2.uop.lq_idx = 4;
+            p2.memory_type = MEM_TYPE_CACHEABLE;
+            l.s2_l[2] = p2;
+
+            // Also seed 3 fresh s0_l births + 1 empty-vector active uop (plan.count == 0)
+            // to verify empty-vector W50a displaces 3rd birth in LoadGenAllocBundle!
+            for lane in 0..LOAD_PORTS {
+                let mut sp = LOAD_PASS_LATCH_EMPTY;
+                sp.valid = true;
+                sp.uop.tid = 0;
+                sp.uop.lq_idx = 30 + lane as u32;
+                sp.uop.lq_pos = 30 + lane as u64;
+                sp.uop.rob_idx = 30 + lane as u32;
+                l.s0_l[lane] = sp;
+            }
+            let mut va = VEC_EXEC_LOAD_EMPTY;
+            va.valid = true;
+            va.tid = 0;
+            va.lq_idx = 29;
+            va.lq_pos = 29;
+            va.rob_idx = 29;
+            va.mb_index = 4;
+            l.vec_active = va;
+            l.vec_plan.count = 0;
+        }
+        sim.tick();
+
+        // Verify s2 -> s3 latched causes & C1 discard!
+        {
+            let l = lu.borrow();
+            assert!(l.s3_l[0].replay_valid && l.s3_l[0].replay_cause == C_ST && l.s3_l[0].replay_block_ref == 9);
+            assert!(l.s3_l[1].replay_valid && l.s3_l[1].replay_cause == C_ST_FENCE && l.s3_l[1].replay_block_ref == 2);
+            assert!(l.s3_l[2].discard_spec_c4_echo && l.s3_l[2].fwd_overflow_pending && !l.s3_l[2].paired_demand);
+        }
+
+        // Verify coupled empty-vector W50a displaced 3rd birth and MB scheduling hints propagated!
+        let mut gab = LoadGenAllocBundle::default();
+        let mut mh = LoadMbSchedHints::default();
+        sim.tick_parts(&mut [
+            (id_ga, &mut || gab = ga_c.call(())),
+            (id_mh, &mut || mh = mh_c.call(())),
+        ]);
+        assert_eq!(gab.len, LOAD_PORTS);
+        assert!(gab.items[0].is_w50a_empty_close && gab.items[0].lq_idx == 29);
+        assert_eq!(gab.displaced_births, 1, "empty-vector W50a must displace 3rd birth");
+        assert!(mh.pl2_vec_resp_pending && mh.s4_write_throttle_c1);
+    }
 }

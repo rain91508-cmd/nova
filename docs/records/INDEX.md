@@ -389,6 +389,7 @@ Do not edit; frontmatter is the source.
 - 2027-01-01 landing [landing_2027-01-01-dev3-s4-lrq-modernization-preselect.md](landing_2027-01-01-dev3-s4-lrq-modernization-preselect.md); queue-id DEV3-S4; blocks: LSQv2_LoadQueueReplay, LSQv2_LSQParentCL
 - 2027-01-01 landing [landing_2027-01-01-dev3-s5-psq-frontiers-planes-banking-cleanup.md](landing_2027-01-01-dev3-s5-psq-frontiers-planes-banking-cleanup.md); queue-id DEV3-S5; blocks: LSQv2_PhysicalStoreQueue
 - 2027-01-01 landing [landing_2027-01-01-dev3-s6-psq-staged-fwd-2r3w-area.md](landing_2027-01-01-dev3-s6-psq-staged-fwd-2r3w-area.md); queue-id DEV3-S6; blocks: LSQv2_PhysicalStoreQueue
+- 2027-01-01 landing [landing_2027-01-01-dev3-s7-loadunit-5stage-s4-disposition.md](landing_2027-01-01-dev3-s7-loadunit-5stage-s4-disposition.md); queue-id DEV3-S7; blocks: LSQv2_LoadUnit
 
 ## lsqv2-vector-lsu-cutover
 
@@ -1094,6 +1095,7 @@ Do not edit; frontmatter is the source.
 - 2027-01-01 [landing_2027-01-01-dev3-s4-lrq-modernization-preselect.md](landing_2027-01-01-dev3-s4-lrq-modernization-preselect.md)
 - 2027-01-01 [landing_2027-01-01-dev3-s5-psq-frontiers-planes-banking-cleanup.md](landing_2027-01-01-dev3-s5-psq-frontiers-planes-banking-cleanup.md)
 - 2027-01-01 [landing_2027-01-01-dev3-s6-psq-staged-fwd-2r3w-area.md](landing_2027-01-01-dev3-s6-psq-staged-fwd-2r3w-area.md)
+- 2027-01-01 [landing_2027-01-01-dev3-s7-loadunit-5stage-s4-disposition.md](landing_2027-01-01-dev3-s7-loadunit-5stage-s4-disposition.md)
 - 2027-01-01 [landing_2027-01-01-dtlb-tracker-dedup-removal.md](landing_2027-01-01-dtlb-tracker-dedup-removal.md)
 - 2027-01-01 [landing_2027-01-01-echo-hold-kill-settlement.md](landing_2027-01-01-echo-hold-kill-settlement.md)
 - 2027-01-01 [landing_2027-01-01-eliminate-split-continuation.md](landing_2027-01-01-eliminate-split-continuation.md)

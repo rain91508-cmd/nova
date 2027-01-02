@@ -515,3 +515,268 @@ fn store_unit_cross_line_zero_part_llsc_snoop_and_amo_rmw() {
     );
     assert!(sc_fail.sc_outcome == SC_STATE_FAILED && sc_fail.rd_val == 1);
 }
+
+
+// ============================================================================
+// 4. DEV3-S7: LoadUnit 5-stage (s0-s4), unified s4 usable_data/W6b/W3/W53,
+//             committed_owner kill exclusion, WB bank hold & LSQ-34 park check
+// ============================================================================
+
+#[test]
+fn dev3_s7_loadunit_5stage_s4_usable_data_row5f_committed_owner_and_w6b_priority() {
+    use nova::cl::lsq_v2::config::LOAD_PORTS;
+    use nova::cl::lsq_v2::load_unit::{
+        LoadLaneS4Out, LoadRedirectFilter, LoadUnitCL, LoadW6bBundle, S1MissNotice,
+        LOAD_S4_LATCH_EMPTY, S4_FATE_COMPLETE, S4_FATE_DROP, S4_FATE_NONE, S4_FATE_PARK,
+        S4_FATE_REPLAY,
+    };
+    use nova::cl::lsq_v2::lrq::{C_RAR, C_SMF, C_TM};
+    use nova::cl::lsq_v2::psq::{PsqForwardS4Resp, FWD_OUT_HIT, PSQ_IDX_NONE};
+    use nova::cl::types::PairedLoadStatus;
+
+    let mut sim = Sim::new();
+    let lu = sim.add_named("lu_s7", LoadUnitCL::<1>::construct(7));
+
+    let mut redir_c: Caller<LoadRedirectFilter<1>, ()> = Caller::unbound();
+    let mut s4_fwd_c: Caller<(usize, PsqForwardS4Resp), ()> = Caller::unbound();
+    let mut dc_retry_c: Caller<(LoadPaResp, bool), ()> = Caller::unbound();
+    let mut s1_miss_c: Caller<S1MissNotice, ()> = Caller::unbound();
+    let mut wb_grant_c: Caller<[bool; LOAD_PORTS], ()> = Caller::unbound();
+    let mut pstat_c: Caller<PairedLoadStatus, ()> = Caller::unbound();
+    let mut s4_out_c: Caller<usize, LoadLaneS4Out> = Caller::unbound();
+    let mut w6b_c: Caller<(), LoadW6bBundle> = Caller::unbound();
+
+    bind(&mut redir_c, &lu, LoadUnitCL::<1>::set_redirect_filter_ref());
+    bind(&mut s4_fwd_c, &lu, LoadUnitCL::<1>::deliver_fwd_s4_resp_ref());
+    bind(&mut dc_retry_c, &lu, LoadUnitCL::<1>::deliver_dcache_resp_with_retry_ref());
+    bind(&mut s1_miss_c, &lu, LoadUnitCL::<1>::inject_s1_miss_notice_ref());
+    bind(&mut wb_grant_c, &lu, LoadUnitCL::<1>::deliver_wb_bank_grant_ref());
+    bind(&mut pstat_c, &lu, LoadUnitCL::<1>::deliver_paired_status_ref());
+    bind(&mut s4_out_c, &lu, LoadUnitCL::<1>::read_s4_out_ref());
+    bind(&mut w6b_c, &lu, LoadUnitCL::<1>::read_w6b_bundle_ref());
+
+    let id_rd = sim.declare_external(&redir_c);
+    let id_f4 = sim.declare_external(&s4_fwd_c);
+    let id_dr = sim.declare_external(&dc_retry_c);
+    let id_sm = sim.declare_external(&s1_miss_c);
+    let id_wb = sim.declare_external(&wb_grant_c);
+    let id_ps = sim.declare_external(&pstat_c);
+    let id_o4 = sim.declare_external(&s4_out_c);
+    let id_w6 = sim.declare_external(&w6b_c);
+    sim.elaborate().expect("elaborate LoadUnit DEV3-S7");
+
+    // Test 1: Unconditional c3_status_sink + unified usable_data across rows 5c & 5f:
+    //   Lane 0: unfinished split frag0 with forward_hit=true AND dcache_resp_retry=true -> usable_data=true (row 5c completes!).
+    //   Lane 1: forward_hit=false AND dcache_resp_retry=true -> usable_data=false (row 5f C_RAR reissue + fused W3 revoke!).
+    {
+        let mut l = lu.borrow_mut();
+        let mut s0 = LOAD_S4_LATCH_EMPTY;
+        s0.valid = true;
+        s0.pass.valid = true;
+        s0.pass.uop.tid = 0;
+        s0.pass.uop.lq_idx = 10;
+        s0.pass.uop.size = 4;
+        s0.pass.line_paddr = 0x8000_0000;
+        s0.pass.dcache_hint = 10;
+        s0.pass.split_pair = true;
+        s0.pass.uop.is_frag1 = false;
+        s0.rar_revoke_id = 3;
+        s0.raw_revoke_id = 4;
+        l.s4_l[0] = s0;
+
+        let mut s1 = LOAD_S4_LATCH_EMPTY;
+        s1.valid = true;
+        s1.pass.valid = true;
+        s1.pass.uop.tid = 0;
+        s1.pass.uop.lq_idx = 11;
+        s1.pass.uop.size = 4;
+        s1.pass.line_paddr = 0x8000_0040;
+        s1.pass.dcache_hint = 11;
+        s1.rar_revoke_id = 5;
+        s1.raw_revoke_id = 6;
+        l.s4_l[1] = s1;
+    }
+
+    let mut f0 = [0u8; VLENB];
+    f0[0] = 0x44;
+    f0[1] = 0x33;
+    f0[2] = 0x22;
+    f0[3] = 0x11;
+    sim.tick_parts(&mut [
+        (id_f4, &mut || {
+            s4_fwd_c.call((
+                0,
+                PsqForwardS4Resp {
+                    valid: true,
+                    outcome: FWD_OUT_HIT,
+                    data: f0,
+                    mask: 0xF,
+                    block_ref: 0,
+                    is_snap: false,
+                    is_psq_bank: false,
+                    winner_ps_idx: 2,
+                },
+            ))
+        }),
+        (id_dr, &mut || {
+            dc_retry_c.call((
+                LoadPaResp {
+                    valid: true,
+                    idx: 10,
+                    is_frag1: false,
+                    beat: CFLOW_BEAT_EMPTY,
+                    fault: 0,
+                    cflow_hint: 10,
+                    exok: false,
+                },
+                true,
+            ));
+            dc_retry_c.call((
+                LoadPaResp {
+                    valid: true,
+                    idx: 11,
+                    is_frag1: false,
+                    beat: CFLOW_BEAT_EMPTY,
+                    fault: 0,
+                    cflow_hint: 11,
+                    exok: false,
+                },
+                true,
+            ));
+        }),
+        (id_ps, &mut || {
+            pstat_c.call(PairedLoadStatus {
+                valid: true,
+                lane: 0,
+                tid: 0,
+                idx: 10,
+                is_frag1: false,
+                cflow_hint: 10,
+                hit: true,
+                data_on_time: true,
+            })
+        }),
+    ]);
+
+    let mut o0 = LoadLaneS4Out::default();
+    let mut o1 = LoadLaneS4Out::default();
+    sim.tick_parts(&mut [(id_o4, &mut || {
+        o0 = s4_out_c.call(0);
+        o1 = s4_out_c.call(1);
+    })]);
+    assert!(lu.borrow().c3_status_sink[0].valid && lu.borrow().c3_status_sink[0].hit);
+    assert!(o0.usable_data && o0.completed && o0.scalar_data == 0x1122_3344);
+    assert!(o0.rar_disp_valid && !o0.rar_disp_revoke && o0.rar_disp_id == 3);
+    assert!(!o1.usable_data && o1.is_replay && o1.replay_cause == C_RAR);
+    assert!(o1.rar_disp_valid && o1.rar_disp_revoke && o1.rar_disp_id == 5);
+    assert!(o1.raw_disp_valid && o1.raw_disp_revoke && o1.raw_disp_id == 6);
+
+    // Test 2: committed_owner == 1 survives half-range ROB tag wrap redirect (row-1 ¬committed_owner kill),
+    //         while non-committed LRQ pass drops and fires W53 pass_kill_settled!
+    //         Also test WB bank hold (grant=false -> holds s4_l, then grant=true completes).
+    {
+        let mut l = lu.borrow_mut();
+        let mut sc = LOAD_S4_LATCH_EMPTY;
+        sc.valid = true;
+        sc.pass.valid = true;
+        sc.pass.uop.tid = 0;
+        sc.pass.uop.rob_idx = 100; // younger than redirect rob_idx=50
+        sc.pass.uop.size = 4;
+        sc.pass.line_paddr = 0x8000_0000;
+        sc.committed_owner = true;
+        l.s4_l[0] = sc;
+
+        let mut sk = LOAD_S4_LATCH_EMPTY;
+        sk.valid = true;
+        sk.pass.valid = true;
+        sk.pass.uop.tid = 0;
+        sk.pass.uop.rob_idx = 101;
+        sk.pass.from_lrq = true;
+        sk.pass.lrq_allocated = true;
+        sk.committed_owner = false;
+        l.s4_l[1] = sk;
+    }
+    sim.tick_parts(&mut [
+        (id_f4, &mut || {
+            s4_fwd_c.call((
+                0,
+                PsqForwardS4Resp {
+                    valid: true,
+                    outcome: FWD_OUT_HIT,
+                    data: f0,
+                    mask: 0xF,
+                    block_ref: 0,
+                    is_snap: false,
+                    is_psq_bank: false,
+                    winner_ps_idx: 2,
+                },
+            ))
+        }),
+        (id_wb, &mut || wb_grant_c.call([false, true, true])),
+        (id_rd, &mut || {
+            redir_c.call(LoadRedirectFilter {
+                active: [true],
+                rob_idx: [50],
+                include_inst: [true],
+            })
+        }),
+    ]);
+    sim.tick_parts(&mut [(id_o4, &mut || {
+        o0 = s4_out_c.call(0);
+        o1 = s4_out_c.call(1);
+    })]);
+    assert!(o0.committed_owner && o0.wb_bank_held && o0.s4_fate == S4_FATE_PARK, "committed_owner must survive redirect and respect WB bank hold");
+    assert!(o1.dropped && o1.s4_fate == S4_FATE_DROP && o1.fire_pass_kill_settled, "uncommitted LRQ pass must drop and fire W53 pass_kill_settled");
+
+    // Release WB bank grant -> committed_owner completes cleanly!
+    sim.tick_parts(&mut [(id_wb, &mut || wb_grant_c.call([true, true, true]))]);
+    sim.tick_parts(&mut [(id_o4, &mut || o0 = s4_out_c.call(0))]);
+    assert!(o0.completed && o0.s4_fate == S4_FATE_COMPLETE && o0.scalar_data == 0x1122_3344);
+
+    // Test 3: 3 s4 replay dispositions + 1 s1 miss notice -> W6b selects all 3 s4 (s4 > s1 miss),
+    //         holds s1_miss_notice (s1_held_mask == 1), then covering redirect clears held s1 notice!
+    sim.tick_parts(&mut [(id_sm, &mut || {
+        s1_miss_c.call(S1MissNotice {
+            valid: true,
+            tid: 0,
+            rob_idx: 40,
+            lq_idx: 30,
+            lq_pos: 30,
+            lrq_entry_id: 7,
+            vaddr: 0x9000_0000,
+        })
+    })]);
+    {
+        let mut l = lu.borrow_mut();
+        for lane in 0..LOAD_PORTS {
+            let mut sr = LOAD_S4_LATCH_EMPTY;
+            sr.valid = true;
+            sr.pass.valid = true;
+            sr.pass.uop.tid = 0;
+            sr.pass.uop.lq_idx = 20 + lane as u32;
+            sr.pass.uop.rob_idx = 10 + lane as u32;
+            sr.s4_fate = S4_FATE_REPLAY;
+            sr.replay_cause = C_SMF;
+            l.s4_l[lane] = sr;
+        }
+    }
+    let mut w6 = LoadW6bBundle::default();
+    sim.tick_parts(&mut [
+        (id_w6, &mut || w6 = w6b_c.call(())),
+        (id_rd, &mut || {
+            redir_c.call(LoadRedirectFilter {
+                active: [true],
+                rob_idx: [35],
+                include_inst: [true],
+            })
+        }),
+    ]);
+    assert_eq!(w6.len, LOAD_PORTS);
+    assert!(w6.items[0].from_s4 && w6.items[1].from_s4 && w6.items[2].from_s4);
+    assert_eq!(w6.s1_held_mask, 1, "s1 miss notice must hold when all 3 W6b slots go to s4");
+
+    // Covering redirect cancels held s1 miss notice before it can enqueue!
+    sim.tick_parts(&mut [(id_w6, &mut || w6 = w6b_c.call(()))]);
+    assert_eq!(w6.len, 0, "redirect must cancel held s1 miss notice");
+    let _ = (C_TM, S4_FATE_NONE, PSQ_IDX_NONE);
+}
