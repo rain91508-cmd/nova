@@ -1,17 +1,30 @@
-//! LSQv2_StoreSetCL — StoreSet memory-dependence predictor
+//! LSQv2_StoreSetCL — banked StoreSet memory-dependence predictor with chunked sweep engine
 //! (`docs/spec/block/LSQv2_StoreSetCL_SubBlock_Spec.md`).
 //!
-//! - Shared SSIT (`SSIT_ENTRIES = 1024`), soft-partitioned via `xor_fold_hash(pc, tid)`.
-//! - Shared 2-slot LFST (`LFST_ENTRIES = 64`) with owner `tid` and per-SSID `allocPtr` + LRU recency.
+//! - Shared SSIT (`SSIT_ENTRIES = 1024`), banked into `SSIT_BANKS = 4` (`SSIT_BANK_PORTS = 4`),
+//!   soft-partitioned via `xor_fold_hash(pc, tid)` with 7-pair adjacent `ssit_idx` coalescing.
+//! - Shared 2-slot LFST (`LFST_ENTRIES = 64`), banked into `LFST_BANKS = 4` (`LFST_BANK_PORTS = 4`),
+//!   gated on SSIT hit (operand isolation), with owner `tid` and per-SSID `allocPtr` + LRU recency.
+//! - Shared `STORE_SET_WALK_CHUNK = 16` sweep engine for threshold clear (priority 0) & strict reset.
 //! - Statically partitioned `store_list[VSQ_SZ]` (`VSQ_SZ / NT` slice per thread).
-//! - CSR-gated vector-store LFST tracking via `vec_lfst_enable` (`slvpredctl.VEC_LFST_ENABLE`, reset 0).
+//! - CSR-gated vector-store LFST tracking via `vec_lfst_enable` and static `store_set_enable`.
 
 use crate::cl::lsq_v2::config::{
-    DEPENDENT_BROADCAST_WIDTH, LFST_ENTRIES, SSIT_ENTRIES, STORE_INSERT_PORTS,
-    STORE_SET_CLEAR_THRESHOLD, STRICT_RESET_PERIOD,
+    DEPENDENT_BROADCAST_WIDTH, LFST_BANKS, LFST_BANK_PORTS, LFST_ENTRIES, LOAD_INSERT_PORTS,
+    SSIT_BANKS, SSIT_BANK_PORTS, SSIT_ENTRIES, STORE_INSERT_PORTS, STORE_SET_CLEAR_THRESHOLD,
+    STORE_SET_ENABLE_DEFAULT, STORE_SET_WALK_CHUNK, STRICT_RESET_PERIOD,
 };
 use crate::cl::lsq_v2::types;
 use ratchet::{cl_component, cl_impl, Caller, ClTrace, Next, Pending, PendingBatch};
+
+pub const SS_BUNDLE_MAX: usize = LOAD_INSERT_PORTS + STORE_INSERT_PORTS; // 8
+
+pub const SWEEP_IDLE: u8 = 0;
+pub const SWEEP_THRESHOLD: u8 = 1;
+pub const SWEEP_STRICT: u8 = 2;
+
+pub const SWEEP_PHASE_SNAPSHOT: u8 = 0;
+pub const SWEEP_PHASE_CLEAR: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct SsitEntry {
@@ -62,6 +75,32 @@ pub const STORE_LIST_ENTRY_EMPTY: StoreListEntry = StoreListEntry {
     addr_ready: false,
 };
 
+/// Shared `StoreSetWalkChunk = 16` sweep engine state (LSQ-41, StoreSetCL §2/§3.2 #5/§3.5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SweepState {
+    pub pending_threshold: bool,
+    pub pending_strict: bool,
+    pub active_kind: u8,
+    pub phase: u8,
+    pub cursor: usize,
+    pub exempt_tid_mask: [u8; LFST_ENTRIES],
+}
+
+pub const SWEEP_STATE_EMPTY: SweepState = SweepState {
+    pending_threshold: false,
+    pending_strict: false,
+    active_kind: SWEEP_IDLE,
+    phase: SWEEP_PHASE_SNAPSHOT,
+    cursor: 0,
+    exempt_tid_mask: [0; LFST_ENTRIES],
+};
+
+impl Default for SweepState {
+    fn default() -> Self {
+        SWEEP_STATE_EMPTY
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct SsCheckReq {
     pub tid: usize,
@@ -75,6 +114,32 @@ pub struct SsCheckResp {
     pub strict: bool,
     pub lfst_valid: bool,
     pub producer_sq_idx: u32,
+}
+
+pub const SS_CHECK_RESP_MISS: SsCheckResp = SsCheckResp {
+    ssit_hit: false,
+    ssid: 0,
+    strict: false,
+    lfst_valid: false,
+    producer_sq_idx: 0,
+};
+
+/// Bundled dispatch lookup with 7-pair adjacent `ssit_idx` coalescing & per-bank port grants (LSQ-25, LSQ-63).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SsCheckBundleReq {
+    pub len: usize,
+    pub items: [SsCheckReq; SS_BUNDLE_MAX],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct SsCheckBundleResp {
+    pub len: usize,
+    pub resps: [SsCheckResp; SS_BUNDLE_MAX],
+    /// Observability: number of lanes coalesced onto an adjacent lane's SSIT read.
+    pub coalesced_count: usize,
+    /// Observability: number of SSIT / LFST bank-port denials (never stalls dispatch).
+    pub ssit_denied_count: usize,
+    pub lfst_denied_count: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -244,10 +309,14 @@ pub struct StoreSetV2CL<const VSQ_SZ: usize = 32, const NT: usize = 1> {
     pub clear_counter: u32,
     #[state(default = 0)]
     pub strict_counter: u32,
+    #[state(default = SWEEP_STATE_EMPTY)]
+    pub state_sweep: SweepState,
     #[state(default = 0)]
     pub clear_lfst_fires: u64,
     #[state(default = false)]
     pub vec_lfst_enable: bool,
+    #[state(default = true)]
+    pub store_set_enable: bool,
     #[state(default = true)]
     boot: bool,
 
@@ -285,12 +354,27 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
         clear_threshold: u32,
         strict_reset_period: u32,
     ) -> Self {
+        Self::construct_with_enable(
+            STORE_SET_ENABLE_DEFAULT,
+            vec_lfst_enable,
+            clear_threshold,
+            strict_reset_period,
+        )
+    }
+
+    pub fn construct_with_enable(
+        store_set_enable: bool,
+        vec_lfst_enable: bool,
+        clear_threshold: u32,
+        strict_reset_period: u32,
+    ) -> Self {
         assert!(NT >= 1 && NT.is_power_of_two(), "StoreSetV2: NT must be power of two");
         assert!(
             VSQ_SZ % NT == 0 && VSQ_SZ >= NT,
             "StoreSetV2: VSQ_SZ must divide evenly by NT"
         );
         let mut s = Self::cl_new(clear_threshold, strict_reset_period);
+        s.store_set_enable = store_set_enable;
         s.vec_lfst_enable = vec_lfst_enable;
         let mut i = 0;
         while i < LFST_ENTRIES {
@@ -316,53 +400,123 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
         (types::pure::ceil_log2(VSQ_SZ / NT) + 2) as u32
     }
 
-    // ---- Combinational read (StoreSetCL §1.1, §3.1 #2) ----
-
-    #[callee]
-    pub fn check_inst(&self, req: SsCheckReq) -> SsCheckResp {
-        assert!(req.tid < NT, "StoreSetV2::check_inst tid out of range");
-        let idx = pure::xor_fold_hash(req.pc, req.tid, NT);
-        let e = self.ssit[idx];
-        if !e.valid {
-            return SsCheckResp {
-                ssit_hit: false,
-                ssid: 0,
-                strict: false,
-                lfst_valid: false,
-                producer_sq_idx: 0,
-            };
-        }
-        let ssid = e.ssid as usize;
+    fn lookup_lfst_for_tid(&self, ssid: usize, tid: usize) -> (bool, u32) {
         let ap = (self.lfst_alloc_ptr[ssid] & 1) as usize;
         let youngest = 1 - ap;
         let oldest = ap;
         let s_young = self.lfst[ssid][youngest];
-        if s_young.valid && (s_young.tid as usize) == req.tid {
-            return SsCheckResp {
-                ssit_hit: true,
-                ssid: e.ssid,
-                strict: e.strict,
-                lfst_valid: true,
-                producer_sq_idx: s_young.vsq_id,
-            };
+        if s_young.valid && (s_young.tid as usize) == tid {
+            return (true, s_young.vsq_id);
         }
         let s_old = self.lfst[ssid][oldest];
-        if s_old.valid && (s_old.tid as usize) == req.tid {
-            return SsCheckResp {
-                ssit_hit: true,
-                ssid: e.ssid,
-                strict: e.strict,
-                lfst_valid: true,
-                producer_sq_idx: s_old.vsq_id,
-            };
+        if s_old.valid && (s_old.tid as usize) == tid {
+            return (true, s_old.vsq_id);
         }
+        (false, 0)
+    }
+
+    // ---- Combinational reads (StoreSetCL §1.1, §3.1 #1-#2) ----
+
+    #[callee]
+    pub fn check_inst(&self, req: SsCheckReq) -> SsCheckResp {
+        assert!(req.tid < NT, "StoreSetV2::check_inst tid out of range");
+        if !self.store_set_enable {
+            return SS_CHECK_RESP_MISS;
+        }
+        let idx = pure::xor_fold_hash(req.pc, req.tid, NT);
+        let e = self.ssit[idx];
+        if !e.valid {
+            return SS_CHECK_RESP_MISS;
+        }
+        let (lfst_valid, producer_sq_idx) = self.lookup_lfst_for_tid(e.ssid as usize, req.tid);
         SsCheckResp {
             ssit_hit: true,
             ssid: e.ssid,
             strict: e.strict,
-            lfst_valid: false,
-            producer_sq_idx: 0,
+            lfst_valid,
+            producer_sq_idx,
         }
+    }
+
+    /// Banked dispatch bundle lookup with 7-pair adjacent `ssit_idx` coalescing,
+    /// `SSIT_BANKS=4 / SSIT_BANK_PORTS=4` and `LFST_BANKS=4 / LFST_BANK_PORTS=4` (LSQ-25, LSQ-63).
+    #[callee]
+    pub fn check_inst_bundle(&self, req: SsCheckBundleReq) -> SsCheckBundleResp {
+        assert!(req.len <= SS_BUNDLE_MAX, "StoreSetV2::check_inst_bundle len overflow");
+        let mut out = SsCheckBundleResp {
+            len: req.len,
+            resps: [SS_CHECK_RESP_MISS; SS_BUNDLE_MAX],
+            coalesced_count: 0,
+            ssit_denied_count: 0,
+            lfst_denied_count: 0,
+        };
+        if !self.store_set_enable || req.len == 0 {
+            return out;
+        }
+
+        let mut ssit_used = [0usize; SSIT_BANKS];
+        let mut lfst_used = [0usize; LFST_BANKS];
+        let mut idxs = [0usize; SS_BUNDLE_MAX];
+        let mut i = 0;
+        while i < req.len {
+            assert!(req.items[i].tid < NT, "StoreSetV2::check_inst_bundle tid out of range");
+            idxs[i] = pure::xor_fold_hash(req.items[i].pc, req.items[i].tid, NT);
+            i += 1;
+        }
+
+        let mut k = 0;
+        while k < req.len {
+            // 7-pair adjacent 10-bit ssit_idx coalescing (LSQ-63, StoreSetCL §3.1 #1).
+            if k > 0 && idxs[k] == idxs[k - 1] && req.items[k].tid == req.items[k - 1].tid {
+                out.resps[k] = out.resps[k - 1];
+                out.coalesced_count = out.coalesced_count.wrapping_add(1);
+                k += 1;
+                continue;
+            }
+            let idx = idxs[k];
+            let sbank = idx & (SSIT_BANKS - 1);
+            if ssit_used[sbank] >= SSIT_BANK_PORTS {
+                // SSIT bank-port denial -> miss form, no LFST grant, no stall.
+                out.resps[k] = SS_CHECK_RESP_MISS;
+                out.ssit_denied_count = out.ssit_denied_count.wrapping_add(1);
+                k += 1;
+                continue;
+            }
+            ssit_used[sbank] = ssit_used[sbank].wrapping_add(1);
+            let e = self.ssit[idx];
+            if !e.valid {
+                // SSIT miss -> gated off from LFST (operand isolation).
+                out.resps[k] = SS_CHECK_RESP_MISS;
+                k += 1;
+                continue;
+            }
+            let ssid = e.ssid as usize;
+            let lbank = ssid & (LFST_BANKS - 1);
+            if lfst_used[lbank] >= LFST_BANK_PORTS {
+                // LFST bank-port denial -> no producer, SSIT strict bit still stands!
+                out.resps[k] = SsCheckResp {
+                    ssit_hit: true,
+                    ssid: e.ssid,
+                    strict: e.strict,
+                    lfst_valid: false,
+                    producer_sq_idx: 0,
+                };
+                out.lfst_denied_count = out.lfst_denied_count.wrapping_add(1);
+                k += 1;
+                continue;
+            }
+            lfst_used[lbank] = lfst_used[lbank].wrapping_add(1);
+            let (lfst_valid, producer_sq_idx) = self.lookup_lfst_for_tid(ssid, req.items[k].tid);
+            out.resps[k] = SsCheckResp {
+                ssit_hit: true,
+                ssid: e.ssid,
+                strict: e.strict,
+                lfst_valid,
+                producer_sq_idx,
+            };
+            k += 1;
+        }
+        out
     }
 
     // ---- CalleeIfcCL inputs (StoreSetCL §1.1) ----
@@ -398,8 +552,6 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
     #[callee]
     pub fn free_store(&mut self, req: SsStoreKey) {
         assert!(req.tid < NT, "StoreSetV2::free_store tid out of range");
-        // Fail loud, never drop: a lost free_store leaves a
-        // stale storeList record (Parent order 8b).
         assert!(
             !self.pending_free_store.is_full(),
             "StoreSetV2::free_store listener batch overflow: free edge would be lost"
@@ -430,7 +582,7 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
         }
     }
 
-    // ---- COMMIT: §4 same-cycle composition order ----
+    // ---- COMMIT: §4 same-cycle composition order + chunked sweep engine ----
 
     #[commit]
     pub fn commit_state(&mut self) {
@@ -455,17 +607,19 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
         let viol_opt = self.pending_violation.try_consume();
         let mut viol_store_pc_valid = false;
         let mut viol_store_pc = 0u64;
-        if let Some(v) = viol_opt {
-            let base = v.tid * pt;
-            let mut i = 0;
-            while i < pt {
-                let e = self.store_list[base + i];
-                if e.valid && e.vsq_id == v.store_vsq_id {
-                    viol_store_pc_valid = true;
-                    viol_store_pc = e.pc;
-                    break;
+        if self.store_set_enable {
+            if let Some(v) = viol_opt {
+                let base = v.tid * pt;
+                let mut i = 0;
+                while i < pt {
+                    let e = self.store_list[base + i];
+                    if e.valid && e.vsq_id == v.store_vsq_id {
+                        viol_store_pc_valid = true;
+                        viol_store_pc = e.pc;
+                        break;
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
         }
 
@@ -484,7 +638,7 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
                             let sl = self.lfst[ssid][k];
                             if sl.valid && (sl.tid as usize) == sq.tid && sl.vsq_id == e.vsq_id {
                                 self.lfst[ssid][k].valid = false;
-                                self.clear_lfst_fires += 1;
+                                self.clear_lfst_fires = self.clear_lfst_fires.wrapping_add(1);
                             }
                             k += 1;
                         }
@@ -511,7 +665,7 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
                             let sl = self.lfst[ssid][k];
                             if sl.valid && (sl.tid as usize) == fs.tid && sl.vsq_id == fs.vsq_id {
                                 self.lfst[ssid][k].valid = false;
-                                self.clear_lfst_fires += 1;
+                                self.clear_lfst_fires = self.clear_lfst_fires.wrapping_add(1);
                             }
                             k += 1;
                         }
@@ -551,7 +705,7 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
                                     && sl.vsq_id == item.vsq_id
                                 {
                                     self.lfst[ssid][k].valid = false;
-                                    self.clear_lfst_fires += 1;
+                                    self.clear_lfst_fires = self.clear_lfst_fires.wrapping_add(1);
                                 }
                                 k += 1;
                             }
@@ -614,9 +768,109 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
             }
         }
 
-        // 5. alloc_store: insert into storeList (hit & miss), update LFST/MRU on hit,
-        //    advance clear_counter & strict_counter (§3.1 #4, §3.2 #5, §3.5).
+        // 4b. Advance shared chunked sweep engine (STORE_SET_WALK_CHUNK = 16 rows/cycle, LSQ-41).
+        // Runs BEFORE same-cycle violation write so same-cycle training survives arrival clear (§4).
+        if self.state_sweep.active_kind == SWEEP_THRESHOLD {
+            if self.state_sweep.phase == SWEEP_PHASE_SNAPSHOT {
+                let start = self.state_sweep.cursor;
+                let end = if start + STORE_SET_WALK_CHUNK < LFST_ENTRIES {
+                    start + STORE_SET_WALK_CHUNK
+                } else {
+                    LFST_ENTRIES
+                };
+                let mut r = start;
+                while r < end {
+                    let mut m = 0u8;
+                    if self.lfst[r][0].valid {
+                        m |= 1u8.wrapping_shl(self.lfst[r][0].tid as u32);
+                    }
+                    if self.lfst[r][1].valid {
+                        m |= 1u8.wrapping_shl(self.lfst[r][1].tid as u32);
+                    }
+                    self.state_sweep.exempt_tid_mask[r] = m;
+                    r += 1;
+                }
+                if end >= LFST_ENTRIES {
+                    self.state_sweep.phase = SWEEP_PHASE_CLEAR;
+                    self.state_sweep.cursor = 0;
+                } else {
+                    self.state_sweep.cursor = end;
+                }
+            } else {
+                let start = self.state_sweep.cursor;
+                let end = if start + STORE_SET_WALK_CHUNK < SSIT_ENTRIES {
+                    start + STORE_SET_WALK_CHUNK
+                } else {
+                    SSIT_ENTRIES
+                };
+                let mut r = start;
+                while r < end {
+                    if self.ssit[r].valid {
+                        let r_ssid = self.ssit[r].ssid as usize;
+                        let r_tid_bit = 1u8.wrapping_shl(self.ssit[r].tid as u32);
+                        let exempt = (self.state_sweep.exempt_tid_mask[r_ssid] & r_tid_bit) != 0;
+                        if !exempt {
+                            self.ssit[r].valid = false;
+                            self.ssit[r].strict = false;
+                        }
+                    }
+                    r += 1;
+                }
+                if end >= SSIT_ENTRIES {
+                    self.state_sweep.active_kind = SWEEP_IDLE;
+                    self.state_sweep.cursor = 0;
+                } else {
+                    self.state_sweep.cursor = end;
+                }
+            }
+        } else if self.state_sweep.active_kind == SWEEP_STRICT {
+            let start = self.state_sweep.cursor;
+            let end = if start + STORE_SET_WALK_CHUNK < SSIT_ENTRIES {
+                start + STORE_SET_WALK_CHUNK
+            } else {
+                SSIT_ENTRIES
+            };
+            let mut r = start;
+            while r < end {
+                self.ssit[r].strict = false;
+                r += 1;
+            }
+            if end >= SSIT_ENTRIES {
+                self.state_sweep.active_kind = SWEEP_IDLE;
+                self.state_sweep.cursor = 0;
+            } else {
+                self.state_sweep.cursor = end;
+            }
+        }
+
+        // Start next pending sweep if engine is idle (priority 0: threshold > strict, non-preemptive).
+        if self.state_sweep.active_kind == SWEEP_IDLE {
+            if self.state_sweep.pending_threshold {
+                self.state_sweep.pending_threshold = false;
+                self.state_sweep.active_kind = SWEEP_THRESHOLD;
+                self.state_sweep.phase = SWEEP_PHASE_SNAPSHOT;
+                self.state_sweep.cursor = 0;
+                let mut z = 0;
+                while z < LFST_ENTRIES {
+                    self.state_sweep.exempt_tid_mask[z] = 0;
+                    z += 1;
+                }
+            } else if self.state_sweep.pending_strict {
+                self.state_sweep.pending_strict = false;
+                self.state_sweep.active_kind = SWEEP_STRICT;
+                self.state_sweep.phase = SWEEP_PHASE_CLEAR;
+                self.state_sweep.cursor = 0;
+            }
+        }
+
+        // 5. alloc_store: insert into storeList (hit & miss), banked SSIT/LFST ports,
+        //    pre-bundle threshold snapshot & counter advance (§3.1 #4, §3.2 #5, §3.5, DEV2-S10).
+        let mut alloc_ssit_used = [0usize; SSIT_BANKS];
+        let mut alloc_lfst_used = [0usize; LFST_BANKS];
         for bundle in self.pending_alloc.drain() {
+            if !self.store_set_enable {
+                continue;
+            }
             let base = bundle.tid * pt;
             let mut j = 0;
             while j < bundle.len {
@@ -627,9 +881,14 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
                 );
                 if !item.is_vector_uop || self.vec_lfst_enable {
                     let ssit_idx = pure::xor_fold_hash(item.pc, item.tid, NT);
-                    let ss = self.ssit[ssit_idx];
-                    let ssid_valid = ss.valid;
-                    let ssid = ss.ssid;
+                    let sbank = ssit_idx & (SSIT_BANKS - 1);
+                    let (ssid_valid, ssid) = if alloc_ssit_used[sbank] < SSIT_BANK_PORTS {
+                        alloc_ssit_used[sbank] = alloc_ssit_used[sbank].wrapping_add(1);
+                        let ss = self.ssit[ssit_idx];
+                        (ss.valid, ss.ssid)
+                    } else {
+                        (false, 0)
+                    };
 
                     // Assert uniqueness in slice and find free slot.
                     let mut free_slot = pt;
@@ -659,45 +918,30 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
 
                     if ssid_valid {
                         let s_idx = ssid as usize;
-                        let ap = (self.lfst_alloc_ptr[s_idx] & 1) as usize;
-                        self.lfst[s_idx][ap] = LfstSlot {
-                            valid: true,
-                            tid: item.tid as u8,
-                            vsq_id: item.vsq_id,
-                        };
-                        self.lfst_alloc_ptr[s_idx] = (1 - ap) as u8;
-                        pure::recency_touch(&mut self.ssid_recency, s_idx);
+                        let lbank = s_idx & (LFST_BANKS - 1);
+                        if alloc_lfst_used[lbank] < LFST_BANK_PORTS {
+                            alloc_lfst_used[lbank] = alloc_lfst_used[lbank].wrapping_add(1);
+                            let ap = (self.lfst_alloc_ptr[s_idx] & 1) as usize;
+                            self.lfst[s_idx][ap] = LfstSlot {
+                                valid: true,
+                                tid: item.tid as u8,
+                                vsq_id: item.vsq_id,
+                            };
+                            self.lfst_alloc_ptr[s_idx] = (1 - ap) as u8;
+                            pure::recency_touch(&mut self.ssid_recency, s_idx);
+                        }
                     }
 
-                    // Advance counters and check thresholds (before violation writes per §4).
-                    self.clear_counter += 1;
+                    // Advance counters and pend chunked sweeps on threshold (LSQ-41).
+                    self.clear_counter = self.clear_counter.wrapping_add(1);
                     if self.clear_counter >= self.clear_threshold {
-                        let mut r = 0;
-                        while r < SSIT_ENTRIES {
-                            if self.ssit[r].valid {
-                                let r_ssid = self.ssit[r].ssid as usize;
-                                let r_tid = self.ssit[r].tid;
-                                let exempt = (self.lfst[r_ssid][0].valid
-                                    && self.lfst[r_ssid][0].tid == r_tid)
-                                    || (self.lfst[r_ssid][1].valid
-                                        && self.lfst[r_ssid][1].tid == r_tid);
-                                if !exempt {
-                                    self.ssit[r].valid = false;
-                                    self.ssit[r].strict = false;
-                                }
-                            }
-                            r += 1;
-                        }
+                        self.state_sweep.pending_threshold = true;
                         self.clear_counter = 0;
                     }
 
-                    self.strict_counter += 1;
+                    self.strict_counter = self.strict_counter.wrapping_add(1);
                     if self.strict_counter >= self.strict_reset_period {
-                        let mut r = 0;
-                        while r < SSIT_ENTRIES {
-                            self.ssit[r].strict = false;
-                            r += 1;
-                        }
+                        self.state_sweep.pending_strict = true;
                         self.strict_counter = 0;
                     }
                 }
@@ -705,38 +949,42 @@ impl<const VSQ_SZ: usize, const NT: usize> StoreSetV2CL<VSQ_SZ, NT> {
             }
         }
 
-        // 6. violation training (runs after threshold clear & alloc_store MRU per §4).
-        if let Some(v) = viol_opt {
-            if viol_store_pc_valid {
-                let store_idx = pure::xor_fold_hash(viol_store_pc, v.tid, NT);
-                let load_idx = pure::xor_fold_hash(v.load_pc, v.tid, NT);
-                let old_store = self.ssit[store_idx];
-                let old_load = self.ssit[load_idx];
+        // 6. violation training (runs after sweep arrival clear & alloc_store MRU per §4;
+        //    same-index load-strict priority mux per DEV2-S10 Grill 9).
+        if self.store_set_enable {
+            if let Some(v) = viol_opt {
+                if viol_store_pc_valid {
+                    let store_idx = pure::xor_fold_hash(viol_store_pc, v.tid, NT);
+                    let load_idx = pure::xor_fold_hash(v.load_pc, v.tid, NT);
+                    let old_store = self.ssit[store_idx];
+                    let old_load = self.ssit[load_idx];
 
-                let assigned_ssid = if old_store.valid {
-                    old_store.ssid
-                } else if old_load.valid {
-                    old_load.ssid
-                } else {
-                    pure::recency_lru(&self.ssid_recency) as u8
-                };
+                    let assigned_ssid = if old_store.valid {
+                        old_store.ssid
+                    } else if old_load.valid {
+                        old_load.ssid
+                    } else {
+                        pure::recency_lru(&self.ssid_recency) as u8
+                    };
 
-                let new_load_strict =
-                    old_load.valid && old_store.valid && old_load.ssid == old_store.ssid;
+                    let new_load_strict =
+                        old_load.valid && old_store.valid && old_load.ssid == old_store.ssid;
 
-                self.ssit[store_idx] = SsitEntry {
-                    valid: true,
-                    ssid: assigned_ssid,
-                    strict: old_store.strict,
-                    tid: v.tid as u8,
-                };
-                self.ssit[load_idx] = SsitEntry {
-                    valid: true,
-                    ssid: assigned_ssid,
-                    strict: new_load_strict,
-                    tid: v.tid as u8,
-                };
-                pure::recency_touch(&mut self.ssid_recency, assigned_ssid as usize);
+                    self.ssit[store_idx] = SsitEntry {
+                        valid: true,
+                        ssid: assigned_ssid,
+                        strict: old_store.strict,
+                        tid: v.tid as u8,
+                    };
+                    // Load write second -> if store_idx == load_idx, load-strict wins (DEV2-S10 Grill 9).
+                    self.ssit[load_idx] = SsitEntry {
+                        valid: true,
+                        ssid: assigned_ssid,
+                        strict: new_load_strict,
+                        tid: v.tid as u8,
+                    };
+                    pure::recency_touch(&mut self.ssid_recency, assigned_ssid as usize);
+                }
             }
         }
     }

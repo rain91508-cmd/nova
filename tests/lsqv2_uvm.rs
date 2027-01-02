@@ -6756,8 +6756,11 @@ fn census1_scenario_rob_head_c_so_wake() -> Coverage {
 fn census1_scenario_rar_raw_full_tick() -> Coverage {
     let mut env = CensusEnv::new();
     env.service(2);
-    env.sub.rar.borrow_mut().free_list.count = 5; // < 2*LoadPorts
-    env.sub.raw.borrow_mut().free_list.count = 3; // prealloc window shut
+    for b in 0..4 {
+        env.sub.rar.borrow_mut().bank_free_lists[b].count = 0;
+        env.sub.raw.borrow_mut().bank_free_lists[b].count = 0;
+        env.sub.raw.borrow_mut().bank_free_lists[b].reg_count = 0;
+    }
     env.service(4);
     let st = env.sub.lrq.borrow().last_status;
     assert!(
@@ -6768,8 +6771,11 @@ fn census1_scenario_rar_raw_full_tick() -> Coverage {
         st.raw_full,
         "LRQ status tick raw_full=false with RAW free_count=3 (RAW 1.4)"
     );
-    env.sub.rar.borrow_mut().free_list.count = 24;
-    env.sub.raw.borrow_mut().free_list.count = 12;
+    for b in 0..4 {
+        env.sub.rar.borrow_mut().bank_free_lists[b].count = 6;
+        env.sub.raw.borrow_mut().bank_free_lists[b].count = 3;
+        env.sub.raw.borrow_mut().bank_free_lists[b].reg_count = 3;
+    }
     env.service(4);
     let st = env.sub.lrq.borrow().last_status;
     assert!(!st.rar_full, "rar_full stuck true after RAR space reopened");
@@ -6878,10 +6884,11 @@ fn census1_scenario_rar_stale_target_free() -> Coverage {
             lq_idx: 5,
             released: false,
             is_nc_or_device: false,
+            ..nova::cl::lsq_v2::rar::RAR_ENTRY_EMPTY
         };
-        rar.free_list.allocated =
-            nova::cl::lsq_v2::lq_support::pure::mask_set(rar.free_list.allocated, 3);
-        rar.free_list.count = 23;
+        rar.bank_free_lists[0].allocated =
+            nova::cl::lsq_v2::lq_support::pure::mask_set(rar.bank_free_lists[0].allocated, 3);
+        rar.bank_free_lists[0].count = 5;
     }
     env.service(6);
     assert!(
@@ -9315,6 +9322,7 @@ mod dev2 {
             load_sre_id: 10,
             load_pc: 0x8000_3028,
             store_vsq_id: 0,
+            ..nova::cl::lsq_v2::raw::RAW_NUKE_OUT_EMPTY
         };
         env.service(3);
         assert_eq!(
@@ -13211,5 +13219,268 @@ mod dev2 {
         })]);
         sim.tick_parts(&mut [(id_fd, &mut || { fd = rd_fd.call(0); })]);
         assert!(!fd.valid, "cancel covering fault owner must clear state_fault_detail");
+    }
+
+
+    #[test]
+    fn dev3_s3_uvm_rar_raw_banked_scoreboard_and_disposition() {
+        use nova::cl::lsq_v2::config::{LOAD_PORTS, P0_SLOTS};
+        use nova::cl::lsq_v2::lq_support::ENTRY_MASK_EMPTY;
+        use nova::cl::lsq_v2::rar::{
+            LoadQueueRarCL, RarAllocAndQueryReq, RarDispositionItem, RarDispositionReq,
+            RarFrontierTick, RarQueryItem, RarResp, RAR_ALLOC_NONE, RAR_DISPOSITION_ITEM_EMPTY,
+            RAR_QUERY_ITEM_EMPTY,
+        };
+        use nova::cl::lsq_v2::raw::{
+            LoadQueueRawCL, RawDispositionItem, RawDispositionReq, RawFrontierTick, RawP3Output,
+            RawRegItem, RawRegisterReq, RawResp, RawSquashReq, RawStoreSlot, RawStoreWritebackReq,
+            RAW_ALLOC_NONE, RAW_CHAN_STA, RAW_DISPOSITION_ITEM_EMPTY, RAW_REG_ITEM_EMPTY,
+            RAW_STORE_SLOT_EMPTY,
+        };
+        use ratchet::{bind, cl_component, cl_impl, Caller, Sim};
+
+        #[cl_component]
+        struct P3Capture {
+            #[state(default = 0)]
+            sta_pulses: usize,
+            #[state(default = 0)]
+            nukes: usize,
+            #[state(default = 0)]
+            last_nuke_rob: u32,
+            #[state(default = 0)]
+            last_boundary_rob: u32,
+            #[pending]
+            p: ratchet::PendingBatch<RawP3Output<1>, 4>,
+        }
+        #[cl_impl]
+        impl P3Capture {
+            #[callee]
+            pub fn recv(&mut self, v: RawP3Output<1>) {
+                self.p.push(v);
+            }
+            #[commit]
+            pub fn commit(&mut self) {
+                for p in self.p.drain() {
+                    if p.settle_sta_pulse {
+                        self.sta_pulses += 1;
+                    }
+                    if p.nuke[0].valid {
+                        self.nukes += 1;
+                        self.last_nuke_rob = p.nuke[0].load_rob_idx;
+                        self.last_boundary_rob = p.nuke[0].boundary_rob_idx;
+                    }
+                }
+            }
+        }
+
+        // A. RAW banked disposition_wait + Grill 8 (revoke does NOT annul P1/P2) + same-cycle squash P2 annul
+        //    + producer vector restart boundary.
+        let mut sim = Sim::new();
+        let raw = sim.add(LoadQueueRawCL::<56, 1>::construct_with_disposition(7, 7));
+        let cap = sim.add(P3Capture::cl_new());
+        bind(&mut raw.borrow_mut().out_p3, &cap, P3Capture::recv_ref());
+
+        let mut reg: Caller<RawRegisterReq<1>, ()> = Caller::unbound();
+        let mut wb: Caller<RawStoreWritebackReq, ()> = Caller::unbound();
+        let mut disp: Caller<RawDispositionReq, ()> = Caller::unbound();
+        let mut sq: Caller<RawSquashReq, ()> = Caller::unbound();
+        let mut ft: Caller<RawFrontierTick<1>, ()> = Caller::unbound();
+        let mut rh: Caller<[u32; 1], ()> = Caller::unbound();
+        let mut resp: Caller<usize, RawResp> = Caller::unbound();
+
+        bind(&mut reg, &raw, LoadQueueRawCL::<56, 1>::register_ref());
+        bind(&mut wb, &raw, LoadQueueRawCL::<56, 1>::store_addr_writeback_ref());
+        bind(&mut disp, &raw, LoadQueueRawCL::<56, 1>::disposition_return_ref());
+        bind(&mut sq, &raw, LoadQueueRawCL::<56, 1>::squash_cancel_ref());
+        bind(&mut ft, &raw, LoadQueueRawCL::<56, 1>::update_frontier_ref());
+        bind(&mut rh, &raw, LoadQueueRawCL::<56, 1>::set_rob_head_ref());
+        bind(&mut resp, &raw, LoadQueueRawCL::<56, 1>::read_resp_ref());
+
+        let id_reg = sim.declare_external(&reg);
+        let id_wb = sim.declare_external(&wb);
+        let id_disp = sim.declare_external(&disp);
+        let id_sq = sim.declare_external(&sq);
+        let id_ft = sim.declare_external(&ft);
+        let id_rh = sim.declare_external(&rh);
+        let id_resp = sim.declare_external(&resp);
+        sim.elaborate().expect("elaborate RAW UVM");
+
+        let pa = 0x5000_0040u64;
+        let mut r0 = [RAW_REG_ITEM_EMPTY; LOAD_PORTS];
+        r0[0] = RawRegItem {
+            valid: true, tid: 0, slot: 0, lq_idx: 4, lrq_idx: 1, sq_snap: 8,
+            rob_idx: 20, uop_idx: 3, sre_id: 20, pc: 0x2000, paddr: pa, byte_present: 0xFF,
+            ..RAW_REG_ITEM_EMPTY
+        };
+        let mut s0 = [RAW_STORE_SLOT_EMPTY; P0_SLOTS];
+        s0[0] = RawStoreSlot { valid: true, tid: 0, vsq_id: 4, paddr: pa, byte_present: 0x01, channel: RAW_CHAN_STA };
+        sim.tick_parts(&mut [
+            (id_rh, &mut || rh.call([15])),
+            (id_reg, &mut || reg.call(RawRegisterReq { len: 1, reqs: r0, visibility_frontier: [1] })),
+            (id_wb, &mut || wb.call(RawStoreWritebackReq { len: 1, stores: s0 })),
+        ]);
+        let mut aid = RAW_ALLOC_NONE;
+        sim.tick_parts(&mut [(id_resp, &mut || {
+            let rr = resp.call(0);
+            assert!(rr.valid && !rr.nacked);
+            aid = rr.alloc_id;
+        })]);
+        // Revoke while s0 is in P1->P2 (Grill 8: revoke must NOT annul in-pipe nuke!).
+        let mut di = [RAW_DISPOSITION_ITEM_EMPTY; LOAD_PORTS];
+        di[0] = RawDispositionItem { tid: 0, entry_id: aid as usize, is_revoke: true };
+        sim.tick_parts(&mut [(id_disp, &mut || disp.call(RawDispositionReq { len: 1, items: di }))]);
+        for _ in 0..4 { sim.tick(); }
+        assert_eq!(cap.borrow().sta_pulses, 1);
+        assert_eq!(cap.borrow().nukes, 1, "Grill 8: revoke must not annul pre-selected P1/P2 nuke");
+        assert_eq!(cap.borrow().last_nuke_rob, 20);
+        assert_eq!(cap.borrow().last_boundary_rob, 17, "vector restart boundary = 20 - 3 = 17");
+
+        // Same-cycle squash P2 annulment: register + match, then squash before P3 -> 0 new nukes, pulse still fires!
+        sim.tick_parts(&mut [
+            (id_reg, &mut || reg.call(RawRegisterReq { len: 1, reqs: r0, visibility_frontier: [1] })),
+            (id_wb, &mut || wb.call(RawStoreWritebackReq { len: 1, stores: s0 })),
+        ]);
+        sim.tick();
+        sim.tick_parts(&mut [(id_sq, &mut || sq.call(RawSquashReq { tid: 0, boundary_rob_idx: 20, include_inst: true }))]);
+        sim.tick_parts(&mut [(id_ft, &mut || ft.call(RawFrontierTick { visibility_frontier: [10] }))]);
+        for _ in 0..4 { sim.tick(); }
+        assert_eq!(cap.borrow().sta_pulses, 2, "annulled member must still emit settle_sta_pulse");
+        assert_eq!(cap.borrow().nukes, 1, "covering squash must annul P2 nuke");
+
+        // B. RAR banked full-bank Nack while other banks remain free (LSQ-24/56).
+        let mut sim2 = Sim::new();
+        let rar = sim2.add(LoadQueueRarCL::<24, 1>::construct(7, 7, true));
+        let mut aq: Caller<RarAllocAndQueryReq<1>, ()> = Caller::unbound();
+        let mut rresp: Caller<usize, RarResp> = Caller::unbound();
+        let mut rfb: Caller<usize, bool> = Caller::unbound();
+        let mut rdisp: Caller<RarDispositionReq, ()> = Caller::unbound();
+        let mut rft: Caller<RarFrontierTick<1>, ()> = Caller::unbound();
+        bind(&mut aq, &rar, LoadQueueRarCL::<24, 1>::alloc_and_query_ref());
+        bind(&mut rresp, &rar, LoadQueueRarCL::<24, 1>::read_resp_ref());
+        bind(&mut rfb, &rar, LoadQueueRarCL::<24, 1>::rar_bank_full_ref());
+        bind(&mut rdisp, &rar, LoadQueueRarCL::<24, 1>::disposition_return_ref());
+        bind(&mut rft, &rar, LoadQueueRarCL::<24, 1>::update_frontier_ref());
+        let id_aq = sim2.declare_external(&aq);
+        let id_rr = sim2.declare_external(&rresp);
+        let id_rfb = sim2.declare_external(&rfb);
+        let _ = (sim2.declare_external(&rdisp), sim2.declare_external(&rft));
+        sim2.elaborate().expect("elaborate RAR bank-full UVM");
+
+        let pa_b0 = 0x6000_0040u64;
+        let b0 = (nova::cl::lsq_v2::lq_support::pure::gen_partial_paddr_rar(pa_b0) as usize) & 3;
+        // Fill all 6 slots of bank b0 (2 per cycle * 3 cycles).
+        for c in 0..3u32 {
+            let mut reqs = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
+            for s in 0..2 {
+                reqs[s] = RarQueryItem {
+                    valid: true, tid: 0, slot: s, lq_idx: 2 + c * 2 + s as u32,
+                    rob_idx: 10 + c * 2 + s as u32, paddr: pa_b0, ..RAR_QUERY_ITEM_EMPTY
+                };
+            }
+            sim2.tick_parts(&mut [(id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 2, reqs, ld_wb_ptr: [1] }))]);
+        }
+        let mut is_full = false;
+        let mut other_full = true;
+        sim2.tick_parts(&mut [(id_rfb, &mut || {
+            is_full = rfb.call(b0);
+            other_full = rfb.call((b0 + 1) & 3);
+        })]);
+        assert!(is_full && !other_full, "bank b0 full while bank (b0+1) still free");
+
+        // 7th alloc to bank b0 must Nack (alloc_id == RAR_ALLOC_NONE, nacked == true).
+        let mut reqs = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
+        reqs[0] = RarQueryItem { valid: true, tid: 0, slot: 0, lq_idx: 20, rob_idx: 30, paddr: pa_b0, ..RAR_QUERY_ITEM_EMPTY };
+        sim2.tick_parts(&mut [(id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 1, reqs, ld_wb_ptr: [1] }))]);
+        let mut rr = RarResp::default();
+        sim2.tick_parts(&mut [(id_rr, &mut || rr = rresp.call(0))]);
+        assert!(rr.valid && rr.nacked && rr.alloc_id == RAR_ALLOC_NONE);
+        let _ = (ENTRY_MASK_EMPTY, RAR_DISPOSITION_ITEM_EMPTY, RarDispositionItem::default());
+    }
+
+    #[test]
+    fn dev3_s3_uvm_storeset_banked_denial_and_sweep_exemption() {
+        use nova::cl::lsq_v2::store_set::{
+            MdpWakeupReq, SsAllocItem, SsAllocStoreReq, SsCheckBundleReq, SsCheckBundleResp,
+            SsCheckReq, SsViolationReq, StoreSetV2CL, SS_ALLOC_ITEM_EMPTY, SS_BUNDLE_MAX,
+        };
+        use ratchet::{bind, cl_component, cl_impl, Caller, Sim};
+
+        #[cl_component]
+        struct WkSink {
+            #[state(default = 0)]
+            cnt: usize,
+            #[pending]
+            p: ratchet::PendingBatch<MdpWakeupReq, 4>,
+        }
+        #[cl_impl]
+        impl WkSink {
+            #[callee]
+            pub fn recv(&mut self, r: MdpWakeupReq) {
+                self.p.push(r);
+            }
+            #[commit]
+            pub fn commit(&mut self) {
+                for _ in self.p.drain() {
+                    self.cnt += 1;
+                }
+            }
+        }
+
+        let mut sim = Sim::new();
+        let ss = sim.add(StoreSetV2CL::<32, 1>::construct_with_enable(true, false, 3, 100));
+        let sink = sim.add(WkSink::cl_new());
+        bind(&mut ss.borrow_mut().out_mdp_wakeup, &sink, WkSink::recv_ref());
+
+        let mut chk_b: Caller<SsCheckBundleReq, SsCheckBundleResp> = Caller::unbound();
+        let mut alloc: Caller<SsAllocStoreReq, ()> = Caller::unbound();
+        let mut viol: Caller<SsViolationReq, ()> = Caller::unbound();
+        bind(&mut chk_b, &ss, StoreSetV2CL::<32, 1>::check_inst_bundle_ref());
+        bind(&mut alloc, &ss, StoreSetV2CL::<32, 1>::alloc_store_ref());
+        bind(&mut viol, &ss, StoreSetV2CL::<32, 1>::violation_ref());
+
+        let id_b = sim.declare_external(&chk_b);
+        let id_a = sim.declare_external(&alloc);
+        let id_v = sim.declare_external(&viol);
+        sim.elaborate().expect("elaborate StoreSet UVM");
+
+        // 1. 5 distinct PCs hashing to the SAME SSIT bank (bank 0) -> 4 granted, 1 denied (miss, no stall).
+        let mut same_bank_pcs = [0u64; 5];
+        let mut found = 0usize;
+        let mut cand = 0x8000_0000u64;
+        while found < 5 {
+            let h = nova::cl::lsq_v2::store_set::pure::xor_fold_hash(cand, 0, 1);
+            if (h & 3) == 0 {
+                same_bank_pcs[found] = cand;
+                found += 1;
+            }
+            cand += 4;
+        }
+        let mut b_items = [SsCheckReq::default(); SS_BUNDLE_MAX];
+        for i in 0..5 {
+            b_items[i] = SsCheckReq { tid: 0, pc: same_bank_pcs[i] };
+        }
+        let mut br = SsCheckBundleResp::default();
+        sim.tick_parts(&mut [(id_b, &mut || br = chk_b.call(SsCheckBundleReq { len: 5, items: b_items }))]);
+        assert_eq!(br.ssit_denied_count, 1, "5th distinct same-bank SSIT lookup must be denied");
+
+        // 2. Live LFST entry exempts its SSIT row from chunked threshold clear!
+        let st_pc = same_bank_pcs[0];
+        let ld_pc = same_bank_pcs[1];
+        let mut items = [SS_ALLOC_ITEM_EMPTY; 4];
+        items[0] = SsAllocItem { tid: 0, pc: st_pc, vsq_id: 1, rob_idx: 1, is_vector_uop: false };
+        sim.tick_parts(&mut [(id_a, &mut || alloc.call(SsAllocStoreReq { tid: 0, len: 1, items }))]);
+        sim.tick_parts(&mut [(id_v, &mut || viol.call(SsViolationReq { tid: 0, store_vsq_id: 1, load_pc: ld_pc }))]);
+        // Dispatch another instance of st_pc -> populates LFST for its SSID (clear_counter=2).
+        items[0] = SsAllocItem { tid: 0, pc: st_pc, vsq_id: 2, rob_idx: 2, is_vector_uop: false };
+        sim.tick_parts(&mut [(id_a, &mut || alloc.call(SsAllocStoreReq { tid: 0, len: 1, items }))]);
+        // 3rd store triggers threshold sweep (clear_threshold=3).
+        items[0] = SsAllocItem { tid: 0, pc: same_bank_pcs[2], vsq_id: 3, rob_idx: 3, is_vector_uop: false };
+        sim.tick_parts(&mut [(id_a, &mut || alloc.call(SsAllocStoreReq { tid: 0, len: 1, items }))]);
+        for _ in 0..72 { sim.tick(); }
+        // ld_pc's SSIT row must SURVIVE because its SSID has a live LFST slot!
+        let mut q1 = [SsCheckReq::default(); SS_BUNDLE_MAX];
+        q1[0] = SsCheckReq { tid: 0, pc: ld_pc };
+        sim.tick_parts(&mut [(id_b, &mut || br = chk_b.call(SsCheckBundleReq { len: 1, items: q1 }))]);
+        assert!(br.resps[0].ssit_hit && br.resps[0].lfst_valid, "live LFST must exempt SSIT row from chunked sweep");
     }
 }

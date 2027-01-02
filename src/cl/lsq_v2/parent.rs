@@ -5184,7 +5184,6 @@ if self.ext_dtlb_req.rdy()
                         sta_raw_slots[sta_raw_cnt] = RawStoreSlot {
                             valid: true,
                             tid: st.tid,
-                            rob_idx: st.rob_idx,
                             vsq_id: st.vsq_id,
                             paddr: st.line_paddr,
                             byte_present: if st.cbo_class != crate::cl::types::CBO_NONE
@@ -5372,7 +5371,6 @@ if self.ext_dtlb_req.rdy()
                 sta_raw_slots[merged_cnt] = RawStoreSlot {
                     valid: true,
                     tid: def.tid,
-                    rob_idx: 0,
                     vsq_id: def.vsq_id,
                     paddr: def.line_paddr,
                     byte_present: def.byte_present,

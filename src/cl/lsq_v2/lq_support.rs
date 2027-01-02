@@ -360,6 +360,175 @@ pub mod pure {
         drained_mask
     }
 
+    // ---- Banked FreeList helpers (LSQ-56, DEV3-S3: arbitrary bank_depth <= CAP) ----
+
+    pub fn fl_ensure_init_depth<const CAP: usize>(s: &mut FreeListState<CAP>, depth: usize) {
+        assert!(depth > 0 && depth <= CAP && depth <= 128, "BankFreeList: invalid depth");
+        if s.boot {
+            let mut i = 0;
+            while i < depth {
+                s.list[i] = i;
+                i += 1;
+            }
+            s.head = 0;
+            s.tail = depth as u64;
+            s.count = depth;
+            s.reg_count = depth;
+            s.free_mask = ENTRY_MASK_EMPTY;
+            s.allocated = ENTRY_MASK_EMPTY;
+            s.boot = false;
+        }
+    }
+
+    pub fn fl_free_count_depth<const CAP: usize>(s: &FreeListState<CAP>, depth: usize) -> usize {
+        if s.boot {
+            depth
+        } else {
+            s.count
+        }
+    }
+
+    pub fn fl_can_allocate_depth<const CAP: usize>(
+        s: &FreeListState<CAP>,
+        depth: usize,
+        offset: usize,
+        prior_confirmed: usize,
+        pre_alloc: bool,
+        alloc_width: usize,
+    ) -> bool {
+        let _ = alloc_width;
+        let base = if s.boot {
+            depth
+        } else if pre_alloc {
+            s.reg_count
+        } else {
+            s.count
+        };
+        let avail = base.saturating_sub(prior_confirmed);
+        offset < avail
+    }
+
+    pub fn fl_allocate_slot_depth<const CAP: usize>(
+        s: &FreeListState<CAP>,
+        depth: usize,
+        offset: usize,
+        prior_confirmed: usize,
+    ) -> usize {
+        if s.boot {
+            let idx = offset.wrapping_add(prior_confirmed);
+            assert!(idx < depth, "BankFreeList: allocate_slot out of range");
+            return idx;
+        }
+        let pos = s.head.wrapping_add((offset.wrapping_add(prior_confirmed)) as u64);
+        assert!(pos < s.tail, "BankFreeList: allocate_slot underflow");
+        s.list[(pos as usize) % depth]
+    }
+
+    pub fn fl_commit_step_depth<const CAP: usize>(
+        s: &mut FreeListState<CAP>,
+        depth: usize,
+        do_alloc_count: usize,
+        incoming_free: EntryMask,
+        alloc_width: usize,
+    ) -> EntryMask {
+        fl_ensure_init_depth(s, depth);
+        s.reg_count = s.count;
+
+        assert!(
+            do_alloc_count <= alloc_width,
+            "BankFreeList: do_allocate count exceeds alloc_width"
+        );
+        assert!(
+            s.head.wrapping_add(do_alloc_count as u64) <= s.tail,
+            "BankFreeList: allocation underflow"
+        );
+        let mut newborn = ENTRY_MASK_EMPTY;
+        let mut a = 0;
+        while a < do_alloc_count {
+            let slot = s.list[(s.head.wrapping_add(a as u64) as usize) % depth];
+            assert!(
+                !mask_get(s.allocated, slot),
+                "BankFreeList FL-1: double allocation of live slot"
+            );
+            s.allocated = mask_set(s.allocated, slot);
+            newborn = mask_set(newborn, slot);
+            a += 1;
+        }
+        s.head = s.head.wrapping_add(do_alloc_count as u64);
+        s.count = s.count.wrapping_sub(do_alloc_count);
+
+        let mut drained = 0usize;
+        let mut drained_mask = ENTRY_MASK_EMPTY;
+        let mut idx = 0usize;
+        while idx < depth && drained < FREE_WIDTH {
+            if mask_get(s.free_mask, idx) {
+                let tail_pos = (s.tail as usize) % depth;
+                s.list[tail_pos] = idx;
+                s.tail = s.tail.wrapping_add(1);
+                s.count = s.count.wrapping_add(1);
+                s.free_mask = mask_clear(s.free_mask, idx);
+                drained_mask = mask_set(drained_mask, idx);
+                drained += 1;
+            }
+            idx += 1;
+        }
+
+        if !mask_is_empty(incoming_free) {
+            let mut b = 0usize;
+            while b < depth {
+                if mask_get(incoming_free, b) {
+                    assert!(
+                        !mask_get(newborn, b),
+                        "BankFreeList FL-1: cannot free newborn slot in same cycle"
+                    );
+                    assert!(
+                        !mask_get(s.free_mask, b),
+                        "BankFreeList FL-1: duplicate free while pending"
+                    );
+                    assert!(
+                        mask_get(s.allocated, b),
+                        "BankFreeList FL-1: free of already-free entry"
+                    );
+                    s.allocated = mask_clear(s.allocated, b);
+                    s.free_mask = mask_set(s.free_mask, b);
+                }
+                b += 1;
+            }
+        }
+        drained_mask
+    }
+
+    /// 8-bit chunk summary of a 64-bit line `byte_present` bitmap (RAW §0, LSQ-63).
+    pub fn chunk_summary_8(byte_present: u64) -> u8 {
+        let mut out = 0u8;
+        let mut c = 0u32;
+        while c < 8 {
+            if (byte_present.wrapping_shr(c * 8) & 0xFF) != 0 {
+                out |= 1u8.wrapping_shl(c);
+            }
+            c += 1;
+        }
+        out
+    }
+
+    /// Producer-computed inclusive restart boundary for multi-uop vector loads (LSQ-98, ADR-0014):
+    /// `max_age(rob_head, rob_idx - uop_idx)` in `rob_id_w` ring space.
+    pub fn compute_vec_restart_boundary(
+        rob_head: u32,
+        rob_idx: u32,
+        uop_idx: u8,
+        rob_id_w: u32,
+    ) -> u32 {
+        let mask = 1u32.wrapping_shl(rob_id_w).wrapping_sub(1);
+        let base = rob_idx.wrapping_sub(uop_idx as u32) & mask;
+        let head = rob_head & mask;
+        if crate::cl::lsq_v2::types::pure::is_before(base, head, rob_id_w) {
+            head
+        } else {
+            base
+        }
+    }
+
     // ---- CAM match helpers (LQSupport §3.3) ----
 
     /// Kind 1 (`violation_match`, RAW): compare `key[23:2]` (line number) only.

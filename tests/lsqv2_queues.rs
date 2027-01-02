@@ -440,7 +440,6 @@ fn raw_p0_bypass_delay2_intra_uop_guard_and_settle_pulses() {
     s0[0] = RawStoreSlot {
         valid: true,
         tid: 0,
-        rob_idx: 9,
         vsq_id: 3,
         paddr: pa,
         byte_present: 0x01,
@@ -464,7 +463,6 @@ fn raw_p0_bypass_delay2_intra_uop_guard_and_settle_pulses() {
     s1[0] = RawStoreSlot {
         valid: true,
         tid: 0,
-        rob_idx: 8,
         vsq_id: 2,
         paddr: pa,
         byte_present: 0x02,
@@ -764,4 +762,266 @@ fn lrq_partial_accept_echo_hold_wakes_diversion_and_breaker() {
 
     // Silence unused imports for future cause/wakeup extensions.
     let _ = (C_MA, C_DM, C_KILLED, id_mw, id_sq, SS_ADDR_READY_ITEM_EMPTY, SsAddrReadyItem { tid: 0, vsq_id: 0 });
+}
+
+
+// ============================================================================
+// DEV3-S3: Banked RAR, Banked RAW (query_queue + settle_group) & Banked StoreSet
+// ============================================================================
+
+#[test]
+fn dev3_s3_rar_3way_same_bank_denial_longest_waiting_disposition_and_vec_boundary() {
+    use nova::cl::lsq_v2::rar::{
+        RarDispositionItem, RarDispositionReq, RAR_DISPOSITION_ITEM_EMPTY,
+    };
+    let mut sim = Sim::new();
+    let rar = sim.add(LoadQueueRarCL::<24, 1>::construct_with_disposition(7, 7, true));
+
+    let mut aq: Caller<RarAllocAndQueryReq<1>, ()> = Caller::unbound();
+    let mut rel: Caller<u64, ()> = Caller::unbound();
+    let mut disp: Caller<RarDispositionReq, ()> = Caller::unbound();
+    let mut ft: Caller<RarFrontierTick<1>, ()> = Caller::unbound();
+    let mut rhead: Caller<[u32; 1], ()> = Caller::unbound();
+    let mut resp: Caller<usize, RarResp> = Caller::unbound();
+    let mut fc_bank: Caller<usize, usize> = Caller::unbound();
+
+    bind(&mut aq, &rar, LoadQueueRarCL::<24, 1>::alloc_and_query_ref());
+    bind(&mut rel, &rar, LoadQueueRarCL::<24, 1>::release_ref());
+    bind(&mut disp, &rar, LoadQueueRarCL::<24, 1>::disposition_return_ref());
+    bind(&mut ft, &rar, LoadQueueRarCL::<24, 1>::update_frontier_ref());
+    bind(&mut rhead, &rar, LoadQueueRarCL::<24, 1>::set_rob_head_ref());
+    bind(&mut resp, &rar, LoadQueueRarCL::<24, 1>::read_resp_ref());
+    bind(&mut fc_bank, &rar, LoadQueueRarCL::<24, 1>::free_count_bank_ref());
+
+    let id_aq = sim.declare_external(&aq);
+    let id_rel = sim.declare_external(&rel);
+    let id_disp = sim.declare_external(&disp);
+    let id_ft = sim.declare_external(&ft);
+    let id_rh = sim.declare_external(&rhead);
+    let id_resp = sim.declare_external(&resp);
+    let id_fc = sim.declare_external(&fc_bank);
+    sim.elaborate().expect("elaborate RAR DEV3-S3");
+
+    let pa_same = 0x0000_0000_3000_0040u64;
+    let hash = nova::cl::lsq_v2::lq_support::pure::gen_partial_paddr_rar(pa_same);
+    let bank = (hash as usize) & 3;
+
+    // Cycle 0: Set rob_head = 10 and present 3 cacheable queries to the SAME bank -> 2 granted, slot 2 denied!
+    let mut reqs = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
+    for s in 0..3 {
+        reqs[s] = RarQueryItem {
+            valid: true, tid: 0, slot: s, lq_idx: 5 + s as u32, rob_idx: 15 + s as u32,
+            uop_idx: s as u8, paddr: pa_same, is_nc_or_device: false, ..RAR_QUERY_ITEM_EMPTY
+        };
+    }
+    sim.tick_parts(&mut [
+        (id_rh, &mut || rhead.call([10])),
+        (id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 3, reqs, ld_wb_ptr: [1] })),
+    ]);
+
+    let mut r0 = RarResp::default();
+    let mut r1 = RarResp::default();
+    let mut r2 = RarResp::default();
+    // Cycle 1: Re-present all 3 lanes to the same bank -> slot 2 (waiting_age=1) MUST win over slot 1 (age=0)!
+    sim.tick_parts(&mut [
+        (id_resp, &mut || {
+            r0 = resp.call(0);
+            r1 = resp.call(1);
+            r2 = resp.call(2);
+        }),
+        (id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 3, reqs, ld_wb_ptr: [1] })),
+    ]);
+    assert!(r0.valid && !r0.denied && r0.alloc_id != RAR_ALLOC_NONE);
+    assert!(r1.valid && !r1.denied && r1.alloc_id != RAR_ALLOC_NONE);
+    assert!(r2.valid && r2.denied && r2.alloc_id == RAR_ALLOC_NONE, "3rd same-bank lane must be denied");
+
+    sim.tick_parts(&mut [(id_resp, &mut || {
+        r0 = resp.call(0);
+        r1 = resp.call(1);
+        r2 = resp.call(2);
+    })]);
+    assert!(r2.valid && !r2.denied, "longest-waiting slot 2 must win next cycle");
+    assert!(r1.denied || r0.denied, "one fresh lane must yield to longest-waiting slot 2");
+
+    // Verify awaiting_disposition holds physical FreeList slot even after deq_not_block!
+    let alloc0 = r0.alloc_id as usize;
+    let mut fc_before = 0usize;
+    sim.tick_parts(&mut [
+        (id_fc, &mut || fc_before = fc_bank.call(bank)),
+        (id_ft, &mut || ft.call(RarFrontierTick { ld_wb_ptr: [20], stale_mask: ENTRY_MASK_EMPTY })),
+    ]);
+    sim.tick();
+    let mut fc_held = 0usize;
+    sim.tick_parts(&mut [(id_fc, &mut || fc_held = fc_bank.call(bank))]);
+    assert_eq!(fc_held, fc_before, "awaiting_disposition must hold physical slot past deq_not_block");
+
+    // Send disposition_return(is_revoke=false) for alloc0 -> now drains into FreeList next cycle!
+    let mut ditems = [RAR_DISPOSITION_ITEM_EMPTY; LOAD_PORTS];
+    ditems[0] = RarDispositionItem { tid: 0, entry_id: alloc0, is_revoke: false };
+    sim.tick_parts(&mut [(id_disp, &mut || disp.call(RarDispositionReq { len: 1, items: ditems }))]);
+    sim.tick();
+    let mut fc_after = 0usize;
+    sim.tick_parts(&mut [(id_fc, &mut || fc_after = fc_bank.call(bank))]);
+    assert_eq!(fc_after, fc_before + 1, "disposition_done must release logically dead slot");
+
+    // Verify producer-computed vector restart boundary on RAR violation (LSQ-98):
+    // Release pa_same, allocate younger (lq=30), then query older vector uop (lq=25, rob=14, uop_idx=6 -> base=8, clipped to rob_head=10!).
+    sim.tick_parts(&mut [(id_rel, &mut || rel.call(pa_same))]);
+    let mut q_y = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
+    q_y[0] = RarQueryItem { valid: true, tid: 0, slot: 0, lq_idx: 30, rob_idx: 18, uop_idx: 0, paddr: pa_same, ..RAR_QUERY_ITEM_EMPTY };
+    sim.tick_parts(&mut [(id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 1, reqs: q_y, ld_wb_ptr: [20] }))]);
+    let mut q_o = [RAR_QUERY_ITEM_EMPTY; LOAD_PORTS];
+    q_o[0] = RarQueryItem { valid: true, tid: 0, slot: 0, lq_idx: 25, rob_idx: 14, uop_idx: 6, paddr: pa_same, ..RAR_QUERY_ITEM_EMPTY };
+    sim.tick_parts(&mut [(id_aq, &mut || aq.call(RarAllocAndQueryReq { len: 1, reqs: q_o, ld_wb_ptr: [20] }))]);
+    let mut rv = RarResp::default();
+    sim.tick_parts(&mut [(id_resp, &mut || rv = resp.call(0))]);
+    assert!(rv.violation);
+    assert_eq!(rv.culprit_rob_idx, 14);
+    assert_eq!(rv.boundary_rob_idx, 10, "max_age(rob_head=10, 14 - 6 = 8) must clip to 10");
+}
+
+#[test]
+fn dev3_s3_raw_banked_settle_group_zero_head_and_8wide_p3_burst() {
+    let mut sim = Sim::new();
+    let raw = sim.add(LoadQueueRawCL::<56, 1>::construct(7, 7));
+    let sink = sim.add(RawSinkCL::cl_new());
+    bind(&mut raw.borrow_mut().out_p3, &sink, RawSinkCL::recv_ref());
+
+    let mut wb: Caller<RawStoreWritebackReq, ()> = Caller::unbound();
+    let mut acc: Caller<(), u8> = Caller::unbound();
+    bind(&mut wb, &raw, LoadQueueRawCL::<56, 1>::store_addr_writeback_ref());
+    bind(&mut acc, &raw, LoadQueueRawCL::<56, 1>::wb_accept_mask_ref());
+
+    let id_wb = sim.declare_external(&wb);
+    let id_acc = sim.declare_external(&acc);
+    sim.elaborate().expect("elaborate RAW DEV3-S3");
+
+    // Push 10 consecutive STA cycles (crossing RAW_SETTLE_GROUP_DEPTH = 8 -> tests cycle-8 zero-head replacement!).
+    // Each cycle sends 4 stores across 4 distinct banks (4*2=8 wide P3 bursts when 2 cycles overlap).
+    for cyc in 0..10u32 {
+        let mut stores = [RAW_STORE_SLOT_EMPTY; P0_SLOTS];
+        for k in 0..P0_SLOTS {
+            stores[k] = RawStoreSlot {
+                valid: true,
+                tid: 0,
+                vsq_id: cyc * 4 + k as u32 + 1,
+                paddr: 0x4000_0000 + ((k as u64) << 6), // distinct banks 0, 1, 2, 3
+                byte_present: 0x00FF_0000,
+                channel: RAW_CHAN_STA,
+            };
+        }
+        sim.tick_parts(&mut [(id_wb, &mut || wb.call(RawStoreWritebackReq { len: P0_SLOTS, stores }))]);
+        let mut m = 0u8;
+        sim.tick_parts(&mut [(id_acc, &mut || m = acc.call(()))]);
+        assert_eq!(m, 0x0F, "all 4 slots across 4 banks must accept without bubble on cycle {cyc}");
+    }
+    for _ in 0..6 {
+        sim.tick();
+    }
+    let sta_pulses: usize = (0..sink.borrow().cnt)
+        .filter(|&i| sink.borrow().log[i].settle_sta_pulse)
+        .count();
+    assert_eq!(sta_pulses, 10, "every one of the 10 STA settle groups must emit exactly 1 pulse");
+}
+
+#[test]
+fn dev3_s3_storeset_banked_coalesce_chunked_sweep_and_grills_9_10() {
+    use nova::cl::lsq_v2::store_set::{
+        MdpWakeupReq, SsAllocItem, SsAllocStoreReq, SsCheckBundleReq, SsCheckBundleResp,
+        SsCheckReq, SsCheckResp, SsViolationReq, StoreSetV2CL,
+        SS_ALLOC_ITEM_EMPTY, SS_BUNDLE_MAX,
+    };
+
+    #[cl_component]
+    struct SsSink {
+        #[state(default = 0)]
+        cnt: usize,
+        #[pending]
+        p: PendingBatch<MdpWakeupReq, 4>,
+    }
+    #[cl_impl]
+    impl SsSink {
+        #[callee]
+        pub fn recv(&mut self, r: MdpWakeupReq) {
+            self.p.push(r);
+        }
+        #[commit]
+        pub fn commit(&mut self) {
+            for _ in self.p.drain() {
+                self.cnt += 1;
+            }
+        }
+    }
+
+    // 1. StoreSetEnable = false returns miss and skips training.
+    {
+        let mut sim = Sim::new();
+        let ss = sim.add(StoreSetV2CL::<32, 1>::construct_with_enable(false, false, 4, 4));
+        let sink = sim.add(SsSink::cl_new());
+        bind(&mut ss.borrow_mut().out_mdp_wakeup, &sink, SsSink::recv_ref());
+        let mut chk: Caller<SsCheckReq, SsCheckResp> = Caller::unbound();
+        bind(&mut chk, &ss, StoreSetV2CL::<32, 1>::check_inst_ref());
+        let id_chk = sim.declare_external(&chk);
+        sim.elaborate().expect("elaborate disabled SS");
+        let mut r = SsCheckResp::default();
+        sim.tick_parts(&mut [(id_chk, &mut || r = chk.call(SsCheckReq { tid: 0, pc: 0x1000 }))]);
+        assert!(!r.ssit_hit);
+    }
+
+    // 2. Adjacent 7-pair coalescing + chunked threshold/strict sweep (priority 0: threshold > strict).
+    let mut sim = Sim::new();
+    let ss = sim.add(StoreSetV2CL::<32, 1>::construct_with_enable(true, false, 2, 2));
+    let sink = sim.add(SsSink::cl_new());
+    bind(&mut ss.borrow_mut().out_mdp_wakeup, &sink, SsSink::recv_ref());
+
+    let mut chk_b: Caller<SsCheckBundleReq, SsCheckBundleResp> = Caller::unbound();
+    let mut alloc: Caller<SsAllocStoreReq, ()> = Caller::unbound();
+    let mut viol: Caller<SsViolationReq, ()> = Caller::unbound();
+    bind(&mut chk_b, &ss, StoreSetV2CL::<32, 1>::check_inst_bundle_ref());
+    bind(&mut alloc, &ss, StoreSetV2CL::<32, 1>::alloc_store_ref());
+    bind(&mut viol, &ss, StoreSetV2CL::<32, 1>::violation_ref());
+
+    let id_b = sim.declare_external(&chk_b);
+    let id_a = sim.declare_external(&alloc);
+    let id_v = sim.declare_external(&viol);
+    sim.elaborate().expect("elaborate banked SS");
+
+    // Same-index load-strict priority mux (Grill 9): store_pc == load_pc.
+    let pc = 0x8000_0040u64;
+    let mut items = [SS_ALLOC_ITEM_EMPTY; 4];
+    items[0] = SsAllocItem { tid: 0, pc, vsq_id: 1, rob_idx: 1, is_vector_uop: false };
+    sim.tick_parts(&mut [(id_a, &mut || alloc.call(SsAllocStoreReq { tid: 0, len: 1, items }))]);
+    // Train twice on same PC -> 2nd violation sets strict=true via load-strict priority!
+    sim.tick_parts(&mut [(id_v, &mut || viol.call(SsViolationReq { tid: 0, store_vsq_id: 1, load_pc: pc }))]);
+    sim.tick_parts(&mut [(id_v, &mut || viol.call(SsViolationReq { tid: 0, store_vsq_id: 1, load_pc: pc }))]);
+
+    // Bundle of 8 adjacent identical PCs -> 7 coalesced pairs, 0 bank denials!
+    let mut b_items = [SsCheckReq::default(); SS_BUNDLE_MAX];
+    for i in 0..SS_BUNDLE_MAX {
+        b_items[i] = SsCheckReq { tid: 0, pc };
+    }
+    let mut bresp = SsCheckBundleResp::default();
+    sim.tick_parts(&mut [(id_b, &mut || bresp = chk_b.call(SsCheckBundleReq { len: SS_BUNDLE_MAX, items: b_items }))]);
+    assert_eq!(bresp.coalesced_count, 7, "7 adjacent identical ssit_idx pairs must coalesce");
+    assert_eq!(bresp.ssit_denied_count, 0);
+    assert!(bresp.resps[0].ssit_hit && bresp.resps[0].strict);
+
+    // Trigger both clear_threshold=2 and strict_reset_period=2 -> threshold sweep starts first (priority 0)!
+    items[0] = SsAllocItem { tid: 0, pc: 0x8000_0100, vsq_id: 2, rob_idx: 2, is_vector_uop: false };
+    sim.tick_parts(&mut [(id_a, &mut || alloc.call(SsAllocStoreReq { tid: 0, len: 1, items }))]);
+    sim.tick(); // alloc commits, sets pending_threshold & pending_strict
+    sim.tick(); // sweep engine starts SWEEP_THRESHOLD (priority 0)
+    assert_eq!(ss.borrow().state_sweep.active_kind, nova::cl::lsq_v2::store_set::SWEEP_THRESHOLD);
+    // Run 4 (LFST snapshot) + 64 (SSIT clear) + 2 = 70 cycles -> threshold sweep finishes, strict sweep starts!
+    for _ in 0..70 {
+        sim.tick();
+    }
+    assert_eq!(ss.borrow().state_sweep.active_kind, nova::cl::lsq_v2::store_set::SWEEP_STRICT);
+    for _ in 0..66 {
+        sim.tick();
+    }
+    assert_eq!(ss.borrow().state_sweep.active_kind, nova::cl::lsq_v2::store_set::SWEEP_IDLE);
+    // Row should now be cleared (unexempted by LFST).
+    sim.tick_parts(&mut [(id_b, &mut || bresp = chk_b.call(SsCheckBundleReq { len: 1, items: b_items }))]);
+    assert!(!bresp.resps[0].ssit_hit, "chunked threshold sweep must clear unexempted SSIT row");
 }
