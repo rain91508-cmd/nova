@@ -3505,6 +3505,8 @@ fn vec_load_exec_req(
     ev.vl = vl;
     ev.vma_mask = 0xFFFF;
     ev.old_vd = [0xAA; 16];
+    ev.idx_beat_idx = 0;
+    ev.idx_beat_last = true;
     ev
 }
 
@@ -8399,7 +8401,7 @@ mod dev2 {
                 vsq_pos: 0,
                 mask: 0xFFFF,
                 sta_done: true,
-                reuse_elem_set: [0; 16],
+                reuse_elem_mask: 0,
                 reuse_valid: false,
             })
         })]);
@@ -14194,5 +14196,86 @@ mod dev2 {
         assert!(mb.borrow().instr_fault_state[r_yng.fs_idx as usize].detail_missing,
             "older fault must evict younger detail and set detail_missing=true");
         let _ = (MB_COMP_RECORD_EMPTY, core::mem::size_of::<MbCompRecord>());
+    }
+
+
+    #[test]
+    fn dev3_s9_uvm_2t_8field_vsoxseg_vstd_credits_and_speculative_fence_squash() {
+        use nova::cl::lsq_v2::load_unit::{OrdPaPair, ORD_PA_PAIR_EMPTY};
+        use nova::cl::lsq_v2::store_unit::{
+            OrdStoreClaimReq, OrdStoreFenceReq, StoreOrdFenceState, StoreSquashReq, StoreUnitCL,
+        };
+        use ratchet::{bind, Caller, Sim};
+
+        let mut sim = Sim::new();
+        let su = sim.add_named("su_s9_uvm", StoreUnitCL::<2>::construct_default(7));
+        let mut fence_c: Caller<OrdStoreFenceReq, bool> = Caller::unbound();
+        let mut claim_c: Caller<OrdStoreClaimReq, ()> = Caller::unbound();
+        let mut done_c: Caller<usize, ()> = Caller::unbound();
+        let mut sq_c: Caller<StoreSquashReq, ()> = Caller::unbound();
+        let mut frd_c: Caller<usize, StoreOrdFenceState> = Caller::unbound();
+        let mut crd_c: Caller<(), usize> = Caller::unbound();
+
+        bind(&mut fence_c, &su, StoreUnitCL::<2>::set_ord_store_fence_ref());
+        bind(&mut claim_c, &su, StoreUnitCL::<2>::claim_ord_store_seq_ref());
+        bind(&mut done_c, &su, StoreUnitCL::<2>::complete_ord_store_drain_ref());
+        bind(&mut sq_c, &su, StoreUnitCL::<2>::squash_ref());
+        bind(&mut frd_c, &su, StoreUnitCL::<2>::read_ord_store_fence_ref());
+        bind(&mut crd_c, &su, StoreUnitCL::<2>::read_vstd_credits_ref());
+
+        let id_fn = sim.declare_external(&fence_c);
+        let id_cl = sim.declare_external(&claim_c);
+        let id_dn = sim.declare_external(&done_c);
+        let id_sq = sim.declare_external(&sq_c);
+        let id_fr = sim.declare_external(&frd_c);
+        let id_cr = sim.declare_external(&crd_c);
+        sim.elaborate().expect("elaborate DEV3-S9 UVM");
+
+        // 1. Thread 0 dispatches 8-field vsoxseg (nf=7 -> reserves 8 vstd_credits without seizing physical vstd slots).
+        let mut ok0 = false;
+        sim.tick_parts(&mut [(id_fn, &mut || ok0 = fence_c.call(OrdStoreFenceReq {
+            tid: 0, base_vsq_id: 2, last_vsq_id: 9, rob_idx: 40, vstd_credit_need: 8,
+        }))]);
+        assert!(ok0);
+
+        // Thread 1 tries to reserve 1 more credit while 8-field vsoxseg holds all 8 -> rejected cleanly!
+        let mut ok1 = true;
+        let mut cred = 99usize;
+        sim.tick_parts(&mut [
+            (id_fn, &mut || ok1 = fence_c.call(OrdStoreFenceReq {
+                tid: 1, base_vsq_id: 1, last_vsq_id: 1, rob_idx: 5, vstd_credit_need: 1,
+            })),
+            (id_cr, &mut || cred = crd_c.call(())),
+        ]);
+        assert!(!ok1 && cred == 0, "8-field vsoxseg must reserve all 8 vstd_credits");
+
+        // 2. Speculative covering squash on tid 0 clears state_ord_store_fence[0] and restores all 8 vstd_credits!
+        sim.tick_parts(&mut [(id_sq, &mut || sq_c.call(StoreSquashReq {
+            tid: 0, boundary_rob_idx: 35, include_inst: true, vsq_snap_pos: 0,
+        }))]);
+        let mut f0 = StoreOrdFenceState::default();
+        sim.tick_parts(&mut [
+            (id_fr, &mut || f0 = frd_c.call(0)),
+            (id_cr, &mut || cred = crd_c.call(())),
+        ]);
+        assert!(!f0.valid && cred == 8, "covering squash must clear speculative ord store fence and restore vstd_credits");
+
+        // 3. Thread 1 claims core-wide ROB-head state_ord_store_seq, drains, and completes cleanly!
+        sim.tick_parts(&mut [(id_fn, &mut || ok1 = fence_c.call(OrdStoreFenceReq {
+            tid: 1, base_vsq_id: 3, last_vsq_id: 6, rob_idx: 12, vstd_credit_need: 4,
+        }))]);
+        assert!(ok1);
+        let mut pairs = [ORD_PA_PAIR_EMPTY; 16];
+        pairs[0] = OrdPaPair { valid: true, cross_page: false, offset: 0, ppn0: 0x2000, mt0: 0, ppn1: 0, mt1: 0 };
+        sim.tick_parts(&mut [(id_cl, &mut || claim_c.call(OrdStoreClaimReq {
+            tid: 1, rob_idx: 12, base_vsq_id: 3, last_vsq_id: 6, nf: 3, vl: 2, vstart: 0,
+            active_mask: 0x3, pa_pairs: pairs,
+        }))]);
+        sim.tick();
+        assert!(su.borrow().ord_store_active[1] && su.borrow().state_ord_store_seq.draining);
+
+        sim.tick_parts(&mut [(id_dn, &mut || done_c.call(1))]);
+        sim.tick_parts(&mut [(id_cr, &mut || cred = crd_c.call(()))]);
+        assert!(!su.borrow().ord_store_active[1] && !su.borrow().state_ord_store_fence[1].valid && cred == 8);
     }
 }

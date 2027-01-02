@@ -1641,7 +1641,7 @@ pub struct LsqV2ParentCL<
     #[caller]
     pub c_su_vstd: Caller<
         (usize, u32, u8, u64),
-        (bool, [u8; VLENB], u16, u16, bool, [u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM]),
+        (bool, [u8; VLENB], u16, u16, bool, u16),
     >,
     #[caller]
     pub c_su_fault_latch: Caller<(usize, u64), (bool, u16, FaultInfo)>,
@@ -3630,11 +3630,11 @@ impl<
                 free_sq,
                 // bc count form (Parent §3.4): canWB stores
                 // with live PSQ entries, or sbuffer non-empty.
-                has_stores_to_wb: pf.stores_to_wb > 0 || !sbuf_empty,
+                has_stores_to_wb: pf.stores_to_wb > 0 || pf.ord_bypass_draining || !sbuf_empty,
             };
             bc.free_lq_entries[ft_i] = self.state_free_lq[ft_i];
             bc.free_sq_entries[ft_i] = free_sq;
-            bc.iew_has_stores_to_wb[ft_i] = pf.stores_to_wb > 0 || !sbuf_empty;
+            bc.iew_has_stores_to_wb[ft_i] = pf.stores_to_wb > 0 || pf.ord_bypass_draining || !sbuf_empty;
             ft_i = ft_i.wrapping_add(1);
         }
         self.published_next.set(pub_next);
@@ -4734,7 +4734,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: std.vsq_pos,
                             mask: 0,
                             sta_done: true,
-                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_elem_mask: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
@@ -4788,7 +4788,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: std.vsq_pos,
                             mask: chain_bits,
                             sta_done: true,
-                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_elem_mask: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }
@@ -5275,7 +5275,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
-                            reuse_elem_set: wr.reuse_elem_set,
+                            reuse_elem_mask: wr.reuse_elem_mask,
                             reuse_valid: true,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     } else if has_vstd && (delivered_mask & cflow_bit) == 0 {
@@ -5311,7 +5311,7 @@ if self.ext_dtlb_req.rdy()
                             vsq_pos: st.vsq_pos,
                             mask: cflow_bit,
                             sta_done: false,
-                            reuse_elem_set: [0u8; crate::cl::lsq_v2::config::MAX_FLOW_NUM],
+                            reuse_elem_mask: 0,
                             reuse_valid: false,
                         }).is_some(), "DEV2-S3 exactly-once: c_su_vstd_delivered refused a payload (callee capacity below producer rate)");
                     }

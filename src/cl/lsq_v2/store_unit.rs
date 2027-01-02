@@ -7,7 +7,7 @@ use crate::cl::lsq_v2::config::{
     VLENB, VSTORE_ADDR_PORTS,
 };
 use crate::cl::lsq_v2::types::{DtlbTranslateReq, DtlbTranslateResult, DTLB_TRANSLATE_REQ_EMPTY, DTLB_TRANSLATE_RESULT_EMPTY};
-use crate::cl::lsq_v2::load_unit::{
+use crate::cl::lsq_v2::load_unit::{OrdPaPair, ORD_PA_PAIR_EMPTY, 
     self, CoalescePlan, COALESCE_PLAN_EMPTY,
 };
 use crate::cl::lsq_v2::psq::{SC_STATE_FAILED, SC_STATE_SUCCEEDED};
@@ -110,6 +110,9 @@ pub struct VecExecStoreReq {
     pub priv_mode: u8,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    /// LSQ-15 indexed operand beat index (3-bit) & last-beat marker (chunk-major uopIdx = chunk*(nf+1)+field).
+    pub idx_beat_idx: u8,
+    pub idx_beat_last: bool,
 }
 
 pub const VEC_EXEC_STORE_EMPTY: VecExecStoreReq = VecExecStoreReq {
@@ -138,6 +141,8 @@ pub const VEC_EXEC_STORE_EMPTY: VecExecStoreReq = VecExecStoreReq {
     priv_mode: 3,
     cluster_id: 0,
     iq_local_id: 0,
+    idx_beat_idx: 0,
+    idx_beat_last: true,
 };
 
 /// Scalar or vector `execute_store_data` payload (StoreUnit §1.1).
@@ -293,7 +298,7 @@ pub struct VstdRecord {
     /// call (section 3.1a): the reused entry buffer holds
     /// parked bytes and takes no element-set write, so the
     /// set lives here for the routing loop.
-    pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    pub reuse_elem_mask: u16,
     pub reuse_valid: bool,
     /// Delivery complete: record retired, masks retained
     /// as the once-per-cflow tombstone so a re-STD of the
@@ -316,7 +321,7 @@ pub struct VstdDeliveredReq {
     pub sta_done: bool,
     /// Park-reuse element set carried on the reuse mark
     /// (section 3.1a); latched into the record when set.
-    pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    pub reuse_elem_mask: u16,
     pub reuse_valid: bool,
 }
 
@@ -332,7 +337,7 @@ pub const VSTD_RECORD_EMPTY: VstdRecord = VstdRecord {
     delivered_mask: 0,
     expected_mask: 0,
     sta_done: false,
-    reuse_elem_set: [0; MAX_FLOW_NUM],
+    reuse_elem_mask: 0,
     reuse_valid: false,
     retired: false,
 };
@@ -551,6 +556,81 @@ pub mod pure {
 
 /// StoreUnitCL: STA (`STA_LANES = 3`) + STD (`STORE_DATA_PORTS = 2`) + folded VStd
 /// + per-thread `state_rsv[tid]` + AMO RMW computation.
+// ---- DEV3-S9: Ordered Store Fence, Dispatch vstd_credits & Core-Wide ROB-Head Sequencer ----
+
+/// Per-thread 19-bit dispatch-latched ordered store barrier (`StoreUnit.state_ord_store_fence[tid]`, LSQ-89/94).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct StoreOrdFenceState {
+    pub valid: bool,
+    pub base_vsq_id: u32,
+    pub last_vsq_id: u32,
+    pub rob_idx: u32,
+}
+
+pub const STORE_ORD_FENCE_EMPTY: StoreOrdFenceState = StoreOrdFenceState {
+    valid: false,
+    base_vsq_id: 0,
+    last_vsq_id: 0,
+    rob_idx: 0,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdStoreFenceReq {
+    pub tid: usize,
+    pub base_vsq_id: u32,
+    pub last_vsq_id: u32,
+    pub rob_idx: u32,
+    /// Number of `vstd_credits` reserved at dispatch (`nf + 1`, LSQ-94) without seizing physical `vstd` slots.
+    pub vstd_credit_need: u8,
+}
+
+/// Core-wide ROB-head ordered store sequencer (`StoreUnit.state_ord_store_seq`, 16x94b PA pair, LSQ-78/83/89).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdStoreSeqState {
+    pub valid: bool,
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub base_vsq_id: u32,
+    pub last_vsq_id: u32,
+    pub nf: u8,
+    pub cur_elem: u16,
+    pub cur_field: u8,
+    pub vl: u16,
+    pub vstart: u16,
+    pub pa_pairs: [OrdPaPair; MAX_FLOW_NUM],
+    pub draining: bool,
+    pub drained: bool,
+}
+
+pub const ORD_STORE_SEQ_EMPTY: OrdStoreSeqState = OrdStoreSeqState {
+    valid: false,
+    tid: 0,
+    rob_idx: 0,
+    base_vsq_id: 0,
+    last_vsq_id: 0,
+    nf: 0,
+    cur_elem: 0,
+    cur_field: 0,
+    vl: 0,
+    vstart: 0,
+    pa_pairs: [ORD_PA_PAIR_EMPTY; MAX_FLOW_NUM],
+    draining: false,
+    drained: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdStoreClaimReq {
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub base_vsq_id: u32,
+    pub last_vsq_id: u32,
+    pub nf: u8,
+    pub vl: u16,
+    pub vstart: u16,
+    pub active_mask: u16,
+    pub pa_pairs: [OrdPaPair; MAX_FLOW_NUM],
+}
+
 #[cl_component]
 pub struct StoreUnitCL<const NT: usize = 1> {
     #[state(default = [STA_PASS_LATCH_EMPTY; STA_LANES])]
@@ -602,6 +682,18 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     #[state(default = [RESERVATION_EMPTY; NT])]
     pub state_rsv: [ReservationState; NT],
 
+    // DEV3-S9: 19b dispatch-latched ordered store fence, dispatch vstd_credits, core-wide ROB-head sequencer.
+    #[state(default = [STORE_ORD_FENCE_EMPTY; NT])]
+    pub state_ord_store_fence: [StoreOrdFenceState; NT],
+    #[state(default = VSTD_CAP)]
+    pub vstd_credits: usize,
+    #[state(default = [0; NT])]
+    pub ord_vstd_reserved: [u8; NT],
+    #[state(default = ORD_STORE_SEQ_EMPTY)]
+    pub state_ord_store_seq: OrdStoreSeqState,
+    #[state(default = [false; NT])]
+    pub ord_store_active: [bool; NT],
+
     // Last computed AMO RMW output (consumed by Parent to issue resolution write_data).
     #[state(default = false)]
     pub amo_res_valid: bool,
@@ -645,6 +737,12 @@ pub struct StoreUnitCL<const NT: usize = 1> {
     pending_tlb_res: PendingBatch<DtlbTranslateResult, DTLB_PORTS>,
     #[pending]
     pending_vstd_delivered: PendingBatch<VstdDeliveredReq, 4>,
+    #[pending]
+    pending_ord_fence: PendingBatch<OrdStoreFenceReq, 2>,
+    #[pending]
+    pending_ord_claim: Pending<OrdStoreClaimReq>,
+    #[pending]
+    pending_ord_drain_done: PendingBatch<usize, 2>,
 
     pub rob_id_w: u32,
     pub rsv_set_exp: u32,
@@ -819,7 +917,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
     pub fn read_vstd_for_uop(
         &self,
         key: (usize, u32, u8, u64),
-    ) -> (bool, [u8; VLENB], u16, u16, bool, [u8; MAX_FLOW_NUM]) {
+    ) -> (bool, [u8; VLENB], u16, u16, bool, u16) {
         let (tid, vsq_id, uop_idx, vsq_pos) = key;
         let mut i = 0usize;
         while i < VSTD_CAP {
@@ -836,12 +934,12 @@ impl<const NT: usize> StoreUnitCL<NT> {
                     r.delivered_mask,
                     r.expected_mask,
                     r.sta_done,
-                    r.reuse_elem_set,
+                    r.reuse_elem_mask,
                 );
             }
             i = i.wrapping_add(1);
         }
-        (false, [0u8; VLENB], 0, 0, false, [0; MAX_FLOW_NUM])
+        (false, [0u8; VLENB], 0, 0, false, 0)
     }
 
     /// Smallest-element fault latch read (section 3.2 #4).
@@ -869,6 +967,47 @@ impl<const NT: usize> StoreUnitCL<NT> {
         self.pending_vstd_delivered.push(req);
     }
 
+    /// Dispatch-latch `state_ord_store_fence[tid]` and reserve `nf + 1` `vstd_credits` without seizing physical `vstd` slots (LSQ-89/94).
+    #[callee]
+    pub fn set_ord_store_fence(&mut self, req: OrdStoreFenceReq) -> bool {
+        assert!(req.tid < NT, "StoreUnit::set_ord_store_fence tid OOB");
+        if (req.vstd_credit_need as usize) > self.vstd_credits {
+            return false;
+        }
+        self.pending_ord_fence.push(req);
+        true
+    }
+
+    /// Core-wide ROB-head claim for `state_ord_store_seq`; vacuous chunks (`vl=0`, all masked, or below `vstart`) clear the fence cleanly!
+    #[callee]
+    pub fn claim_ord_store_seq(&mut self, req: OrdStoreClaimReq) {
+        assert!(req.tid < NT, "StoreUnit::claim_ord_store_seq tid OOB");
+        self.pending_ord_claim.set(req);
+    }
+
+    /// Clear `state_ord_store_fence[tid]`, `ord_store_active[tid]`, and return reserved `vstd_credits` on `ord_drained`.
+    #[callee]
+    pub fn complete_ord_store_drain(&mut self, tid: usize) {
+        assert!(tid < NT, "StoreUnit::complete_ord_store_drain tid OOB");
+        self.pending_ord_drain_done.push(tid);
+    }
+
+    #[callee]
+    pub fn read_ord_store_fence(&self, tid: usize) -> StoreOrdFenceState {
+        assert!(tid < NT, "StoreUnit::read_ord_store_fence tid OOB");
+        self.state_ord_store_fence[tid]
+    }
+
+    #[callee]
+    pub fn read_ord_store_seq(&self) -> OrdStoreSeqState {
+        self.state_ord_store_seq
+    }
+
+    #[callee]
+    pub fn read_vstd_credits(&self) -> usize {
+        self.vstd_credits
+    }
+
     #[commit]
     pub fn commit_state(&mut self) {
         self.zero_part_fired = false;
@@ -888,8 +1027,89 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 };
             }
         }
+        // ---- DEV3-S9: dispatch fence latch, vstd_credits, ROB-head sequencer, and ord_drained clear ----
+        for of in self.pending_ord_fence.drain() {
+            if of.tid < NT {
+                let need = of.vstd_credit_need as usize;
+                if need <= self.vstd_credits {
+                    self.vstd_credits -= need;
+                    self.ord_vstd_reserved[of.tid] =
+                        self.ord_vstd_reserved[of.tid].wrapping_add(of.vstd_credit_need);
+                    self.state_ord_store_fence[of.tid] = StoreOrdFenceState {
+                        valid: true,
+                        base_vsq_id: of.base_vsq_id,
+                        last_vsq_id: of.last_vsq_id,
+                        rob_idx: of.rob_idx,
+                    };
+                }
+            }
+        }
+        if let Some(oc) = self.pending_ord_claim.try_consume() {
+            if oc.tid < NT {
+                let vacuous = oc.vl == 0 || oc.vstart >= oc.vl || oc.active_mask == 0;
+                if vacuous {
+                    // Empty vsoxseg (vl=0, all masked, or below vstart) clears fence & releases vstd_credits cleanly!
+                    self.state_ord_store_fence[oc.tid] = STORE_ORD_FENCE_EMPTY;
+                    self.ord_store_active[oc.tid] = false;
+                    let rel = self.ord_vstd_reserved[oc.tid] as usize;
+                    self.ord_vstd_reserved[oc.tid] = 0;
+                    self.vstd_credits = self.vstd_credits.saturating_add(rel).min(VSTD_CAP);
+                } else if !self.state_ord_store_seq.valid {
+                    self.ord_store_active[oc.tid] = true;
+                    self.state_ord_store_seq = OrdStoreSeqState {
+                        valid: true,
+                        tid: oc.tid,
+                        rob_idx: oc.rob_idx,
+                        base_vsq_id: oc.base_vsq_id,
+                        last_vsq_id: oc.last_vsq_id,
+                        nf: oc.nf,
+                        cur_elem: oc.vstart,
+                        cur_field: 0,
+                        vl: oc.vl,
+                        vstart: oc.vstart,
+                        pa_pairs: oc.pa_pairs,
+                        draining: true,
+                        drained: false,
+                    };
+                }
+            }
+        }
+        for dtid in self.pending_ord_drain_done.drain() {
+            if dtid < NT {
+                self.state_ord_store_fence[dtid] = STORE_ORD_FENCE_EMPTY;
+                self.ord_store_active[dtid] = false;
+                let rel = self.ord_vstd_reserved[dtid] as usize;
+                self.ord_vstd_reserved[dtid] = 0;
+                self.vstd_credits = self.vstd_credits.saturating_add(rel).min(VSTD_CAP);
+                if self.state_ord_store_seq.valid && self.state_ord_store_seq.tid == dtid {
+                    self.state_ord_store_seq.draining = false;
+                    self.state_ord_store_seq.drained = true;
+                    self.state_ord_store_seq.valid = false;
+                }
+            }
+        }
+
         let sq_opt = self.pending_squash.try_consume();
         if let Some(sq) = sq_opt {
+            // Covering squash clears speculative state_ord_store_fence[tid] and returns reserved vstd_credits!
+            let f = self.state_ord_store_fence[sq.tid];
+            if f.valid {
+                let fk = if sq.include_inst {
+                    types::pure::is_not_before(f.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                } else {
+                    types::pure::is_after(f.rob_idx, sq.boundary_rob_idx, self.rob_id_w)
+                };
+                if fk {
+                    self.state_ord_store_fence[sq.tid] = STORE_ORD_FENCE_EMPTY;
+                    self.ord_store_active[sq.tid] = false;
+                    let rel = self.ord_vstd_reserved[sq.tid] as usize;
+                    self.ord_vstd_reserved[sq.tid] = 0;
+                    self.vstd_credits = self.vstd_credits.saturating_add(rel).min(VSTD_CAP);
+                    if self.state_ord_store_seq.valid && self.state_ord_store_seq.tid == sq.tid {
+                        self.state_ord_store_seq = ORD_STORE_SEQ_EMPTY;
+                    }
+                }
+            }
             let cur = self.state_rsv[sq.tid];
             if cur.valid {
                 let killed = if sq.include_inst {
@@ -1025,7 +1245,7 @@ impl<const NT: usize> StoreUnitCL<NT> {
                 {
                     self.vstd[vi].delivered_mask |= dm.mask;
                     if dm.reuse_valid {
-                        self.vstd[vi].reuse_elem_set = dm.reuse_elem_set;
+                        self.vstd[vi].reuse_elem_mask = dm.reuse_elem_mask;
                         self.vstd[vi].reuse_valid = true;
                     }
                     if dm.sta_done {
@@ -1616,10 +1836,10 @@ impl<const NT: usize> StoreUnitCL<NT> {
                         0
                     },
                     sta_done: same_occupancy && old.sta_done,
-                    reuse_elem_set: if same_occupancy {
-                        old.reuse_elem_set
+                    reuse_elem_mask: if same_occupancy {
+                        old.reuse_elem_mask
                     } else {
-                        [0; MAX_FLOW_NUM]
+                        0
                     },
                     reuse_valid: same_occupancy && old.reuse_valid,
                     retired: same_occupancy && old.retired,

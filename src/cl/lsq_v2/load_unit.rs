@@ -194,6 +194,9 @@ pub struct VecExecLoadReq {
     pub ss_dep_live: bool,
     pub cluster_id: usize,
     pub iq_local_id: usize,
+    /// LSQ-15 indexed operand beat index (3-bit) & last-beat marker (chunk-major uopIdx = chunk*(nf+1)+field).
+    pub idx_beat_idx: u8,
+    pub idx_beat_last: bool,
 }
 
 pub const VEC_EXEC_LOAD_EMPTY: VecExecLoadReq = VecExecLoadReq {
@@ -233,6 +236,8 @@ pub const VEC_EXEC_LOAD_EMPTY: VecExecLoadReq = VecExecLoadReq {
     ss_dep_live: true,
     cluster_id: 0,
     iq_local_id: 0,
+    idx_beat_idx: 0,
+    idx_beat_last: true,
 };
 
 /// Registered ordering-gate frontier snapshot pushed by
@@ -1387,6 +1392,123 @@ pub struct LoadRedirectFilter<const NT: usize = 1> {
 }
 
 /// LoadUnitCL: `LOAD_PORTS` (3) shared pipelines + Vector-LDU s0a coalesce stage.
+// ---- DEV3-S9: Ordered Indexed Segment Load Sequencer & Chunk-Boundary vstart Restart ----
+
+/// 94-bit logical PA pair for ordered indexed segment accesses (`{offset[12], ppn0[38], mt0[3], ppn1[38], mt1[3]}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdPaPair {
+    pub valid: bool,
+    pub cross_page: bool,
+    pub offset: u16,
+    pub ppn0: u64,
+    pub mt0: u8,
+    pub ppn1: u64,
+    pub mt1: u8,
+}
+
+pub const ORD_PA_PAIR_EMPTY: OrdPaPair = OrdPaPair {
+    valid: false,
+    cross_page: false,
+    offset: 0,
+    ppn0: 0,
+    mt0: 0,
+    ppn1: 0,
+    mt1: 0,
+};
+
+pub const DEV_PHASE_IDLE: u8 = 0;
+pub const DEV_PHASE_PREVAL: u8 = 1;
+pub const DEV_PHASE_ELEM_COMMITTED: u8 = 2;
+
+/// Per-thread ordered load sequencer (`LoadUnit.state_ord_seq[tid]`, LSQ-51/53/65/71/77/82/88).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct LoadOrdSeqState {
+    pub valid: bool,
+    /// `retry_mode = 1` when claimed via `vec_retry_ordered[tid]` (owner `fs_idx`-bound, element-unit cflows).
+    pub retry_mode: bool,
+    pub fs_idx: u32,
+    pub rob_idx: u32,
+    pub chunk_idx: u8,
+    pub nf: u8,
+    pub cur_elem: u16,
+    pub cur_field: u8,
+    pub vl_eff: u16,
+    pub vstart: u16,
+    pub fof: bool,
+    /// When `< u16::MAX`, FOF truncated in an earlier chunk -> lifts later-chunk hold for vacuous settlement!
+    pub fof_trunc_vl_new: u16,
+    /// 2-bit device phase: `IDLE (0) | PREVAL (1) | ELEM_COMMITTED (2)`.
+    pub dev_phase: u8,
+    /// 1-bit sticky per chunk: cleared SOLELY at accepted final-field retirement or repaired sync trap at `vstart = e`.
+    pub chunk_dev_committed: bool,
+    pub pa_pair: OrdPaPair,
+    pub issued_dev_reads: u16,
+    pub preval_faulted: bool,
+    pub fault_elem: u16,
+    pub fault_field: u8,
+    pub fault_info: FaultInfo,
+    pub vacuous_suffix_settled: bool,
+}
+
+pub const LOAD_ORD_SEQ_EMPTY: LoadOrdSeqState = LoadOrdSeqState {
+    valid: false,
+    retry_mode: false,
+    fs_idx: u32::MAX,
+    rob_idx: 0,
+    chunk_idx: 0,
+    nf: 0,
+    cur_elem: 0,
+    cur_field: 0,
+    vl_eff: 0,
+    vstart: 0,
+    fof: false,
+    fof_trunc_vl_new: u16::MAX,
+    dev_phase: DEV_PHASE_IDLE,
+    chunk_dev_committed: false,
+    pa_pair: ORD_PA_PAIR_EMPTY,
+    issued_dev_reads: 0,
+    preval_faulted: false,
+    fault_elem: u16::MAX,
+    fault_field: 0,
+    fault_info: FAULT_NONE,
+    vacuous_suffix_settled: false,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdLoadClaimReq {
+    pub tid: usize,
+    pub rob_idx: u32,
+    pub fs_idx: u32,
+    pub chunk_idx: u8,
+    pub nf: u8,
+    pub vl_eff: u16,
+    pub vstart: u16,
+    pub fof: bool,
+    pub retry_mode: bool,
+    pub fof_trunc_vl_new: u16,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdLoadStepReq {
+    pub tid: usize,
+    pub elem: u16,
+    pub field: u8,
+    pub pa_pair: OrdPaPair,
+    pub is_device: bool,
+    pub preval_fault: bool,
+    pub fault_info: FaultInfo,
+    pub all_fields_preval_ok: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct OrdLoadRetireTrapReq {
+    pub tid: usize,
+    pub is_final_field_retire: bool,
+    pub is_repaired_sync_trap: bool,
+    pub is_interrupt_or_tlbi: bool,
+    pub fof_trunc_vl_new: u16,
+}
+
 #[cl_component]
 pub struct LoadUnitCL<const NT: usize = 1> {
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
@@ -1431,6 +1553,11 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     /// Scalar WB bank grant override (default true = granted; tests/parent can hold s4_l).
     #[state(default = [true; LOAD_PORTS])]
     pub wb_bank_grant: [bool; LOAD_PORTS],
+    /// DEV3-S9 per-thread ordered load sequencer & retry-ordered flag.
+    #[state(default = [LOAD_ORD_SEQ_EMPTY; NT])]
+    pub state_ord_seq: [LoadOrdSeqState; NT],
+    #[state(default = [false; NT])]
+    pub vec_retry_ordered: [bool; NT],
     #[state(default = [LOAD_PASS_LATCH_EMPTY; LOAD_PORTS])]
     pub hold_park: [LoadPassLatch; LOAD_PORTS],
     #[state(default = [false; LOAD_PORTS])]
@@ -1570,6 +1697,12 @@ pub struct LoadUnitCL<const NT: usize = 1> {
     pending_s1_miss_inject: PendingBatch<S1MissNotice, LOAD_PORTS>,
     #[pending]
     pending_s4_commit_owner: PendingBatch<usize, LOAD_PORTS>,
+    #[pending]
+    pending_ord_claim: PendingBatch<OrdLoadClaimReq, 2>,
+    #[pending]
+    pending_ord_step: PendingBatch<OrdLoadStepReq, 2>,
+    #[pending]
+    pending_ord_retire_trap: PendingBatch<OrdLoadRetireTrapReq, 2>,
 
     pub rob_id_w: u32,
 }
@@ -1931,6 +2064,30 @@ impl<const NT: usize> LoadUnitCL<NT> {
     #[callee]
     pub fn read_mb_sched_hints(&self) -> LoadMbSchedHints {
         self.mb_sched_hints
+    }
+
+    #[callee]
+    pub fn claim_ord_load(&mut self, req: OrdLoadClaimReq) {
+        assert!(req.tid < NT, "LoadUnit::claim_ord_load tid OOB");
+        self.pending_ord_claim.push(req);
+    }
+
+    #[callee]
+    pub fn ord_load_step(&mut self, req: OrdLoadStepReq) {
+        assert!(req.tid < NT, "LoadUnit::ord_load_step tid OOB");
+        self.pending_ord_step.push(req);
+    }
+
+    #[callee]
+    pub fn ord_load_retire_or_trap(&mut self, req: OrdLoadRetireTrapReq) {
+        assert!(req.tid < NT, "LoadUnit::ord_load_retire_or_trap tid OOB");
+        self.pending_ord_retire_trap.push(req);
+    }
+
+    #[callee]
+    pub fn read_ord_seq(&self, tid: usize) -> LoadOrdSeqState {
+        assert!(tid < NT, "LoadUnit::read_ord_seq tid OOB");
+        self.state_ord_seq[tid]
     }
 
     #[callee]
@@ -2743,6 +2900,92 @@ impl<const NT: usize> LoadUnitCL<NT> {
             if co_lane < LOAD_PORTS && self.s4_l[co_lane].valid {
                 self.s4_l[co_lane].committed_owner = true;
                 self.s4_l[co_lane].pass.committed_owner = true;
+            }
+        }
+
+        // ---- DEV3-S9: Ordered Indexed Segment Load Sequencer & Chunk-Boundary vstart Restart ----
+        for oc in self.pending_ord_claim.drain() {
+            if oc.tid < NT {
+                let vacuous_fof_suffix = oc.fof
+                    && oc.fof_trunc_vl_new != u16::MAX
+                    && oc.vstart >= oc.fof_trunc_vl_new;
+                let vacuous_empty = oc.vl_eff == 0 || oc.vstart >= oc.vl_eff || vacuous_fof_suffix;
+                self.vec_retry_ordered[oc.tid] = oc.retry_mode;
+                self.state_ord_seq[oc.tid] = LoadOrdSeqState {
+                    valid: !vacuous_empty,
+                    retry_mode: oc.retry_mode,
+                    fs_idx: oc.fs_idx,
+                    rob_idx: oc.rob_idx,
+                    chunk_idx: oc.chunk_idx,
+                    nf: oc.nf,
+                    cur_elem: oc.vstart,
+                    cur_field: 0,
+                    vl_eff: if oc.fof_trunc_vl_new < oc.vl_eff {
+                        oc.fof_trunc_vl_new
+                    } else {
+                        oc.vl_eff
+                    },
+                    vstart: oc.vstart,
+                    fof: oc.fof,
+                    fof_trunc_vl_new: oc.fof_trunc_vl_new,
+                    dev_phase: if vacuous_empty { DEV_PHASE_IDLE } else { DEV_PHASE_PREVAL },
+                    chunk_dev_committed: false,
+                    pa_pair: ORD_PA_PAIR_EMPTY,
+                    issued_dev_reads: 0,
+                    preval_faulted: false,
+                    fault_elem: u16::MAX,
+                    fault_field: 0,
+                    fault_info: FAULT_NONE,
+                    vacuous_suffix_settled: vacuous_empty,
+                };
+            }
+        }
+
+        for os in self.pending_ord_step.drain() {
+            if os.tid < NT && self.state_ord_seq[os.tid].valid {
+                let mut seq = self.state_ord_seq[os.tid];
+                seq.cur_elem = os.elem;
+                seq.cur_field = os.field;
+                seq.pa_pair = os.pa_pair;
+                if os.preval_fault {
+                    // Pre-validation fault on any field (e.g. field 1) aborts before any device read is issued!
+                    seq.preval_faulted = true;
+                    seq.fault_elem = os.elem;
+                    seq.fault_field = os.field;
+                    seq.fault_info = os.fault_info;
+                    seq.dev_phase = DEV_PHASE_IDLE;
+                } else if os.is_device {
+                    if seq.dev_phase == DEV_PHASE_PREVAL && os.all_fields_preval_ok {
+                        // All fields validated -> enter ELEM_COMMITTED & set sticky chunk_dev_committed = 1!
+                        seq.dev_phase = DEV_PHASE_ELEM_COMMITTED;
+                        seq.chunk_dev_committed = true;
+                        seq.issued_dev_reads =
+                            seq.issued_dev_reads.wrapping_add((seq.nf as u16).wrapping_add(1));
+                    }
+                }
+                self.state_ord_seq[os.tid] = seq;
+            }
+        }
+
+        for ort in self.pending_ord_retire_trap.drain() {
+            if ort.tid < NT {
+                if ort.fof_trunc_vl_new != u16::MAX {
+                    self.state_ord_seq[ort.tid].fof_trunc_vl_new = ort.fof_trunc_vl_new;
+                    if ort.fof_trunc_vl_new < self.state_ord_seq[ort.tid].vl_eff {
+                        self.state_ord_seq[ort.tid].vl_eff = ort.fof_trunc_vl_new;
+                    }
+                }
+                if ort.is_final_field_retire || ort.is_repaired_sync_trap {
+                    // Cleared SOLELY on accepted final-field retirement or repaired sync trap at vstart = e!
+                    self.state_ord_seq[ort.tid].chunk_dev_committed = false;
+                    self.state_ord_seq[ort.tid].dev_phase = DEV_PHASE_IDLE;
+                    self.state_ord_seq[ort.tid].valid = false;
+                    if ort.is_final_field_retire {
+                        self.vec_retry_ordered[ort.tid] = false;
+                    }
+                } else if ort.is_interrupt_or_tlbi {
+                    // Interrupt or TLBI after last response before retirement MUST preserve chunk_dev_committed = 1!
+                }
             }
         }
 

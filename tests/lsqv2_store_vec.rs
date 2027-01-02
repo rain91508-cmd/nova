@@ -1804,3 +1804,178 @@ fn dev3_s8_mb_ondemand_fill_beat_merge_squash_clear_and_post_free_retry_fault() 
     sim.tick();
     assert_eq!(mb.borrow().staged_vrf_writes.len, 0, "owner squash must clear staged_vrf_writes");
 }
+
+
+// ============================================================================
+// DEV3-S9: Ordered Indexed Segments (Load & Store), Chunk-Boundary vstart
+//          Restart, Store Fence, vstd_credits, PSQ ord_bypass & reuse_elem_mask
+// ============================================================================
+
+#[test]
+fn dev3_s9_ordered_load_preval_device_fof_suffix_and_store_fence_ord_bypass() {
+    use nova::cl::lsq_v2::load_unit::{
+        LoadOrdSeqState, LoadUnitCL, OrdLoadClaimReq, OrdLoadRetireTrapReq, OrdLoadStepReq,
+        OrdPaPair, DEV_PHASE_ELEM_COMMITTED, DEV_PHASE_IDLE,
+    };
+    use nova::cl::lsq_v2::psq::{PhysicalStoreQueueCL, PsqFrontiers, PsqOrdBypassReq};
+    use nova::cl::lsq_v2::store_unit::{
+        OrdStoreClaimReq, OrdStoreFenceReq, OrdStoreSeqState, StoreOrdFenceState, StoreUnitCL,
+    };
+    use nova::cl::lsq_v2::types::MEM_TYPE_DEVICE_IO;
+    use nova::cl::types::{FaultInfo, FAULT_NONE};
+
+    let mut sim = Sim::new();
+    let lu = sim.add_named("lu_s9", LoadUnitCL::<2>::construct(7));
+    let su = sim.add_named("su_s9", StoreUnitCL::<2>::construct_default(7));
+    let psq = sim.add_named("psq_s9", PhysicalStoreQueueCL::<16, 24, 2>::construct(7));
+    let psq_sink = sim.add_named("psq_sink_s9", PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &psq_sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &psq_sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &psq_sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &psq_sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &psq_sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &psq_sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &psq_sink, PsqSinkCL::recv_resp_pending_ref());
+        bind(&mut psq_sink.borrow_mut().ack_c, &psq, PhysicalStoreQueueCL::<16, 24, 2>::drain_ack_ref());
+    }
+
+    let mut lu_claim: Caller<OrdLoadClaimReq, ()> = Caller::unbound();
+    let mut lu_step: Caller<OrdLoadStepReq, ()> = Caller::unbound();
+    let mut lu_rt: Caller<OrdLoadRetireTrapReq, ()> = Caller::unbound();
+    let mut lu_rd: Caller<usize, LoadOrdSeqState> = Caller::unbound();
+
+    let mut su_fence: Caller<OrdStoreFenceReq, bool> = Caller::unbound();
+    let mut su_claim: Caller<OrdStoreClaimReq, ()> = Caller::unbound();
+    let mut su_done: Caller<usize, ()> = Caller::unbound();
+    let mut su_frd: Caller<usize, StoreOrdFenceState> = Caller::unbound();
+    let mut su_srd: Caller<(), OrdStoreSeqState> = Caller::unbound();
+    let mut su_crd: Caller<(), usize> = Caller::unbound();
+
+    let mut psq_ob: Caller<PsqOrdBypassReq, bool> = Caller::unbound();
+    let mut psq_ack: Caller<usize, ()> = Caller::unbound();
+    let mut psq_fr: Caller<(usize, u64), PsqFrontiers> = Caller::unbound();
+
+    bind(&mut lu_claim, &lu, LoadUnitCL::<2>::claim_ord_load_ref());
+    bind(&mut lu_step, &lu, LoadUnitCL::<2>::ord_load_step_ref());
+    bind(&mut lu_rt, &lu, LoadUnitCL::<2>::ord_load_retire_or_trap_ref());
+    bind(&mut lu_rd, &lu, LoadUnitCL::<2>::read_ord_seq_ref());
+
+    bind(&mut su_fence, &su, StoreUnitCL::<2>::set_ord_store_fence_ref());
+    bind(&mut su_claim, &su, StoreUnitCL::<2>::claim_ord_store_seq_ref());
+    bind(&mut su_done, &su, StoreUnitCL::<2>::complete_ord_store_drain_ref());
+    bind(&mut su_frd, &su, StoreUnitCL::<2>::read_ord_store_fence_ref());
+    bind(&mut su_srd, &su, StoreUnitCL::<2>::read_ord_store_seq_ref());
+    bind(&mut su_crd, &su, StoreUnitCL::<2>::read_vstd_credits_ref());
+
+    bind(&mut psq_ob, &psq, PhysicalStoreQueueCL::<16, 24, 2>::submit_ord_bypass_ref());
+    bind(&mut psq_ack, &psq, PhysicalStoreQueueCL::<16, 24, 2>::ack_ord_bypass_ref());
+    bind(&mut psq_fr, &psq, PhysicalStoreQueueCL::<16, 24, 2>::frontiers_read_ref());
+
+    let id_lc = sim.declare_external(&lu_claim);
+    let id_ls = sim.declare_external(&lu_step);
+    let id_lr = sim.declare_external(&lu_rt);
+    let id_ld = sim.declare_external(&lu_rd);
+    let id_sf = sim.declare_external(&su_fence);
+    let id_sc = sim.declare_external(&su_claim);
+    let id_sd = sim.declare_external(&su_done);
+    let id_sfr = sim.declare_external(&su_frd);
+    let id_ssr = sim.declare_external(&su_srd);
+    let id_scr = sim.declare_external(&su_crd);
+    let id_po = sim.declare_external(&psq_ob);
+    let id_pa = sim.declare_external(&psq_ack);
+    let id_pf = sim.declare_external(&psq_fr);
+    sim.elaborate().expect("elaborate DEV3-S9");
+
+    // 1. vloxseg device pre-validation fault on field 1 -> 0 device reads issued!
+    let dev_pa = OrdPaPair {
+        valid: true, cross_page: false, offset: 0x100, ppn0: 0x1000, mt0: MEM_TYPE_DEVICE_IO, ppn1: 0, mt1: 0,
+    };
+    sim.tick_parts(&mut [(id_lc, &mut || lu_claim.call(OrdLoadClaimReq {
+        tid: 0, rob_idx: 10, fs_idx: 1, chunk_idx: 0, nf: 1, vl_eff: 4, vstart: 0,
+        fof: false, retry_mode: false, fof_trunc_vl_new: u16::MAX,
+    }))]);
+    sim.tick_parts(&mut [(id_ls, &mut || lu_step.call(OrdLoadStepReq {
+        tid: 0, elem: 0, field: 1, pa_pair: dev_pa, is_device: true, preval_fault: true,
+        fault_info: FaultInfo { fault_valid: true, fault_code: 5, fault_addr: 0x1000_0104, fault_addr2: 0, fault_inst: 0 },
+        all_fields_preval_ok: false,
+    }))]);
+    let mut seq0 = LoadOrdSeqState::default();
+    sim.tick_parts(&mut [(id_ld, &mut || seq0 = lu_rd.call(0))]);
+    assert!(seq0.preval_faulted && seq0.fault_field == 1 && seq0.issued_dev_reads == 0 && !seq0.chunk_dev_committed,
+        "preval fault on field 1 must abort with 0 device reads");
+
+    // 2. Device element commits -> ELEM_COMMITTED & sticky chunk_dev_committed = 1;
+    //    interrupt/TLBI preserves chunk_dev_committed = 1; final-field retire clears it!
+    sim.tick_parts(&mut [(id_lc, &mut || lu_claim.call(OrdLoadClaimReq {
+        tid: 0, rob_idx: 11, fs_idx: 2, chunk_idx: 0, nf: 1, vl_eff: 4, vstart: 0,
+        fof: false, retry_mode: true, fof_trunc_vl_new: u16::MAX,
+    }))]);
+    sim.tick_parts(&mut [(id_ls, &mut || lu_step.call(OrdLoadStepReq {
+        tid: 0, elem: 0, field: 1, pa_pair: dev_pa, is_device: true, preval_fault: false,
+        fault_info: FAULT_NONE, all_fields_preval_ok: true,
+    }))]);
+    sim.tick_parts(&mut [(id_lr, &mut || lu_rt.call(OrdLoadRetireTrapReq {
+        tid: 0, is_final_field_retire: false, is_repaired_sync_trap: false,
+        is_interrupt_or_tlbi: true, fof_trunc_vl_new: u16::MAX,
+    }))]);
+    sim.tick_parts(&mut [(id_ld, &mut || seq0 = lu_rd.call(0))]);
+    assert!(seq0.dev_phase == DEV_PHASE_ELEM_COMMITTED && seq0.chunk_dev_committed && seq0.issued_dev_reads == 2,
+        "interrupt/TLBI must preserve sticky chunk_dev_committed=1");
+    sim.tick_parts(&mut [(id_lr, &mut || lu_rt.call(OrdLoadRetireTrapReq {
+        tid: 0, is_final_field_retire: true, is_repaired_sync_trap: false,
+        is_interrupt_or_tlbi: false, fof_trunc_vl_new: u16::MAX,
+    }))]);
+    sim.tick_parts(&mut [(id_ld, &mut || seq0 = lu_rd.call(0))]);
+    assert!(!seq0.chunk_dev_committed && seq0.dev_phase == DEV_PHASE_IDLE && !seq0.valid);
+
+    // 3. 2-chunk restarted FOF load truncating in chunk 0 (vl_new=2) -> chunk 1 (vstart=4) settles vacuously with 0 accesses!
+    sim.tick_parts(&mut [(id_lc, &mut || lu_claim.call(OrdLoadClaimReq {
+        tid: 1, rob_idx: 20, fs_idx: 3, chunk_idx: 1, nf: 0, vl_eff: 8, vstart: 4,
+        fof: true, retry_mode: true, fof_trunc_vl_new: 2,
+    }))]);
+    let mut seq1 = LoadOrdSeqState::default();
+    sim.tick_parts(&mut [(id_ld, &mut || seq1 = lu_rd.call(1))]);
+    assert!(seq1.vacuous_suffix_settled && !seq1.valid && seq1.issued_dev_reads == 0);
+
+    // 4. Empty vsoxseg (vl=0 or all masked) clears dispatch-latched state_ord_store_fence & returns vstd_credits!
+    let mut f_ok = false;
+    sim.tick_parts(&mut [(id_sf, &mut || f_ok = su_fence.call(OrdStoreFenceReq {
+        tid: 0, base_vsq_id: 4, last_vsq_id: 7, rob_idx: 30, vstd_credit_need: 4,
+    }))]);
+    assert!(f_ok);
+    let mut f0 = StoreOrdFenceState::default();
+    let mut cred = 0usize;
+    sim.tick_parts(&mut [
+        (id_sfr, &mut || f0 = su_frd.call(0)),
+        (id_scr, &mut || cred = su_crd.call(())),
+    ]);
+    assert!(f0.valid && f0.base_vsq_id == 4 && f0.last_vsq_id == 7 && cred == 4);
+
+    // Claim with active_mask == 0 (all-masked empty vsoxseg) -> clears fence & restores vstd_credits == 8!
+    sim.tick_parts(&mut [(id_sc, &mut || su_claim.call(OrdStoreClaimReq {
+        tid: 0, rob_idx: 30, base_vsq_id: 4, last_vsq_id: 7, nf: 3, vl: 4, vstart: 0,
+        active_mask: 0, pa_pairs: [nova::cl::lsq_v2::load_unit::ORD_PA_PAIR_EMPTY; 16],
+    }))]);
+    sim.tick_parts(&mut [
+        (id_sfr, &mut || f0 = su_frd.call(0)),
+        (id_scr, &mut || cred = su_crd.call(())),
+    ]);
+    assert!(!f0.valid && cred == 8, "empty vsoxseg must clear fence and return vstd_credits");
+
+    // 5. PSQ §3.5a ord_bypass: draining sets frontiers.ord_bypass_draining=true without changing stores_to_wb!
+    let mut ob_ok = false;
+    sim.tick_parts(&mut [(id_po, &mut || ob_ok = psq_ob.call(PsqOrdBypassReq {
+        valid: true, tid: 0, vsq_id: 5, line_paddr: 0x8000_1000, byte_mask: 0x000F,
+        data: [0x5A; 16], memory_type: 0, is_last_beat: true,
+    }))]);
+    assert!(ob_ok);
+    let mut fr = PsqFrontiers::default();
+    sim.tick_parts(&mut [(id_pf, &mut || fr = psq_fr.call((0, 0)))]);
+    assert!(fr.ord_bypass_draining && fr.stores_to_wb == 0, "ord_bypass DRAINING must be visible in frontiers");
+    sim.tick_parts(&mut [(id_pa, &mut || psq_ack.call(0))]);
+    sim.tick_parts(&mut [(id_pf, &mut || fr = psq_fr.call((0, 0)))]);
+    assert!(!fr.ord_bypass_draining && fr.stores_to_wb == 0);
+    let _ = (id_sd, id_ssr, OrdStoreSeqState::default());
+}

@@ -583,7 +583,7 @@ pub struct PsqWriteAddrResp {
     /// element-set write; the set returns here for the
     /// vstd reuse latch.
     pub park_reused: bool,
-    pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    pub reuse_elem_mask: u16,
     /// True when bank write-grant budget (3W/bank) denied this call (not free_list_empty, LSQ-84).
     pub bank_stalled: bool,
 }
@@ -1078,7 +1078,33 @@ pub struct PsqFrontiers {
     pub retire_ready_pos: u64,
     pub psq_cmt_ptr: u64,
     pub stores_to_wb: usize,
+    /// True while PSQ §3.5a ordered-store bypass is draining for this thread (ORed into `has_stores_to_wb`, LSQ-89).
+    pub ord_bypass_draining: bool,
 }
+
+/// PSQ §3.5a `ord_bypass` beat request (1 beat/cycle, excluded from `state_stores_to_wb` decrement, LSQ-51/72/94).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqOrdBypassReq {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_id: u32,
+    pub line_paddr: u64,
+    pub byte_mask: u16,
+    pub data: [u8; VLENB],
+    pub memory_type: u8,
+    pub is_last_beat: bool,
+}
+
+pub const PSQ_ORD_BYPASS_EMPTY: PsqOrdBypassReq = PsqOrdBypassReq {
+    valid: false,
+    tid: 0,
+    vsq_id: 0,
+    line_paddr: 0,
+    byte_mask: 0,
+    data: [0; VLENB],
+    memory_type: 0,
+    is_last_beat: false,
+};
 
 pub const PSQ_FRONTIERS_EMPTY: PsqFrontiers = PsqFrontiers {
     st_addr_ready: 0,
@@ -1096,6 +1122,7 @@ pub const PSQ_FRONTIERS_EMPTY: PsqFrontiers = PsqFrontiers {
     retire_ready_pos: 0,
     psq_cmt_ptr: 0,
     stores_to_wb: 0,
+    ord_bypass_draining: false,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -1323,6 +1350,13 @@ pub struct PhysicalStoreQueueCL<
     pub ld_wb_pos: [u64; NT],
     #[state(default = 0)]
     pub stores_in_flight: usize,
+    /// DEV3-S9 PSQ §3.5a `ord_bypass` draining state per thread (ORed into `has_stores_to_wb`, never decrements `stores_to_wb`).
+    #[state(default = [false; NT])]
+    pub ord_bypass_draining: [bool; NT],
+    #[state(default = PSQ_ORD_BYPASS_EMPTY)]
+    pub ord_bypass_inflight: PsqOrdBypassReq,
+    #[state(default = 0)]
+    pub ord_bypass_beats_drained: u32,
 
     // Staged outbound notifications emitted in #[once]
     // (DEV2-S3 skid queues: never overwrite unsent).
@@ -1415,6 +1449,10 @@ pub struct PhysicalStoreQueueCL<
     pending_fwd_kill: PendingBatch<usize, LOAD_PORTS>,
     #[pending]
     pending_vstd_prefetch: Pending<PsqVstdPrefetchReq>,
+    #[pending]
+    pending_ord_bypass: Pending<PsqOrdBypassReq>,
+    #[pending]
+    pending_ord_bypass_ack: Pending<usize>,
 
     #[caller]
     pub out_drain_pa: Caller<PsqDrainPaReq, ()>,
@@ -1731,7 +1769,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 free_list_empty: false,
                 alloc_gen: 0,
                 park_reused: false,
-                reuse_elem_set: [0; MAX_FLOW_NUM],
+                reuse_elem_mask: 0,
                 bank_stalled: false,
             };
         }
@@ -1743,7 +1781,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 free_list_empty: !bank_stalled,
                 alloc_gen: 0,
                 park_reused: false,
-                reuse_elem_set: [0; MAX_FLOW_NUM],
+                reuse_elem_mask: 0,
                 bank_stalled,
             };
         }
@@ -1767,10 +1805,18 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             free_list_empty: false,
             alloc_gen,
             park_reused,
-            reuse_elem_set: if park_reused {
-                req.elem_set
+            reuse_elem_mask: if park_reused {
+                let mut em = 0u16;
+                let mut ei = 0usize;
+                while ei < MAX_FLOW_NUM {
+                    if req.elem_set[ei] != 0 {
+                        em |= 1u16.wrapping_shl(ei as u32);
+                    }
+                    ei += 1;
+                }
+                em
             } else {
-                [0; MAX_FLOW_NUM]
+                0
             },
             bank_stalled: false,
         }
@@ -2464,7 +2510,31 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             retire_ready_pos: p_retire,
             psq_cmt_ptr: p_cmt,
             stores_to_wb,
+            ord_bypass_draining: self.ord_bypass_draining[tid],
         }
+    }
+
+    /// Submit 1 ordered-store bypass beat (PSQ §3.5a, 1 beat/cycle, excluded from `state_stores_to_wb` decrement).
+    #[callee]
+    pub fn submit_ord_bypass(&mut self, req: PsqOrdBypassReq) -> bool {
+        assert!(req.tid < NT, "PSQ::submit_ord_bypass tid OOB");
+        if self.ord_bypass_inflight.valid {
+            return false;
+        }
+        self.pending_ord_bypass.set(req);
+        true
+    }
+
+    /// Acknowledge completion of the in-flight `ord_bypass` beat for `tid`.
+    #[callee]
+    pub fn ack_ord_bypass(&mut self, tid: usize) {
+        assert!(tid < NT, "PSQ::ack_ord_bypass tid OOB");
+        self.pending_ord_bypass_ack.set(tid);
+    }
+
+    #[callee]
+    pub fn read_ord_bypass(&self) -> PsqOrdBypassReq {
+        self.ord_bypass_inflight
     }
 
     /// Per-uop `cflow-resident` fact (PSQ §1.2).
@@ -5761,6 +5831,23 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             self.state_frontier_resp[wt] = ptrs[5];
             self.state_psq_cmt_ptr[wt] = ptrs[6];
             wt += 1;
+        }
+
+        // DEV3-S9: PSQ §3.5a `ord_bypass` (1 beat/cycle, ORed into `has_stores_to_wb`, never decrements `stores_to_wb`).
+        if let Some(ack_tid) = self.pending_ord_bypass_ack.try_consume() {
+            if self.ord_bypass_inflight.valid && self.ord_bypass_inflight.tid == ack_tid {
+                self.ord_bypass_beats_drained = self.ord_bypass_beats_drained.wrapping_add(1);
+                if self.ord_bypass_inflight.is_last_beat {
+                    self.ord_bypass_draining[ack_tid] = false;
+                }
+                self.ord_bypass_inflight = PSQ_ORD_BYPASS_EMPTY;
+            }
+        }
+        if let Some(ob) = self.pending_ord_bypass.try_consume() {
+            if ob.valid && ob.tid < NT && !self.ord_bypass_inflight.valid {
+                self.ord_bypass_draining[ob.tid] = true;
+                self.ord_bypass_inflight = ob;
+            }
         }
 
         // Empty-queue eorn reset (PSQ §3.0).
