@@ -422,12 +422,14 @@ and updating `committed_vec_vstart = max(incoming_vstart, next_chunk_elem)` at
 `field_idx == nf`), or definitive chunk trap at `field_idx == 0` head after
 prefix repair. For ordered device loads (`nf >= 0`), Commit and the LSQ share a persistent
 element-level commitment phase (`state_ord_seq[tid].dev_phase == ELEM_COMMITTED`)
-after pre-validating all participating fields of element `e` fault-free. This is
-a narrow, element-granularity exception to the general head-authorize rule above:
-once entered, Commit defers interrupts and TLBI until field `nf` settles, fields
-`0..nf` reuse the latched PA pair without re-translation or paired C1, and the
-transient LRQ grant rebinds per field while overriding both `head_gated` and
-`C_SO`.
+plus 1-bit `chunk_dev_committed` after pre-validating all participating fields of
+element `e` fault-free. This is a narrow exception to the general head-authorize
+rule above: once entered, Commit defers asynchronous interrupts, TLBI, and
+inclusive replays across elements of the chunk until the chunk retires or takes a
+synchronous pre-validation trap (trapping at `vstart = e` with elements `0..e-1`
+preserved in `dest_vec_reg`), fields `0..nf` reuse the latched PA pair without
+re-translation or paired C1, and the transient LRQ grant rebinds per field while
+overriding both `head_gated` and `C_SO`.
 
 Reuse the qualified MergeBuffer instruction-fault record for precise fault
 element, truncated VL, alias-old and repair disposition. Keep the instruction

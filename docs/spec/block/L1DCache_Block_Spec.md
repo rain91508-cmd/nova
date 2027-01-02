@@ -259,8 +259,8 @@ The pipeline records the predicted way, verified way, sector mask and hazards fo
 The status pipeline is independent of load and store results.
 The load result pool has `ResponseBufferDepth` entries. Each lane can reserve one entry per cycle.
 A reservation covers the demand through a bank retry, a PL2 access and output backpressure.
-Each live cacheable miss reservation stores its 6-bit `set_idx` (`paddr[11:6]`) and a 1-bit `dep_seen` flag.
-Every LSQ acceptance on `evict_notify` (§1.15) compares its 6-bit set index against live pool entries and sets `dep_seen` on a match.
+Each live cacheable demand reservation stores its 6-bit `set_idx` (`paddr[11:6]`) and a 1-bit `dep_seen` flag from demand birth.
+Every LSQ acceptance on `snoop_inv` covers both `evict_notify` and absent-line `release_event`. It compares its 6-bit set index against live entries and sets `dep_seen` on match.
 Store results have independent storage. No status waits for space in either result path.
 
 ### 2.6 Control storage
@@ -338,7 +338,7 @@ The first response opportunity is the next cycle. Absorption writes no data RAM.
 An NC, IO, exclusive (`excl == 1`), or atomic (`amo_op != 0`) store bypasses local Sbuffer completion.
 It waits for older conflicting Sbuffer entries to drain, and an NC or IO store waits for all older Sbuffer entries to drain.
 L1DCache sends the ordered operation once on §1.10. Its response comes from §3.5.
-A cacheable exclusive store checks hart reservation exclusion before commit and returns `exok = 0` without a write if broken.
+A cacheable exclusive store checks local hart reservation state before issue and relies on PL2 snoop tracking before unique grant (PL2 §1.2 and PL2 §5.4).
 An exclusive or atomic operation uses the ordered path only after the LSQ permits it.
 Cache block operations follow §3.6.
 
@@ -397,9 +397,11 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before L1DCache returns PL2 miss bytes to the LSQ, it checks `dep_seen` (§2.5) and compares `set_idx` against pending departure notices and CacheCtrl release entries.
-If `dep_seen` is set or a pending entry matches, L1DCache holds the response until that notice reaches LSQ acceptance plus one cycle.
-It then returns `retry = 1` with no usable data (§1.6). The LSQ reissues with a fresh RAR check after the mark is visible.
+Before L1DCache returns PL2 miss bytes to the LSQ, it checks `dep_seen` (§2.5) and compares `set_idx` against pending departure and CacheCtrl release queues.
+If a pending entry matches, L1DCache holds the response until that notice reaches LSQ acceptance plus one cycle.
+When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6).
+After `MaxDepRetries` (default 4) consecutive set-only retries on the oldest head demand, that single head uses an exact line-address check against `snoop_inv`.
+The LSQ reissues with a fresh RAR check after the mark is visible.
 Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.
 

@@ -240,7 +240,10 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `ord_store_active` | noun | The per-thread 1-bit qualification `state_ord_store_seq.valid ∧ (owner_tid == tid)` distributed from the core-wide ordered store sequencer (StoreUnit §2, §3.5a, LoadUnit §3.3 #1). |
 | `drain_deny_cnt` | noun | The 3-bit saturating PSQ counter tracking consecutive bank-read denials of drain by s4 forwarding to trigger one-cycle `drain_reserve_bank` fairness (PSQ §2, §3.3). |
 | `atomic_head_ready` | noun | The unified PSQ drain eligibility term authorizing a ROB-head coherent AMO, coherent SC, or NC SC to issue once on `dcache_store_pa_req` (PSQ §3.5). |
-| `dep_seen` | noun | The 1-bit flag per L1DCache `ResponseBuffer` entry set when an accepted `evict_notify` matches the entry's 6-bit `set_idx` during an outstanding PL2 miss (L1DCache §2.5, §3.5). |
+| `dep_seen` | noun | The 1-bit flag per L1DCache `ResponseBuffer` entry set when an accepted LSQ `snoop_inv` matches the entry's 6-bit `set_idx` during a live cacheable demand (L1DCache §2.5, §3.5). |
+| `chunk_dev_committed` | noun | The 1-bit `state_ord_seq[tid]` flag deferring asynchronous interrupts and TLBI across elements of a chunk after its first irreversible device read until chunk retire or synchronous trap (LoadUnit §2, §3.1a #5). |
+| `state_ord_store_fence` | noun | The per-thread 19-bit dispatch-latched ordered-store age barrier (`{valid, base_vsq_id, last_vsq_id}`) blocking younger loads from dispatch through `ord_drained` independently of ROB-head `state_ord_store_seq` claim (StoreUnit §2, §3.5a, LoadUnit §3.3 #1). |
+| `ord_admit_pending` | noun | The 1-bit per-hart interlock set on post-commit `order_id` assignment and cleared on L1DCache/PL2 acceptance so younger ordered ops cannot overtake a refused older op (LoadUnit §1.2, PL2 §6.2). |
 | `amo_old_data` | noun | The 64-bit pre-update atomic result returned from the PL2 coherence serialization point on `l1d_pl2_store_resp` and `lsq_dcache_store_resp` (L1DCache §1.7, §1.11, PL2 §1.2). |
 
 ## Frontend terms

@@ -102,7 +102,9 @@ Each ordered access carries hart (`tid`), order position (`order`) and access cl
 The order position identifies an operation across the load and store streams.
 A drain transfers responsibility for its mask to PL2 at acceptance. It has no store response.
 A coherent atomic (`amo_op != 0`) or cacheable exclusive (`excl == 1`) store acquires unique line ownership at the PL2 bank serialization point.
-PL2 performs the atomic update or exclusive write atomically and returns `amo_old_data` or `exok` on `l1d_pl2_store_resp` (L1DCache §1.11).
+Until PL2 acquires unique ownership for a hart's single in-flight `excl == 1` store, PL2 tracks snoops to that line and aborts with `exok = 0` if broken.
+Otherwise PL2 performs the atomic update or exclusive write atomically and returns `amo_old_data` or `exok` on `l1d_pl2_store_resp` (L1DCache §1.11).
+A transaction fault takes priority over `exok`.
 A fence cut covers all prior drain bytes from its predecessor classes, including combined bytes from multiple harts.
 
 ### 1.3 Instruction and MMU service
@@ -726,9 +728,9 @@ A new endpoint cannot displace a live ordering obligation.
 
 The scheduler checks the byte span against older active operations and outstanding ordering obligations.
 A conflicting write, required read order or exclusive dependency blocks issue until its condition holds.
-The LSQ assigns nonzero `order` values strictly in post-commit program order for ordered uncached operations, so committed ordered requests arrive without unaccepted older gaps.
-Speculative normal NC reads carry `order = 0` and execute without ordered predecessor waits.
-Two halves of one page-crossing uncached access (`is_frag1 = 0` and `1`) share one `order` position and never depend on each other.
+The LSQ assigns nonzero `order` values (`1..255`, wrapping `255 → 1`) strictly in post-commit program order and holds `ord_admit_pending` per hart until acceptance.
+Speculative normal NC reads carry `order = 0` and execute without ordered predecessor waits. They still enforce byte-conflict and fence dependencies.
+Two halves of one page-crossing access (`is_frag1 = 0` and `1`) match by `(tid, idx)` and never self-depend, while distinct `order = 0` loads stay independent.
 The scheduler selects the oldest ready operation with fair rotation across harts.
 
 Admission reserves a slot and an endpoint record together for each new ordered stream.
