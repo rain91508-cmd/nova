@@ -732,8 +732,8 @@ The scheduler checks the byte span against older active operations and outstandi
 A conflicting write, required read order or exclusive dependency blocks issue until its condition holds.
 The LSQ assigns nonzero `order` values (`1..255`, wrapping `255 → 1`) at post-commit authorization and holds `ord_admit_pending` across both split halves until PL2 admission.
 Speculative normal NC reads carry `order = 0` and execute without ordered predecessor waits. They still enforce byte-conflict and fence dependencies.
-Ordered page-crossing halves match by live nonzero `(tid, order)` with split qualification and `is_frag1`, keeping independent `idx` response tags.
-Speculative `order = 0` load halves match by `(tid, lq_idx, is_frag1)`, and distinct `order = 0` requests are never split siblings.
+Ordered page-crossing halves carry `is_split = 1` and match by live nonzero `(tid, order)` with opposite `is_frag1` bits, keeping independent `idx` response tags.
+Speculative `order = 0` load halves carry `is_split = 1` and match by `(tid, lq_idx)` with opposite `is_frag1` bits. Unsplit requests carry `is_split = 0` and never pair.
 The scheduler selects the oldest ready operation with fair rotation across harts.
 
 Admission reserves a slot and an endpoint record together for each new ordered stream.

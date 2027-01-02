@@ -251,6 +251,8 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `vstd_credits` | noun | The dispatch-time vector store delivery credit counter (`VStdEntries`) reserving `nf + 1` delivery credits for an ordered indexed segment chunk at dispatch without allocating physical `vstd` slots before ROB head (Block §2.6, StoreUnit §3.5a). |
 | `sib_remaining_exit` | noun | The 6-bit W46 pending exit counter in `state_w46_pending[tid]` replacing modular `release_rob_idx` so W46 free is alias-free on small ROB rings (Parent §2, §3.7 point 6, ADR-0014). |
 | `next_release_chunk` | noun | The 3-bit per-instruction cursor in `instr_fault_state` gating MergeBuffer chunk release on earlier-chunk finality against late FOF truncation (MergeBuffer §2, §3.2 #3, ADR-0014). |
+| `bank_to_elem` | noun | The 64-bit bank-indexed local element ordinal map (`VLENB × ElemIdxW`) preserving irregular indexed byte permutations in PSQ, VStd, and LRQ (PSQ §2, SU §3.5, LRQ §2). |
+| `is_split` | noun | The 1-bit uncached request qualifier distinguishing both halves of a page-crossing split (`1`) from an unsplit access (`0`) (L1DCache §1.4, §1.5, PL2 §6.2). |
 
 ## Frontend terms
 

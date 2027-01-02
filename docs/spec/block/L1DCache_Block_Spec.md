@@ -79,7 +79,7 @@ A late kill or invalidation can revoke the use of that return.
 | Form | Payload | Acceptance |
 |---|---|---|
 | PA continuation | `(space, pa_valid, paddr, memory_type)` | Reserved lane at `C1` |
-| Independent PA read | `(lane, space, tid, order, idx, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
+| Independent PA read | `(lane, space, tid, order, idx, is_split, is_frag1, cflow_hint, paddr, size, use_bank_map, bank_map, memory_type, excl)` | Ordinary handshake on an unreserved lane |
 
 The forms share `R` lanes. The field `space` is the address space of the line key. Value 0 is the secure space. Value 1 is the non-secure space. The DTLB returns the translation to the LSQ.
 The LSQ drives the speculative PA read on the lane that accepted the VA prologue.
@@ -97,7 +97,7 @@ The LSQ sets `excl` for a noncacheable exclusive read. The system monitor suppli
 
 ### 1.5 LSQ input `lsq_dcache_store_pa_req`
 
-`(space, tid, order, idx, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl, amo_op)`
+`(space, tid, order, idx, is_split, is_frag1, phys_addr, size, data, use_bank_map, beat_data, bank_map, memory_type, barrier, cbo_type, excl, amo_op)`
 
 The PSQ supplies stores in program order after the store issue gates permit them.
 The address is physical. The field `barrier` marks a store with release order. The field `order` is the per-hart order position. The field `tid` is the hart identity. The order position identifies an operation across the load and store streams.
@@ -260,7 +260,7 @@ The status pipeline is independent of load and store results.
 The load result pool has `ResponseBufferDepth` entries. Each lane can reserve one entry per cycle.
 A reservation covers the demand through a bank retry, a PL2 access and output backpressure.
 Each live cacheable demand reservation stores its 6-bit `set_idx` (`paddr[11:6]`) and a 1-bit `dep_seen` flag from demand birth.
-Every LSQ acceptance on `snoop_inv` covers both `evict_notify` and absent-line `release_event`. It compares its 6-bit set index against live entries and sets `dep_seen` on match.
+Every LSQ acceptance on `snoop_inv` covers both `evict_notify` and absent-line `release_event`. It compares its 6-bit set index against ordinary live entries and sets `dep_seen` on match. For an escalated head demand (`head_dep_retries >= MaxDepRetries`), `dep_seen` sets only on an exact 44-bit line-address match.
 Store results have independent storage. No status waits for space in either result path.
 
 ### 2.6 Control storage
@@ -400,12 +400,7 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before L1DCache returns PL2 miss bytes to the LSQ, it captures the current release-queue tail as a bounded cut.
-It checks `dep_seen` (§2.5) and compares `set_idx` against pending departure and release entries up to that cut.
-If a pending entry matches, L1DCache holds the response until LSQ acceptance of that notice plus one cycle.
-When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6).
-A 3-bit saturating `head_dep_retries` counter persists across retries of the oldest demand and resets on owner change or success.
-Once `head_dep_retries` reaches `MaxDepRetries` (default 4), L1DCache applies exact line-address comparison to both pending entries (up to the cut) and `snoop_inv` for that demand.
+Before L1DCache returns PL2 miss bytes to the LSQ, it snapshots two bounded pending counts. A 4-bit count (`0..8`) snapshots CacheCtrl's release queue and a 3-bit count (`0..4`) snapshots L1DCache's departure notice queue (eliminating 3-bit full/empty aliasing and covering upstream notices). L1DCache checks `dep_seen` (§2.5) and compares `set_idx` against pending entries within those counts. If a pending entry matches, L1DCache holds the response until LSQ acceptance of that notice plus one cycle. When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6). A 3-bit saturating `head_dep_retries` counter persists across retries of the oldest demand and resets on owner change or success. Once `head_dep_retries` reaches `MaxDepRetries` (default 4), L1DCache applies exact 44-bit line-address comparison to both pending entries and `snoop_inv` `dep_seen` updates for that demand.
 The LSQ reissues with a fresh RAR check after the mark is visible.
 Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.

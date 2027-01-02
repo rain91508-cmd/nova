@@ -485,9 +485,10 @@ exempting the head chunk from per-uop `C_SO` while later chunks wait, closing
 empty/masked cursors vacuously, and releasing later FOF chunks to vacuous
 zero-access settlement once `vl_new` truncates below them), clearing on
 `is_last_uop` commit, trap, or older squash. On Regime B squash,
-`state_w46_pending[tid].release_rob_idx` clamps to inclusive `squash_tail_rob_idx`
-(`enq_ptr - 1` in extended `rob_idx` space) so unborn cancelled streaming siblings
-never strand W46. Vector stores never take RAR or RAW squashes and rely on
+`state_w46_pending[tid].sib_remaining_exit` clamps to the allocated suffix
+still owing an exit before subtracting accepted same-edge exits, firing W46
+once at zero and holding until W46 accepts (eliminating modular `release_rob_idx`
+aliasing on `C = 8`). Vector stores never take RAR or RAW squashes and rely on
 chunk-indivisible authorization (Parent §3.9) plus architectural VSTART.
 
 The detailed segment, transport, restart, repair and progress contracts
