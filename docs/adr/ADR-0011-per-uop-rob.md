@@ -19,9 +19,14 @@ identity for the fault-record index rode on `pc` matching.
 ## Decision
 The spec adopts one ROB entry per uop.
 
-- Sibling uops occupy consecutive ROB slots. `rob_idx` alone
-  names one uop. `ROBSize` counts uop entries; `commitWidth`
-  counts uops per cycle.
+- Sibling **data uops** occupy consecutive ROB slots (index operand
+  beats remain local to execution and do not allocate ROB slots or
+  mappings). `rob_idx` alone names one data uop. `ROBSize` counts
+  data-uop entries; `commitWidth` counts data uops per cycle.
+- Ownership ledger: Rename consumes ROB slots, physical registers,
+  and Dispatch-FIFO credits once; Dispatch recognizes those
+  reservations and atomically consumes IQ and LSQ credits for the
+  accepted prefix.
 - Squash boundary is uop-granular: a ROB slot naming one uop.
   Partial-instruction squash is a modeled state; cancel ranges
   are uop ranges.
@@ -30,7 +35,10 @@ The spec adopts one ROB entry per uop.
   Older-result preservation is single-arm.
 - Fault-record sibling identity is range identity: the latch
   holds sibling-0 `rob_idx` as base; a sibling matches when
-  `rob_idx == base + uop_idx`. No `pc` matching.
+  `rob_idx == base + uop_idx`. No `pc` matching. For multi-uop
+  vector RAW/RAR violations, the producer computes the inclusive
+  restart boundary `max_age(rob_head, rob_idx - uop_idx)` from its
+  own `uop_idx` so dense ROB slots need no `uop_idx` field.
 - Carve-out (ruled 2026-12-30, form a): the AMO pair is one
   uop and holds one ROB entry. Its load half and store half
   are queue entries of that uop, not split uops, so no

@@ -423,17 +423,26 @@ and updating `committed_vec_vstart = max(incoming_vstart, next_chunk_elem)` at
 prefix repair. For ordered device loads (`nf >= 0`), Commit and the LSQ share a persistent
 element-level commitment phase (`state_ord_seq[tid].dev_phase == ELEM_COMMITTED`)
 plus 1-bit `chunk_dev_committed` after pre-validating all participating fields of
-element `e` fault-free. This is a narrow exception to the general head-authorize
-rule above: once entered, Commit defers asynchronous interrupts, TLBI, and
-inclusive replays across elements of the chunk until the chunk retires or takes a
-synchronous pre-validation trap (trapping at `vstart = e` with elements `0..e-1`
-preserved in `dest_vec_reg`), fields `0..nf` reuse the latched PA pair without
-re-translation or paired C1, and the transient LRQ grant rebinds per field while
-overriding both `head_gated` and `C_SO`.
+element `e` fault-free. This is
+a narrow exception to the general head-authorize rule above:
+once the first element enters `ELEM_COMMITTED`, `chunk_dev_committed` defers
+asynchronous interrupts, TLBI, and inclusive replays across the irreversible prefix
+until Commit accepts the final-field retirement (cursor end stops issue only;
+nonfinal chunks advance `committed_vec_vstart` and re-qualify the next chunk head
+at that handshake) or takes a synchronous pre-validation trap at element `e`
+(with `vstart = e` and elements `0..e-1` preserved in `dest_vec_reg`). Fields
+`0..nf` reuse the latched PA pair without re-translation or paired C1, and the
+transient LRQ grant rebinds per field while overriding both `head_gated` and
+`C_SO`.
 
-Reuse the qualified MergeBuffer instruction-fault record for precise fault
-element, truncated VL, alias-old and repair disposition. Keep the instruction
-owner and W46 duty independent of recycled VLQ/MB slots until Commit
+Reuse the qualified MergeBuffer instruction-fault record (`instr_fault_state[32]`)
+for precise fault element, truncated VL, `next_release_chunk` (gating chunk release
+on earlier-chunk finality against late FOF truncation), and durable `alias_old_mask`
+(suppressing dependent `sb_setReg` until Commit/Rename repair restores the old
+mapping). House the 12-bit sibling-0 W46 stamp in a sparse fault-owner sidecar
+outside the `49+S` dense ROB word, and track W46 exit via a 6-bit
+`sib_remaining_exit` counter (safe on small rings including `C = 8`). Keep the
+instruction owner and W46 duty independent of recycled VLQ/MB slots until Commit
 consumes the disposition and acknowledges exactly one free. Track accepted,
 resolved, canceled and undispatched siblings distinctly, including partial
 squash; elect one carrier for simultaneous minimum faults with a deterministic

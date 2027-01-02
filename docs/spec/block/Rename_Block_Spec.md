@@ -12,7 +12,7 @@ Admission requires ROB space, physical destinations, map capacity and Dispatch ย
 All applicable memory, serialization and recovery guards also hold.
 
 The oldest ineligible lane stops the prefix.
-Each accepted micro-op consumes one ROB slot with a bounded index and generation.
+Each accepted data micro-op consumes one ROB slot, its physical destinations, and one Dispatch ยง1 FIFO credit once (never re-charged at Dispatch).
 The same accepted prefix updates the speculative map, the ROB and the Dispatch FIFO.
 
 Release unused reservations once. A rejected suffix changes no map or checkpoint.

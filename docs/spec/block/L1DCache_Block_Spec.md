@@ -338,7 +338,10 @@ The first response opportunity is the next cycle. Absorption writes no data RAM.
 An NC, IO, exclusive (`excl == 1`), or atomic (`amo_op != 0`) store bypasses local Sbuffer completion.
 It waits for older conflicting Sbuffer entries to drain, and an NC or IO store waits for all older Sbuffer entries to drain.
 L1DCache sends the ordered operation once on §1.10. Its response comes from §3.5.
-A cacheable exclusive store checks local hart reservation state before issue and relies on PL2 snoop tracking before unique grant (PL2 §1.2 and PL2 §5.4).
+A cacheable exclusive store checks local hart reservation state before issue.
+Local reservation monitoring stays active across Sbuffer drain against snoops and other local hart writes.
+If broken before PL2 acceptance, L1DCache aborts the store and returns `exok = 0`.
+After PL2 acceptance, PL2 tracks the pending exclusive store until unique grant (PL2 §1.2 and PL2 §5.4).
 An exclusive or atomic operation uses the ordered path only after the LSQ permits it.
 Cache block operations follow §3.6.
 
@@ -397,10 +400,12 @@ Before tag publication, a refill compares its line address against pending entri
 ### 3.5 PL2 responses
 
 Each result consumes its reserved destination. A successful cacheable load uses the returned bytes as the base for §3.9.
-Before L1DCache returns PL2 miss bytes to the LSQ, it checks `dep_seen` (§2.5) and compares `set_idx` against pending departure and CacheCtrl release queues.
-If a pending entry matches, L1DCache holds the response until that notice reaches LSQ acceptance plus one cycle.
+Before L1DCache returns PL2 miss bytes to the LSQ, it captures the current release-queue tail as a bounded cut.
+It checks `dep_seen` (§2.5) and compares `set_idx` against pending departure and release entries up to that cut.
+If a pending entry matches, L1DCache holds the response until LSQ acceptance of that notice plus one cycle.
 When `dep_seen` is set or a pending match clears, L1DCache returns `retry = 1` with no usable data (§1.6).
-After `MaxDepRetries` (default 4) consecutive set-only retries on the oldest head demand, that single head uses an exact line-address check against `snoop_inv`.
+A 3-bit saturating `head_dep_retries` counter persists across retries of the oldest demand and resets on owner change or success.
+Once `head_dep_retries` reaches `MaxDepRetries` (default 4), L1DCache applies exact line-address comparison to both pending entries (up to the cut) and `snoop_inv` for that demand.
 The LSQ reissues with a fresh RAR check after the mark is visible.
 Departure drain never waits on demand sinks.
 Receipt of a response cannot allocate a line. Receipt of a push cannot complete a PL2 load.

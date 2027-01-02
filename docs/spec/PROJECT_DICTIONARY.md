@@ -245,6 +245,12 @@ The dictionary is complete for the LSQv2 set, the Frontend set, and the ICache, 
 | `state_ord_store_fence` | noun | The per-thread 19-bit dispatch-latched ordered-store age barrier (`{valid, base_vsq_id, last_vsq_id}`) blocking younger loads from dispatch through `ord_drained` independently of ROB-head `state_ord_store_seq` claim (StoreUnit §2, §3.5a, LoadUnit §3.3 #1). |
 | `ord_admit_pending` | noun | The 1-bit per-hart interlock set on post-commit `order_id` assignment and cleared on L1DCache/PL2 acceptance so younger ordered ops cannot overtake a refused older op (LoadUnit §1.2, PL2 §6.2). |
 | `amo_old_data` | noun | The 64-bit pre-update atomic result returned from the PL2 coherence serialization point on `l1d_pl2_store_resp` and `lsq_dcache_store_resp` (L1DCache §1.7, §1.11, PL2 §1.2). |
+| `MaxDepRetries` | noun | The consecutive set-only `retry = 1` threshold (default 4) after which L1DCache switches the oldest demand to exact line-address comparison against both pending queues (up to the captured tail cut) and `snoop_inv` (L1DCache §3.5). |
+| `head_dep_retries` | noun | The 3-bit saturating L1DCache counter persisting across consecutive set-only `retry = 1` loops on the oldest demand until `MaxDepRetries` (L1DCache §3.5). |
+| `C_PSQ_BANK` | noun | The spare LRQ cause encoding (value 14, `blocking = False`) for immediate fair structural retry after a PSQ s3 pre-pin bank-read loss (LRQ §0, §3.2, PSQ §3.3). |
+| `vstd_credits` | noun | The dispatch-time vector store delivery credit counter (`VStdEntries`) reserving `nf + 1` delivery credits for an ordered indexed segment chunk at dispatch without allocating physical `vstd` slots before ROB head (Block §2.6, StoreUnit §3.5a). |
+| `sib_remaining_exit` | noun | The 6-bit W46 pending exit counter in `state_w46_pending[tid]` replacing modular `release_rob_idx` so W46 free is alias-free on small ROB rings (Parent §2, §3.7 point 6, ADR-0014). |
+| `next_release_chunk` | noun | The 3-bit per-instruction cursor in `instr_fault_state` gating MergeBuffer chunk release on earlier-chunk finality against late FOF truncation (MergeBuffer §2, §3.2 #3, ADR-0014). |
 
 ## Frontend terms
 

@@ -49,7 +49,8 @@ A memory batch requires at least two free slots at its start.
 ### 2.1 Resource checks
 
 Check local free slots, write limits and prior reservations in the current batch.
-Check load and store ports, vector resources, barrier positions and store credits before any affected side effect.
+Recognize prior Rename §1 ROB and physical-register reservations and do not charge them a second time.
+Check issue-queue slots, load and store ports, vector resources, `vstd_credits`, barrier positions and store credits atomically for the accepted prefix.
 A fence or acquire operation retains its required memory order.
 An unaccepted lane allocates no issue or memory resource.
 Commit all allocations and the input dequeue for an accepted lane together.
