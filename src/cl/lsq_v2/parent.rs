@@ -3433,6 +3433,7 @@ impl<
                     } else if s3.fault.fault_valid {
                         assert!(self.c_mb_fault.try_call(MbCflowFaultItem {
                             valid: true,
+                            tid: s3.tid,
                             mb_index: s3.mb_index,
                             rob_idx: s3.rob_idx,
                             uop_idx: s3.uop_idx,
@@ -3443,6 +3444,7 @@ impl<
                     } else {
                         assert!(self.c_mb_beat.try_call(MbCflowBeatItem {
                             valid: true,
+                            tid: s3.tid,
                             mb_index: s3.mb_index,
                             rob_idx: s3.rob_idx,
                             uop_idx: s3.uop_idx,
@@ -4646,7 +4648,9 @@ if self.ext_dtlb_req.rdy()
                         tid: v.tid,
                         mb_index: v.mb_index,
                         vma_mask: v.vma_mask,
-                        old_vd: v.old_vd,
+                        vl: v.vl,
+                        vstart: v.vstart,
+                        override_vl_vstart: false,
                     }).is_some(), "DEV2-S3 exactly-once: c_mb_ctx refused a payload (callee capacity below producer rate)");
                     assert!(self.c_vlsq_fl.try_call(VecFreeLoadReq {
                         tid: v.tid,
@@ -5602,16 +5606,14 @@ if self.ext_dtlb_req.rdy()
                         chunk_idx: stamped_uop.chunk_idx,
                         seqnum: il.seqnum,
                         dest_vec_reg: stamped_uop.dest_vec_reg,
-                        ns_ls_elem: stamped_uop.ns_ls_elem,
+                        prev_vec_reg: stamped_uop.dest_vec_reg,
                         sew: stamped_uop.sew,
                         eew: stamped_uop.eew,
                         idx_eew: stamped_uop.idx_eew,
-                        vma: stamped_uop.vma,
                         vta: stamped_uop.vta,
                         vl: stamped_uop.vl,
                         vstart: stamped_uop.vstart,
                         fof: stamped_uop.fof,
-                        sext: stamped_uop.sext,
                         entry_id: lq_idx,
                         lq_pos,
                         fs_idx: in_fs,

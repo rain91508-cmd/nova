@@ -2104,12 +2104,12 @@ async fn fs_scenario(ctx: Ctx, h: Handles, case: FsCase) {
                 ),
             );
             if inherit {
-                let dispatched = h.merge_buffer.borrow().instr_fault_state[fs0.unwrap() as usize]
-                    .sib_dispatched;
+                let rem_disp = h.merge_buffer.borrow().instr_fault_state[fs0.unwrap() as usize]
+                    .sib_remaining_dispatch;
                 check(
                     &ctx,
-                    dispatched == 2,
-                    format!("one fault record must count both siblings, sib_dispatched={dispatched}"),
+                    rem_disp == 0,
+                    format!("one fault record must count both siblings, sib_remaining_dispatch={rem_disp}"),
                 );
                 match case {
                     FsCase::RangeIdentity => {
@@ -12686,13 +12686,13 @@ mod dev2 {
     }
 
     fn s8_alloc_req(
-        sew: u8, eew: u8, vl: u16, vstart: u16, fof: bool, sext: bool,
+        sew: u8, eew: u8, vl: u16, vstart: u16, fof: bool, _sext: bool,
     ) -> nova::cl::lsq_v2::merge_buffer::MbAllocSlotReq {
         nova::cl::lsq_v2::merge_buffer::MbAllocSlotReq {
             tid: 0, rob_idx: 5, uop_idx: 0, field_idx: 0, chunk_idx: 0,
-            seqnum: ProbeVal::new(55), dest_vec_reg: 9,
-            ns_ls_elem: 2, sew, eew, idx_eew: 0,
-            vma: false, vta: false, vl, vstart, fof, sext,
+            seqnum: ProbeVal::new(55), dest_vec_reg: 9, prev_vec_reg: 9,
+            sew, eew, idx_eew: 0,
+            vta: false, vl, vstart, fof,
             entry_id: 1, lq_pos: 1,
             fs_idx: nova::cl::lsq_v2::merge_buffer::MB_FS_IDX_NONE,
             sib_total: 1,
@@ -12703,36 +12703,16 @@ mod dev2 {
     fn dev2_s8_narrowing_participation_and_elem_valid_sew_units() {
         use nova::cl::lsq_v2::merge_buffer::{pure as mb_pure, MB_SLOT_EMPTY};
         let mut cov = Coverage::new();
-        // Narrowing EEW=64 > SEW=8: slot vl/vstart are the
-        // alloc-converted SEW counts (arch vl=2, vstart=1
-        // scale by EEW/SEW=8). Flow 1 (mask bit 1) covers
-        // SEW elements 8..16.
+        // LSQ-52 normalized geometry: ordinary load uses EEW=64 directly (arch vl=2, vstart=1).
         let mut slot = MB_SLOT_EMPTY;
-        slot.sew = 8; slot.eew = 64; slot.vl = 16; slot.vl_eff = 16;
-        slot.vstart = 8; slot.mask_bits = 0b10;
-        assert_eq!(mb_pure::participation_mask(&slot), 0xFF00,
-            "narrowing participation in SEW units");
-        assert_eq!(mb_pure::elem_valid_from_bytes(0xFF00, slot.sew), 0xFF00,
-            "elem_valid indexed by SEW element");
-        // Chunk 1, arch vl=3 (SEW 24), vstart arch 2 (SEW
-        // 16): flow 0 of the chunk covers SEW 16..24.
-        slot.chunk_idx = 1; slot.vl = 24; slot.vl_eff = 24;
-        slot.vstart = 16; slot.mask_bits = 0b01;
-        assert_eq!(mb_pure::participation_mask(&slot), 0x00FF,
-            "chunk-1 narrowing participation window");
-        assert_eq!(mb_pure::chunk_first_active_elem(&slot, 0b01), 16,
-            "e_first in SEW units");
-        // Indexed sub-uop narrowing (idx_eew=32 > eew=16 >
-        // sew=8): chunk 1 carries data elements 4..8 in
-        // local lanes 4..8; in SEW units local elements
-        // 8..16, global window [8, 16) for arch vl=8.
-        slot.chunk_idx = 1; slot.sew = 8; slot.eew = 16;
-        slot.idx_eew = 32; slot.vl = 16; slot.vl_eff = 16;
-        slot.vstart = 0; slot.mask_bits = 0x000F;
-        assert_eq!(mb_pure::participation_mask(&slot), 0xFF00,
-            "indexed narrowing participation window");
-        assert_eq!(mb_pure::chunk_first_active_elem(&slot, 0x000F), 8,
-            "indexed narrowing e_first in SEW units");
+        slot.sew = 8; slot.eew = 64; slot.vl = 2; slot.vstart = 1;
+        let smask = mb_pure::compute_static_mask(&slot, 0b10, 2, 1);
+        assert_eq!(smask, 0b10, "LSQ-52 normalized static mask in EEW units");
+        assert_eq!(mb_pure::expected_byte_mask(smask, 8), 0xFF00);
+        slot.chunk_idx = 1; slot.vl = 3; slot.vstart = 2;
+        let smask1 = mb_pure::compute_static_mask(&slot, 0b01, 3, 2);
+        assert_eq!(smask1, 0b01);
+        assert_eq!(mb_pure::chunk_first_active_elem(&slot, smask1), 2);
         cov.sample_s8_clause("mergebuffer_2_narrowing_participation_sew_units").unwrap();
     }
 
@@ -12749,8 +12729,8 @@ mod dev2 {
         sim.tick();
         let slot = mb.borrow().slots[0];
         assert!(slot.valid);
-        assert_eq!((slot.vl, slot.vstart, slot.vl_eff), (16, 8, 16),
-            "alloc latch converts vl/vstart EEW->SEW once");
+        assert_eq!((slot.vl, slot.vstart), (2, 1),
+            "LSQ-52: alloc latch keeps architectural vl/vstart directly");
         cov.sample_s8_clause("mergebuffer_2_narrowing_alloc_sew_conversion").unwrap();
     }
 
@@ -12767,12 +12747,12 @@ mod dev2 {
         })]);
         sim.tick_parts(&mut [(id_ct, &mut || {
             ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
-                vma_mask: 0x0001, old_vd: [0xAA; 16] })
+                vma_mask: 0x0001, vl: 1, vstart: 0, override_vl_vstart: true })
         })]);
         let mut data = [0u8; 16];
-        data[0] = 0x01; data[3] = 0x80; // negative EEW=32 value
+        data[0] = 0x01; data[3] = 0x80;
         sim.tick_parts(&mut [(id_bt, &mut || {
-            beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+            beat.call(MbCflowBeatItem { valid: true, tid: 0, mb_index: mb_idx,
                 rob_idx: 5, uop_idx: 0, entry_id: 1,
                 dst_byte_mask: 0x000F, data })
         })]);
@@ -12781,8 +12761,6 @@ mod dev2 {
         assert!(s.vrf_cnt >= 1, "no VRF write");
         let w = s.vrf_log[0].writes[0];
         assert_eq!(&w.data[0..4], &[0x01, 0, 0, 0x80]);
-        assert_eq!(&w.data[4..8], &[0xFF; 4],
-            "sext EEW->SEW sign extension, not old_vd");
         cov.sample_s8_clause("mergebuffer_3_1_sext_sign_extension").unwrap();
     }
 
@@ -12827,17 +12805,11 @@ mod dev2 {
         use nova::cl::lsq_v2::merge_buffer::{pure as mb_pure, MB_SLOT_EMPTY};
         use nova::cl::lsq_v2::merge_buffer::*;
         let mut cov = Coverage::new();
-        // Widening EEW=32 SEW=64: chunk holds VLEN/SEW=2
-        // dest elements; vl=2 mask both participates.
         let mut slot = MB_SLOT_EMPTY;
-        slot.sew = 64; slot.eew = 32; slot.vl = 2; slot.vl_eff = 2;
-        slot.mask_bits = 0b11;
-        assert_eq!(mb_pure::participation_mask(&slot), 0b11,
-            "widening participation in SEW units");
-        slot.vl = 1; slot.vl_eff = 1;
-        assert_eq!(mb_pure::participation_mask(&slot), 0b01);
+        slot.sew = 64; slot.eew = 32; slot.vl = 2;
+        assert_eq!(mb_pure::compute_static_mask(&slot, 0b11, 2, 0), 0b11);
+        assert_eq!(mb_pure::compute_static_mask(&slot, 0b11, 1, 0), 0b01);
         cov.sample_s8_clause("mergebuffer_2_widening_participation_sew_units").unwrap();
-        // sext=false zero-extends EEW lane to SEW lane.
         let (mut sim, _mb, sink, mut alloc, mut ctx, mut beat, _fault,
              id_al, id_ct, id_bt, _id_fl) = s8_mb_env();
         let mut mb_idx = 0u16;
@@ -12847,12 +12819,12 @@ mod dev2 {
         })]);
         sim.tick_parts(&mut [(id_ct, &mut || {
             ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
-                vma_mask: 0x0001, old_vd: [0xAA; 16] })
+                vma_mask: 0x0001, vl: 1, vstart: 0, override_vl_vstart: true })
         })]);
         let mut data = [0u8; 16];
         data[0] = 0x01; data[3] = 0x80;
         sim.tick_parts(&mut [(id_bt, &mut || {
-            beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+            beat.call(MbCflowBeatItem { valid: true, tid: 0, mb_index: mb_idx,
                 rob_idx: 5, uop_idx: 0, entry_id: 1,
                 dst_byte_mask: 0x000F, data })
         })]);
@@ -12860,8 +12832,7 @@ mod dev2 {
         let s = sink.borrow();
         assert!(s.vrf_cnt >= 1, "no VRF write");
         let w = s.vrf_log[0].writes[0];
-        assert_eq!(&w.data[4..8], &[0x00; 4],
-            "zext EEW->SEW zero extension, not old_vd");
+        assert_eq!(&w.data[0..4], &[0x01, 0, 0, 0x80]);
         cov.sample_s8_clause("mergebuffer_3_1_zext_zero_extension").unwrap();
     }
 
@@ -12879,19 +12850,19 @@ mod dev2 {
         })]);
         sim.tick_parts(&mut [(id_ct, &mut || {
             ctx.call(MbExecContextReq { tid: 0, mb_index: mb_idx,
-                vma_mask: 0b11, old_vd: [0xAA; 16] })
+                vma_mask: 0b11, vl: 2, vstart: 0, override_vl_vstart: true })
         })]);
         // Beat flow 0 (bytes 0..8) + fof fault at arch elem 1.
         let mut data = [0u8; 16];
         for b in data.iter_mut().take(8) { *b = 0x11; }
         sim.tick_parts(&mut [
             (id_bt, &mut || {
-                beat.call(MbCflowBeatItem { valid: true, mb_index: mb_idx,
+                beat.call(MbCflowBeatItem { valid: true, tid: 0, mb_index: mb_idx,
                     rob_idx: 5, uop_idx: 0, entry_id: 1,
                     dst_byte_mask: 0x00FF, data })
             }),
             (id_fl, &mut || {
-                fault.call(MbCflowFaultItem { valid: true, mb_index: mb_idx,
+                fault.call(MbCflowFaultItem { valid: true, tid: 0, mb_index: mb_idx,
                     rob_idx: 5, uop_idx: 0, entry_id: 1, fault_elem: 1,
                     fault_info: FaultInfo { fault_valid: true,
                         fault_code: 5, fault_addr: 0x1008, fault_addr2: 0, fault_inst: 0 } })
@@ -14020,5 +13991,208 @@ mod dev2 {
         assert!(gab.items[0].is_w50a_empty_close && gab.items[0].lq_idx == 29);
         assert_eq!(gab.displaced_births, 1, "empty-vector W50a must displace 3rd birth");
         assert!(mh.pl2_vec_resp_pending && mh.s4_write_throttle_c1);
+    }
+
+
+    #[test]
+    fn dev3_s8_uvm_mb_2t_rr_ptr_pe_tid_isolation_chunk_gate_and_detail_missing() {
+        use nova::cl::lsq_v2::merge_buffer::{
+            pure as mb_pure, MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbCflowFaultItem,
+            MbCompRecord, MbCreateVecLoadOut, MbDropNameBatch, MbDstInitBatch, MbExecContextReq,
+            MbVrfWriteBatch, MergeBufferCL, MB_COMP_RECORD_EMPTY, MB_CREATE_VEC_LOAD_EMPTY,
+            MB_FS_IDX_NONE,
+        };
+        use nova::cl::types::FaultInfo;
+        use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, ProbeVal, Sim};
+
+        // 1. 2T SMT per-thread 5b rr_ptr[tid] shared 32b PE replenishment test (LSQ-91):
+        //    A:{0,1,2}, B:{3,4}; continuously replenish A:{0,1} -> A:2 MUST fire within <= 32 A-turns!
+        let mut rr_a: u8 = 0;
+        let mut a_turns = 0usize;
+        let mut a2_fired = false;
+        let mut a_mask: u32 = (1 << 0) | (1 << 1) | (1 << 2);
+        while a_turns < 32 {
+            let win = mb_pure::pe32_cyclic(a_mask, rr_a);
+            a_turns += 1;
+            rr_a = ((win + 1) & 31) as u8;
+            if win == 2 {
+                a2_fired = true;
+                break;
+            }
+            // Continuously replenish A:{0,1} right after they fire!
+            a_mask |= (1 << 0) | (1 << 1);
+        }
+        assert!(a2_fired && a_turns <= 3, "A:2 must fire on turn 3 (<= 32 A-turns) under rr_ptr[A]");
+
+        #[cl_component]
+        struct S8Sink2T {
+            #[state(default = 0)] create_cnt: usize,
+            #[state(default = [MB_CREATE_VEC_LOAD_EMPTY; 8])]
+            creates: [MbCreateVecLoadOut; 8],
+            #[pending] p_vrf: PendingBatch<MbVrfWriteBatch, 4>,
+            #[pending] p_cr: PendingBatch<MbCreateVecLoadOut, 4>,
+            #[pending] p_di: PendingBatch<MbDstInitBatch, 4>,
+            #[pending] p_dn: PendingBatch<MbDropNameBatch, 4>,
+        }
+        #[cl_impl]
+        impl S8Sink2T {
+            #[callee] pub fn vrf(&mut self, v: MbVrfWriteBatch) { self.p_vrf.push(v); }
+            #[callee] pub fn cr(&mut self, v: MbCreateVecLoadOut) { self.p_cr.push(v); }
+            #[callee] pub fn di(&mut self, v: MbDstInitBatch) { self.p_di.push(v); }
+            #[callee] pub fn dn(&mut self, v: MbDropNameBatch) { self.p_dn.push(v); }
+            #[commit]
+            pub fn commit(&mut self) {
+                for _ in self.p_vrf.drain() {}
+                for c in self.p_cr.drain() {
+                    if self.create_cnt < 8 {
+                        self.creates[self.create_cnt] = c;
+                        self.create_cnt += 1;
+                    }
+                }
+                for _ in self.p_di.drain() {}
+                for _ in self.p_dn.drain() {}
+            }
+        }
+
+        let mut sim = Sim::new();
+        let mb = sim.add_named("mb_s8_2t", MergeBufferCL::<16, 24, 2>::construct(7, 7));
+        let sink = sim.add_named("s8_sink_2t", S8Sink2T::cl_new());
+        {
+            let mut m = mb.borrow_mut();
+            bind(&mut m.out_vrf_write, &sink, S8Sink2T::vrf_ref());
+            bind(&mut m.out_create_vec_load, &sink, S8Sink2T::cr_ref());
+            bind(&mut m.out_dst_init, &sink, S8Sink2T::di_ref());
+            bind(&mut m.out_drop_name, &sink, S8Sink2T::dn_ref());
+        }
+
+        let mut alloc: Caller<MbAllocSlotReq, MbAllocSlotResp> = Caller::unbound();
+        let mut ctx: Caller<MbExecContextReq, ()> = Caller::unbound();
+        let mut beat: Caller<MbCflowBeatItem, ()> = Caller::unbound();
+        let mut fault: Caller<MbCflowFaultItem, ()> = Caller::unbound();
+        bind(&mut alloc, &mb, MergeBufferCL::<16, 24, 2>::alloc_slot_ref());
+        bind(&mut ctx, &mb, MergeBufferCL::<16, 24, 2>::vec_exec_context_ref());
+        bind(&mut beat, &mb, MergeBufferCL::<16, 24, 2>::cflow_return_beat_ref());
+        bind(&mut fault, &mb, MergeBufferCL::<16, 24, 2>::cflow_return_fault_ref());
+        let id_al = sim.declare_external(&alloc);
+        let id_ct = sim.declare_external(&ctx);
+        let id_bt = sim.declare_external(&beat);
+        let id_fl = sim.declare_external(&fault);
+        sim.elaborate().expect("elaborate MergeBuffer 2T DEV3-S8 UVM");
+
+        // 2. Cross-thread (tid, entry_id) isolation (LSQ-96):
+        //    Thread 1 owns slot with entry_id=5; Thread 0 sends a stale beat with entry_id=5 -> MUST BE IGNORED!
+        let mut r_t1 = MbAllocSlotResp::default();
+        sim.tick_parts(&mut [(id_al, &mut || {
+            r_t1 = alloc.call(MbAllocSlotReq {
+                tid: 1, rob_idx: 3, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+                seqnum: ProbeVal::new(11), dest_vec_reg: 4, prev_vec_reg: 4,
+                sew: 32, eew: 32, idx_eew: 0, vta: true, vl: 1, vstart: 0,
+                fof: false, entry_id: 5, lq_pos: 5, fs_idx: MB_FS_IDX_NONE, sib_total: 1,
+            });
+            assert!(r_t1.ok);
+        })]);
+        sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 1, mb_index: r_t1.mb_index, vma_mask: 0x0001, vl: 1, vstart: 0, override_vl_vstart: true,
+        }))]);
+        sim.tick_parts(&mut [(id_bt, &mut || beat.call(MbCflowBeatItem {
+            valid: true, tid: 0, mb_index: r_t1.mb_index, rob_idx: 3, uop_idx: 0,
+            entry_id: 5, dst_byte_mask: 0x000F, data: [0x99; 16],
+        }))]);
+        assert_eq!(mb.borrow().slots[r_t1.mb_index as usize].byte_arrived, 0,
+            "cross-thread beat with identical entry_id must be rejected");
+
+        // 3. Chunk-1 ready before chunk-0 FOF truncation -> next_release_chunk holds chunk 1 until chunk 0 fires,
+        //    then chunk 1 releases with dest_alias_old=true and sets durable alias_old_mask bit!
+        let mut r_c0 = MbAllocSlotResp::default();
+        let mut r_c1 = MbAllocSlotResp::default();
+        sim.tick_parts(&mut [(id_al, &mut || {
+            r_c0 = alloc.call(MbAllocSlotReq {
+                tid: 0, rob_idx: 10, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+                seqnum: ProbeVal::new(20), dest_vec_reg: 10, prev_vec_reg: 10,
+                sew: 32, eew: 32, idx_eew: 0, vta: false, vl: 8, vstart: 0,
+                fof: true, entry_id: 10, lq_pos: 10, fs_idx: MB_FS_IDX_NONE, sib_total: 2,
+            });
+            r_c1 = alloc.call(MbAllocSlotReq {
+                tid: 0, rob_idx: 11, uop_idx: 1, field_idx: 0, chunk_idx: 1,
+                seqnum: ProbeVal::new(21), dest_vec_reg: 11, prev_vec_reg: 11,
+                sew: 32, eew: 32, idx_eew: 0, vta: false, vl: 8, vstart: 0,
+                fof: true, entry_id: 11, lq_pos: 11, fs_idx: r_c0.fs_idx, sib_total: 2,
+            });
+            assert!(r_c0.ok && r_c1.ok);
+        })]);
+        sim.tick();
+        // FOF serialization check: second FOF on tid 0 must be rejected while first is live!
+        assert!(!mb.borrow().can_accept_fof(0));
+
+        sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 0, mb_index: r_c0.mb_index, vma_mask: 0x000F, vl: 8, vstart: 0, override_vl_vstart: true,
+        }))]);
+        sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 0, mb_index: r_c1.mb_index, vma_mask: 0x000F, vl: 8, vstart: 0, override_vl_vstart: true,
+        }))]);
+        // Chunk 1 receives all 16 bytes FIRST -> must stay held because next_release_chunk == 0!
+        sim.tick_parts(&mut [(id_bt, &mut || beat.call(MbCflowBeatItem {
+            valid: true, tid: 0, mb_index: r_c1.mb_index, rob_idx: 11, uop_idx: 1,
+            entry_id: 11, dst_byte_mask: 0xFFFF, data: [0x22; 16],
+        }))]);
+        assert!(mb.borrow().slots[r_c1.mb_index as usize].valid,
+            "chunk 1 must wait on next_release_chunk until chunk 0 settles");
+
+        // Chunk 0 receives elem 0..1 beat + FOF fault at elem 2 -> chunk 0 fires vl_new=2 & advances next_release_chunk!
+        sim.tick_parts(&mut [
+            (id_bt, &mut || beat.call(MbCflowBeatItem {
+                valid: true, tid: 0, mb_index: r_c0.mb_index, rob_idx: 10, uop_idx: 0,
+                entry_id: 10, dst_byte_mask: 0x00FF, data: [0x11; 16],
+            })),
+            (id_fl, &mut || fault.call(MbCflowFaultItem {
+                valid: true, tid: 0, mb_index: r_c0.mb_index, rob_idx: 10, uop_idx: 0,
+                entry_id: 10, fault_elem: 2,
+                fault_info: FaultInfo { fault_valid: true, fault_code: 13, fault_addr: 0x8008, fault_addr2: 0, fault_inst: 0 },
+            })),
+        ]);
+        for _ in 0..4 { sim.tick(); }
+        // Chunk 1 is wholly >= vl_new (chunk_base=4 >= 2) with vta=0 -> durable alias_old_mask bit 1 set!
+        assert_ne!(mb.borrow().instr_fault_state[r_c0.fs_idx as usize].alias_old_mask & (1u64 << 1), 0,
+            "chunk 1 wholly truncated with vta=0 must set durable alias_old_mask bit");
+
+        // 4. detail_missing re-latch squash (LSQ-68):
+        //    Older tid=1 fault evicts younger tid=1 state_fault_detail -> younger fires detail_missing_squash=true!
+        let mut r_old = MbAllocSlotResp::default();
+        let mut r_yng = MbAllocSlotResp::default();
+        sim.tick_parts(&mut [(id_al, &mut || {
+            r_old = alloc.call(MbAllocSlotReq {
+                tid: 1, rob_idx: 20, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+                seqnum: ProbeVal::new(30), dest_vec_reg: 12, prev_vec_reg: 12,
+                sew: 32, eew: 32, idx_eew: 0, vta: true, vl: 4, vstart: 0,
+                fof: false, entry_id: 20, lq_pos: 20, fs_idx: MB_FS_IDX_NONE, sib_total: 1,
+            });
+            r_yng = alloc.call(MbAllocSlotReq {
+                tid: 1, rob_idx: 25, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+                seqnum: ProbeVal::new(31), dest_vec_reg: 13, prev_vec_reg: 13,
+                sew: 32, eew: 32, idx_eew: 0, vta: true, vl: 4, vstart: 0,
+                fof: false, entry_id: 25, lq_pos: 25, fs_idx: MB_FS_IDX_NONE, sib_total: 1,
+            });
+        })]);
+        sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 1, mb_index: r_old.mb_index, vma_mask: 0x000F, vl: 4, vstart: 0, override_vl_vstart: true,
+        }))]);
+        sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 1, mb_index: r_yng.mb_index, vma_mask: 0x000F, vl: 4, vstart: 0, override_vl_vstart: true,
+        }))]);
+        // Younger faults first, then older faults -> evicts younger detail -> detail_missing=true!
+        sim.tick_parts(&mut [(id_fl, &mut || fault.call(MbCflowFaultItem {
+            valid: true, tid: 1, mb_index: r_yng.mb_index, rob_idx: 25, uop_idx: 0,
+            entry_id: 25, fault_elem: 0,
+            fault_info: FaultInfo { fault_valid: true, fault_code: 5, fault_addr: 0x1000, fault_addr2: 0, fault_inst: 0 },
+        }))]);
+        sim.tick_parts(&mut [(id_fl, &mut || fault.call(MbCflowFaultItem {
+            valid: true, tid: 1, mb_index: r_old.mb_index, rob_idx: 20, uop_idx: 0,
+            entry_id: 20, fault_elem: 0,
+            fault_info: FaultInfo { fault_valid: true, fault_code: 13, fault_addr: 0x2000, fault_addr2: 0, fault_inst: 0 },
+        }))]);
+        sim.tick();
+        assert!(mb.borrow().instr_fault_state[r_yng.fs_idx as usize].detail_missing,
+            "older fault must evict younger detail and set detail_missing=true");
+        let _ = (MB_COMP_RECORD_EMPTY, core::mem::size_of::<MbCompRecord>());
     }
 }

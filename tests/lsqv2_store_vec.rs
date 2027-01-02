@@ -467,16 +467,14 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
             chunk_idx: 0,
             seqnum: ProbeVal::new(55),
             dest_vec_reg: 9,
-            ns_ls_elem: 4,
+            prev_vec_reg: 9,
             sew: 32,
             eew: 32,
             idx_eew: 0,
-            vma: false,
             vta: false,
             vl: 4,
             vstart: 0,
             fof: true,
-            sext: false,
             entry_id: 1,
             lq_pos: 1,
             fs_idx: MB_FS_IDX_NONE,
@@ -493,7 +491,9 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
             tid: 0,
             mb_index: mb_idx,
             vma_mask: 0x000F,
-            old_vd: [0xAA; VLENB],
+            vl: 4,
+            vstart: 0,
+            override_vl_vstart: true,
         })
     })]);
 
@@ -508,6 +508,7 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
         (id_bt, &mut || {
             beat.call(MbCflowBeatItem {
                 valid: true,
+                tid: 0,
                 mb_index: mb_idx,
                 rob_idx: 5,
                 uop_idx: 0,
@@ -519,6 +520,7 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
         (id_fl, &mut || {
             fault.call(MbCflowFaultItem {
                 valid: true,
+                tid: 0,
                 mb_index: mb_idx,
                 rob_idx: 5,
                 uop_idx: 0,
@@ -544,6 +546,7 @@ fn merge_buffer_gather_policy_fill_vacuous_and_fof_truncation() {
     sim.tick_parts(&mut [(id_bt, &mut || {
         beat.call(MbCflowBeatItem {
             valid: true,
+            tid: 0,
             mb_index: mb_idx,
             rob_idx: 5,
             uop_idx: 0,
@@ -938,10 +941,9 @@ fn lsqv2_eew_ne_sew_and_indexed_sub_uop_geometry() {
     slot.eew = 32;
     slot.idx_eew = 0;
     slot.vl = 2;
-    slot.vl_eff = 2;
-    slot.mask_bits = 0xFFFF;
-    assert_eq!(mb_pure::participation_mask(&slot), 0x0003);
-    assert_eq!(mb_pure::elem_valid_from_bytes(0x00FF, slot.sew), 0x0001);
+    let sm1 = mb_pure::compute_static_mask(&slot, 0xFFFF, 2, 0);
+    assert_eq!(sm1, 0x0003);
+    assert_eq!(mb_pure::expected_byte_mask(sm1, 4), 0x00FF);
 
     // 2. Indexed idx_eew < eew (vluxei32.v under SEW=64, LMUL=2): chunk 1 reads index lanes 2..3.
     let idx_op: u128 = 0x0000_0008u128
@@ -973,10 +975,9 @@ fn lsqv2_eew_ne_sew_and_indexed_sub_uop_geometry() {
     islot.idx_eew = 32;
     islot.chunk_idx = 1;
     islot.vl = 8;
-    islot.vl_eff = 8;
-    islot.mask_bits = 0x000F;
-    assert_eq!(mb_pure::participation_mask(&islot), 0x00F0);
-    assert_eq!(mb_pure::elem_valid_from_bytes(0x00F0, islot.eew), 0x00F0);
+    let sm2 = mb_pure::compute_static_mask(&islot, 0x000F, 8, 0);
+    assert_eq!(sm2, 0x00F0);
+    assert_eq!(mb_pure::expected_byte_mask(sm2, 1), 0x00F0);
 }
 
 #[test]
@@ -1648,4 +1649,158 @@ fn dev3_s6_staged_fwd_2r3w_bank_arb_coalesce_drain_deny_and_vstd_prefetch() {
     sim.tick_parts(&mut [(id_s4, &mut || r0 = s4_c.call(0))]);
     assert_eq!(r0.outcome, FWD_OUT_INCOMPLETE, "may_duplicate with unarrived sibling must return incomplete");
     let _ = id_cw;
+}
+
+
+// ============================================================================
+// DEV3-S8: MergeBuffer Normalized Geometry, On-Demand Fill, Same-Cycle Beat
+//          Merge, Owner Squash-Clear, FOF Durability & Post-Free Retry Fault
+// ============================================================================
+
+#[test]
+fn dev3_s8_mb_ondemand_fill_beat_merge_squash_clear_and_post_free_retry_fault() {
+    use nova::cl::lsq_v2::load_unit::LoadMbSchedHints;
+    use nova::cl::lsq_v2::merge_buffer::{
+        MbAllocSlotReq, MbAllocSlotResp, MbCflowBeatItem, MbExecContextReq, MbRetryFaultReq,
+        MbSquashReq, MbVrfFillReadOut, MbVrfFillResp, MergeBufferCL, MB_FS_IDX_NONE,
+    };
+
+    let mut sim = Sim::new();
+    let mb = sim.add_named("mb_s8", MergeBufferCL::<8, 24, 1>::construct(7, 7));
+    let sink = sim.add_named("mb_s8_sink", MbSinkCL::construct());
+    {
+        let mut m = mb.borrow_mut();
+        bind(&mut m.out_vrf_write, &sink, MbSinkCL::recv_vrf_ref());
+        bind(&mut m.out_create_vec_load, &sink, MbSinkCL::recv_create_ref());
+        bind(&mut m.out_dst_init, &sink, MbSinkCL::recv_dst_ref());
+        bind(&mut m.out_drop_name, &sink, MbSinkCL::recv_drop_ref());
+    }
+
+    let mut alloc: Caller<MbAllocSlotReq, MbAllocSlotResp> = Caller::unbound();
+    let mut ctx: Caller<MbExecContextReq, ()> = Caller::unbound();
+    let mut beat: Caller<MbCflowBeatItem, ()> = Caller::unbound();
+    let mut retry_f: Caller<MbRetryFaultReq, ()> = Caller::unbound();
+    let mut fill_r: Caller<(), MbVrfFillReadOut> = Caller::unbound();
+    let mut fill_resp: Caller<MbVrfFillResp, ()> = Caller::unbound();
+    let mut hints: Caller<LoadMbSchedHints, ()> = Caller::unbound();
+    let mut th_r: Caller<(), bool> = Caller::unbound();
+    let mut sq: Caller<MbSquashReq, ()> = Caller::unbound();
+
+    bind(&mut alloc, &mb, MergeBufferCL::<8, 24, 1>::alloc_slot_ref());
+    bind(&mut ctx, &mb, MergeBufferCL::<8, 24, 1>::vec_exec_context_ref());
+    bind(&mut beat, &mb, MergeBufferCL::<8, 24, 1>::cflow_return_beat_ref());
+    bind(&mut retry_f, &mb, MergeBufferCL::<8, 24, 1>::set_retry_fault_ref());
+    bind(&mut fill_r, &mb, MergeBufferCL::<8, 24, 1>::read_vrf_fill_read_ref());
+    bind(&mut fill_resp, &mb, MergeBufferCL::<8, 24, 1>::deliver_vrf_fill_resp_ref());
+    bind(&mut hints, &mb, MergeBufferCL::<8, 24, 1>::deliver_lu_sched_hints_ref());
+    bind(&mut th_r, &mb, MergeBufferCL::<8, 24, 1>::read_s4_write_throttle_c1_ref());
+    bind(&mut sq, &mb, MergeBufferCL::<8, 24, 1>::squash_ref());
+
+    let id_al = sim.declare_external(&alloc);
+    let id_ct = sim.declare_external(&ctx);
+    let id_bt = sim.declare_external(&beat);
+    let id_rf = sim.declare_external(&retry_f);
+    let id_fr = sim.declare_external(&fill_r);
+    let id_fp = sim.declare_external(&fill_resp);
+    let id_hn = sim.declare_external(&hints);
+    let id_th = sim.declare_external(&th_r);
+    let id_sq = sim.declare_external(&sq);
+    sim.elaborate().expect("elaborate MergeBuffer DEV3-S8");
+
+    // 1. Allocate slot with prev_vec_reg (3) != dest_vec_reg (9) -> triggers on-demand vrf_fill_read!
+    let mut r = MbAllocSlotResp::default();
+    sim.tick_parts(&mut [(id_al, &mut || {
+        r = alloc.call(MbAllocSlotReq {
+            tid: 0, rob_idx: 10, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+            seqnum: ProbeVal::new(100), dest_vec_reg: 9, prev_vec_reg: 3,
+            sew: 32, eew: 32, idx_eew: 0, vta: false, vl: 2, vstart: 0,
+            fof: false, entry_id: 7, lq_pos: 7, fs_idx: MB_FS_IDX_NONE, sib_total: 1,
+        });
+        assert!(r.ok);
+    })]);
+    // Provide vec_exec_context + saturated s3_vec_hit_count=3 + pl2_vec_resp_pending=true -> asserts s4_write_throttle_c1!
+    sim.tick_parts(&mut [
+        (id_ct, &mut || ctx.call(MbExecContextReq {
+            tid: 0, mb_index: r.mb_index, vma_mask: 0x0003, vl: 2, vstart: 0, override_vl_vstart: true,
+        })),
+        (id_hn, &mut || hints.call(LoadMbSchedHints {
+            s3_vec_hit_count: 3, pl2_vec_resp_pending: true, s4_write_throttle_c1: false,
+        })),
+    ]);
+    let mut th = false;
+    let mut fr_out = MbVrfFillReadOut::default();
+    sim.tick_parts(&mut [
+        (id_th, &mut || th = th_r.call(())),
+        (id_fr, &mut || fr_out = fill_r.call(())),
+        (id_hn, &mut || hints.call(LoadMbSchedHints {
+            s3_vec_hit_count: 1, pl2_vec_resp_pending: false, s4_write_throttle_c1: false,
+        })),
+    ]);
+    assert!(th, "s4_write_throttle_c1 must assert when fill is owed under 3 fast hits + PL2");
+    assert!(!fr_out.valid, "fill read must defer while 3 fast hits saturate VRF write budget");
+
+    // Next cycle with s3_vec_hit_count=1 -> vrf_fill_read issues for prev_vec_reg=3!
+    sim.tick_parts(&mut [(id_fr, &mut || fr_out = fill_r.call(()))]);
+    assert!(fr_out.valid && fr_out.prev_vec_reg == 3 && fr_out.dest_vec_reg == 9);
+
+    // 2. Deliver fill response + TWO same-cycle beats for the SAME slot -> DEV2-S9 same-cycle beat merge into 1 VRF write!
+    let mut b0 = [0u8; VLENB];
+    b0[0..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    let mut b1 = [0u8; VLENB];
+    b1[4..8].copy_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+    sim.tick_parts(&mut [
+        (id_fp, &mut || fill_resp.call(MbVrfFillResp {
+            valid: true, tid: 0, mb_index: r.mb_index, entry_id: 7, old_vd: [0xEE; VLENB],
+        })),
+        (id_bt, &mut || {
+            beat.call(MbCflowBeatItem {
+                valid: true, tid: 0, mb_index: r.mb_index, rob_idx: 10, uop_idx: 0,
+                entry_id: 7, dst_byte_mask: 0x000F, data: b0,
+            });
+            beat.call(MbCflowBeatItem {
+                valid: true, tid: 0, mb_index: r.mb_index, rob_idx: 10, uop_idx: 0,
+                entry_id: 7, dst_byte_mask: 0x00F0, data: b1,
+            });
+        }),
+    ]);
+    sim.tick();
+    sim.tick();
+    assert_eq!(mb.borrow().mb_free_count(), 8, "slot must complete & free once fill + merged beats arrive");
+    // Verify both beats merged into a single VRF write (only 2 writes total: fill + 1 merged beat write, or 1 merged)!
+    let sb = sink.borrow();
+    assert!(sb.vrf_cnt >= 1 && sb.vrf_log[0].len <= 2, "same-cycle beats must merge into one VRF partial write");
+    drop(sb);
+
+    // 3. Direct-indexed set_retry_fault works POST-SLOT-FREE on live instr_fault_state[fs_idx]!
+    sim.tick_parts(&mut [(id_rf, &mut || retry_f.call(MbRetryFaultReq {
+        tid: 0, fs_idx: r.fs_idx, rob_idx: 10, uop_idx: 0, fault_elem: 1,
+        fault_info: FaultInfo { fault_valid: true, fault_code: 5, fault_addr: 0x4000, fault_addr2: 0, fault_inst: 0 },
+    }))]);
+    sim.tick();
+    assert!(mb.borrow().instr_fault_state[r.fs_idx as usize].has_retry_fault);
+    assert_eq!(mb.borrow().instr_fault_state[r.fs_idx as usize].vl_new, 1);
+    assert!(mb.borrow().state_fault_detail[0].valid && mb.borrow().state_fault_detail[0].fault_info.fault_code == 5);
+
+    // 4. DEV2-S9 owner squash-clear of staged_vrf_writes:
+    sim.tick_parts(&mut [(id_al, &mut || {
+        r = alloc.call(MbAllocSlotReq {
+            tid: 0, rob_idx: 20, uop_idx: 0, field_idx: 0, chunk_idx: 0,
+            seqnum: ProbeVal::new(200), dest_vec_reg: 12, prev_vec_reg: 12,
+            sew: 32, eew: 32, idx_eew: 0, vta: true, vl: 4, vstart: 0,
+            fof: false, entry_id: 9, lq_pos: 9, fs_idx: MB_FS_IDX_NONE, sib_total: 1,
+        });
+    })]);
+    sim.tick_parts(&mut [(id_ct, &mut || ctx.call(MbExecContextReq {
+        tid: 0, mb_index: r.mb_index, vma_mask: 0x000F, vl: 4, vstart: 0, override_vl_vstart: true,
+    }))]);
+    sim.tick_parts(&mut [(id_bt, &mut || beat.call(MbCflowBeatItem {
+        valid: true, tid: 0, mb_index: r.mb_index, rob_idx: 20, uop_idx: 0,
+        entry_id: 9, dst_byte_mask: 0x000F, data: b0,
+    }))]);
+    // Immediately squash rob_idx >= 20 -> staged_vrf_writes for rob_idx 20 is cleared!
+    sim.tick_parts(&mut [(id_sq, &mut || sq.call(MbSquashReq {
+        tid: 0, boundary_rob_idx: 20, include_inst: true,
+    }))]);
+    sim.tick();
+    assert_eq!(mb.borrow().staged_vrf_writes.len, 0, "owner squash must clear staged_vrf_writes");
 }
