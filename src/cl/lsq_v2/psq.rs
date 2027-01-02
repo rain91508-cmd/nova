@@ -4,11 +4,11 @@
 //! and head-early per-uop drain engine (`docs/spec/block/LSQv2_PhysicalStoreQueue_SubBlock_Spec.md`).
 
 use crate::cl::lsq_v2::config::{
-    DCACHE_WRITE_PORTS, DEFERRED_FIRE_PORTS, LOAD_PORTS, MAX_FLOW_NUM, STORE_ADDR_PORTS,
-    STORE_DATA_PORTS, STORE_INSERT_PORTS, TLB_TXN_SLOTS, VLENB, VSTORE_ADDR_PORTS,
-    VSTORE_DATA_PORTS,
+    DCACHE_WRITE_PORTS, DEFERRED_FIRE_PORTS, LOAD_PORTS, MAX_FLOW_NUM, P0_SLOTS, PSQ_BANKS,
+    PSQ_CLEAN_NODES_PER_CYCLE, PSQ_WALK_CHUNK, STORE_ADDR_PORTS, STORE_DATA_PORTS,
+    STORE_INSERT_PORTS, TLB_TXN_SLOTS, VLENB, VSTORE_ADDR_PORTS, VSTORE_DATA_PORTS,
 };
-use crate::cl::lsq_v2::lq_support::{self, FreeListState, ENTRY_MASK_EMPTY};
+use crate::cl::lsq_v2::lq_support::{self, EntryMask, FreeListState, ENTRY_MASK_EMPTY};
 use crate::cl::lsq_v2::types::{
     self, BankByteEntry, CflowBeat, ASYNC_FAULT_NC_STORE_COMP, BANK_BYTE_EMPTY, CFLOW_BEAT_EMPTY,
     CMD_ATOM_W, CMD_CBO_M, CMD_ST,
@@ -43,6 +43,23 @@ pub const FWD_OUT_CBO_BLOCKED: u8 = 4;
 
 pub const PSQ_STA_PORTS: usize = STORE_ADDR_PORTS + VSTORE_ADDR_PORTS; // 3
 pub const PSQ_STD_PORTS: usize = STORE_DATA_PORTS + VSTORE_DATA_PORTS; // 3
+pub const PSQ_BANK_MAX_CAP: usize = 32;
+pub const PSQ_BANK_WRITE_BUDGET: usize =
+    (PSQ_STA_PORTS + PSQ_STD_PORTS + PSQ_BANKS - 1) / PSQ_BANKS; // 3 at parity
+pub const PSQ_REDIR_Q_DEPTH: usize = 10;
+/// 4-bit allocation generation mask (modulus 16 > P0_SLOTS + 4 = 8, LSQ-73).
+pub const PSQ_ALLOC_GEN_MASK: u8 = 0x0F;
+
+const PSQ_BANK_FL_BOOT: FreeListState<PSQ_BANK_MAX_CAP> = FreeListState {
+    list: [0; PSQ_BANK_MAX_CAP],
+    head: 0,
+    tail: 0,
+    count: 0,
+    reg_count: 0,
+    free_mask: ENTRY_MASK_EMPTY,
+    allocated: ENTRY_MASK_EMPTY,
+    boot: true,
+};
 
 /// One physical PSQ cflow entry (PSQ §2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
@@ -79,7 +96,7 @@ pub struct PsqEntry {
     pub amo_state: u8,
     pub in_flight: bool,
     pub raw_check_settled: bool,
-    pub alloc_gen: u8, // 3-bit generation counter
+    pub alloc_gen: u8, // 4-bit generation counter (LSQ-73)
     pub cancel_marked: bool,
 }
 
@@ -153,6 +170,14 @@ pub struct PsqUopMeta {
     pub lq_snap_pos: u64,
     pub link_head: u32,
     pub link_tail: u32,
+    /// Frontier summary counters & 3 decoded ready flags (LSQ-66/67; no stored resp_rdy).
+    pub valid_addr_cnt: u8,
+    pub data_valid_cnt: u8,
+    pub raw_settled_cnt: u8,
+    pub has_exception: bool,
+    pub addr_rdy: bool,
+    pub data_rdy: bool,
+    pub raw_rdy: bool,
 }
 
 pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
@@ -173,7 +198,122 @@ pub const PSQ_UOP_META_EMPTY: PsqUopMeta = PsqUopMeta {
     lq_snap_pos: 0,
     link_head: PSQ_IDX_NONE,
     link_tail: PSQ_IDX_NONE,
+    valid_addr_cnt: 0,
+    data_valid_cnt: 0,
+    raw_settled_cnt: 0,
+    has_exception: false,
+    addr_rdy: false,
+    data_rdy: false,
+    raw_rdy: false,
 };
+
+/// One queued range in `state_redirect_clean[tid]` (PSQ §2/§3.7, LSQ-35).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqRedirectRange {
+    pub valid: bool,
+    pub lo: u64,
+    pub cursor: u64,
+    pub hi: u64,
+}
+
+pub const PSQ_REDIRECT_RANGE_EMPTY: PsqRedirectRange = PsqRedirectRange {
+    valid: false,
+    lo: 0,
+    cursor: 0,
+    hi: 0,
+};
+
+/// Chunked window-cancel state per thread (PSQ §2/§3.1, LSQ-37/67).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqWindowCancelState {
+    pub mask: EntryMask,
+    pub valid: bool,
+    pub lo: u64,
+    pub cursor: u64,
+    pub hi: u64,
+    pub node_cursor: u32,
+}
+
+pub const PSQ_WINDOW_CANCEL_EMPTY: PsqWindowCancelState = PsqWindowCancelState {
+    mask: ENTRY_MASK_EMPTY,
+    valid: false,
+    lo: 0,
+    cursor: 0,
+    hi: 0,
+    node_cursor: PSQ_IDX_NONE,
+};
+
+/// Interlocked detached tail free cursor for > PsqCleanNodesPerCycle replay-free chains (LSQ-84/90).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqDetachedCursor {
+    pub valid: bool,
+    pub tid: usize,
+    pub vsq_pos: u64,
+    pub node: u32,
+    pub remaining_nodes: usize,
+}
+
+pub const PSQ_DETACHED_CURSOR_EMPTY: PsqDetachedCursor = PsqDetachedCursor {
+    valid: false,
+    tid: 0,
+    vsq_pos: 0,
+    node: PSQ_IDX_NONE,
+    remaining_nodes: 0,
+};
+
+/// Two-cycle s0->s1 victim presearch register (PSQ §3.1, LSQ-29).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqPresearchState {
+    pub valid: bool,
+    pub tid: usize,
+    pub w_pos: u64,
+    pub mask: EntryMask,
+    pub rescanned: bool,
+}
+
+pub const PSQ_PRESEARCH_STATE_EMPTY: PsqPresearchState = PsqPresearchState {
+    valid: false,
+    tid: 0,
+    w_pos: 0,
+    mask: ENTRY_MASK_EMPTY,
+    rescanned: false,
+};
+
+/// STA s0 presearch request (PSQ §3.1, LSQ-29).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqPresearchS0Req {
+    pub tid: usize,
+    pub waiting_vsq_pos: u64,
+    pub remaining_cflows: usize,
+}
+
+/// Identity-only §3.9 preselection register (PSQ §2/§3.9, LSQ-36).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
+pub struct PsqPreselectCandidate {
+    pub valid: bool,
+    pub ps_idx: usize,
+    pub tid: usize,
+    pub vsq_id: u32,
+    pub alloc_gen: u8,
+}
+
+pub const PSQ_PRESELECT_CANDIDATE_EMPTY: PsqPreselectCandidate = PsqPreselectCandidate {
+    valid: false,
+    ps_idx: 0,
+    tid: 0,
+    vsq_id: 0,
+    alloc_gen: 0,
+};
+
+/// Optional VSQ walk hints (dealloc clamp & O(1) marked-range jump, PSQ §3.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PsqVsqWalkHints<const NT: usize = 1> {
+    pub dealloc_ptr: [u64; NT],
+    pub enq_ptr: [u64; NT],
+    pub marked_valid: [bool; NT],
+    pub marked_lo: [u64; NT],
+    pub marked_hi: [u64; NT],
+}
 
 /// One slot in the 16-entry global store TLB transaction table (PSQ §2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -313,6 +453,8 @@ pub struct PsqWriteAddrResp {
     /// vstd reuse latch.
     pub park_reused: bool,
     pub reuse_elem_set: [u8; MAX_FLOW_NUM],
+    /// True when bank write-grant budget (3W/bank) denied this call (not free_list_empty, LSQ-84).
+    pub bank_stalled: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -347,6 +489,10 @@ pub struct PsqReplaySearchResp {
     pub found: bool,
     pub victim_vsq_id: u32,
     pub victim_vsq_pos: u64,
+    /// True when interlocked on an active detached_free_cursor (LSQ-84).
+    pub interlocked: bool,
+    /// True when s0->s1 presearch recheck failed on first attempt and requests 1 rescan (LSQ-29).
+    pub rescan_needed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
@@ -614,30 +760,22 @@ pub const PSQ_ASYNC_FAULT_EMPTY: PsqAsyncFaultOut = PsqAsyncFaultOut {
 /// Live head PSQ entry snapshot for Parent SC verdict poll & AMO RMW resolution (S2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ClTrace)]
 pub struct PsqFrontiers {
+    /// Exclusive first-unproven `F` age keys (PSQ §3.8, LSQ-49):
+    /// snapshot test `is_not_before(F, S)`, named-store test `is_after(F, X)`.
     pub st_addr_ready: u32,
     pub data_ready: u32,
     pub drain: u32,
     pub visibility: u32,
-    /// Oldest holding position per fold, or the tip when
-    /// no entry holds. The published key is the min-1
-    /// form `age_key(hold_pos - 1)`, or `age_key(tip)`
-    /// when no entry holds (the passed-everything
-    /// sentinel consumers test with `is_not_before`).
+    pub resp_frontier: u32,
     pub st_addr_ready_pos: u64,
     pub data_ready_pos: u64,
     pub drain_pos: u64,
     pub visibility_pos: u64,
+    pub resp_frontier_pos: u64,
     pub tip_pos: u64,
     pub sq_empty: bool,
-    /// Oldest VSQ position holding `retire_ready`
-    /// (PSQ §3.8), or the tip when no entry holds it.
-    /// Positions below it are retire-ready.
     pub retire_ready_pos: u64,
-    /// Oldest VSQ position holding `psq_cmt_ptr`
-    /// (PSQ §3.8 full-residency fold), or the tip.
     pub psq_cmt_ptr: u64,
-    /// canWB-marked, not-yet-drained uops of this tid
-    /// (Parent §2 `state_stores_to_wb` count form).
     pub stores_to_wb: usize,
 }
 
@@ -646,10 +784,12 @@ pub const PSQ_FRONTIERS_EMPTY: PsqFrontiers = PsqFrontiers {
     data_ready: 0,
     drain: 0,
     visibility: 0,
+    resp_frontier: 0,
     st_addr_ready_pos: 0,
     data_ready_pos: 0,
     drain_pos: 0,
     visibility_pos: 0,
+    resp_frontier_pos: 0,
     tip_pos: 0,
     sq_empty: true,
     retire_ready_pos: 0,
@@ -742,17 +882,71 @@ pub struct PhysicalStoreQueueCL<
     pub entries: [PsqEntry; PSQ_SZ],
     #[state(default = [PSQ_UOP_META_EMPTY; VSQ_SZ])]
     pub uop_meta: [PsqUopMeta; VSQ_SZ],
-    #[state(default = FreeListState {
-        list: [0; PSQ_SZ],
-        head: 0,
-        tail: 0,
-        count: 0,
-        reg_count: 0,
-        free_mask: ENTRY_MASK_EMPTY,
-        allocated: ENTRY_MASK_EMPTY,
-        boot: true,
-    })]
-    pub free_list: FreeListState<PSQ_SZ>,
+    #[state(default = [PSQ_BANK_FL_BOOT; PSQ_BANKS])]
+    pub bank_free_lists: [FreeListState<PSQ_BANK_MAX_CAP>; PSQ_BANKS],
+    #[state(default = 0)]
+    pub alloc_bank_rr: usize,
+
+    // Dual monotonic response-tracking planes (PSQ §2/§3.5, LSQ-66/79):
+    // separate arrays so accept and response never share write ports.
+    #[state(default = [0; VSQ_SZ])]
+    pub beats_accepted: [u8; VSQ_SZ],
+    #[state(default = [0; VSQ_SZ])]
+    pub beats_responded: [u8; VSQ_SZ],
+    #[state(default = [false; VSQ_SZ])]
+    pub resp_sealed: [bool; VSQ_SZ],
+
+    // Stored chunked exclusive-F frontier pointers (PSQ §3.8, LSQ-49/67/79).
+    #[state(default = [0; NT])]
+    pub state_frontier_st_addr: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_frontier_data: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_frontier_drain: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_frontier_vis: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_frontier_retire: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_frontier_resp: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_psq_cmt_ptr: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_dealloc_ptr: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_enq_ptr: [u64; NT],
+    #[state(default = [false; NT])]
+    pub state_marked_valid: [bool; NT],
+    #[state(default = [0; NT])]
+    pub state_marked_lo: [u64; NT],
+    #[state(default = [0; NT])]
+    pub state_marked_hi: [u64; NT],
+
+    // Chunked redirect_clean, window_cancel & interlocked detached_free_cursor (LSQ-35/37/67/84/90).
+    #[state(default = [[PSQ_REDIRECT_RANGE_EMPTY; PSQ_REDIR_Q_DEPTH]; NT])]
+    pub state_redirect_clean: [[PsqRedirectRange; PSQ_REDIR_Q_DEPTH]; NT],
+    #[state(default = [PSQ_IDX_NONE; NT])]
+    pub clean_node_cursor: [u32; NT],
+    #[state(default = [PSQ_WINDOW_CANCEL_EMPTY; NT])]
+    pub state_window_cancel: [PsqWindowCancelState; NT],
+    #[state(default = PSQ_DETACHED_CURSOR_EMPTY)]
+    pub detached_free_cursor: PsqDetachedCursor,
+    /// Physical-free credit debt held by detached_free_cursor (outstanding + detached_debt + free_credits == PSQCredits).
+    #[state(default = 0)]
+    pub detached_debt: usize,
+    /// Observability counter for W34 replay_free fires (victim, self-replay, window-cancel arrival).
+    #[state(default = 0)]
+    pub replay_free_fires: u64,
+
+    // Two-cycle s0->s1 victim presearch & §3.9 preselection registers (LSQ-29, LSQ-36).
+    #[state(default = PSQ_PRESEARCH_STATE_EMPTY)]
+    pub state_presearch: PsqPresearchState,
+    #[state(default = PSQ_PRESELECT_CANDIDATE_EMPTY)]
+    pub state_reissue_candidate: PsqPreselectCandidate,
+    #[state(default = [PSQ_PRESELECT_CANDIDATE_EMPTY; DEFERRED_FIRE_PORTS])]
+    pub state_deferred_candidate: [PsqPreselectCandidate; DEFERRED_FIRE_PORTS],
+    #[state(default = 0)]
+    pub deferred_rr_tid: usize,
 
     // Credit accounting & over-reserve cap (PSQ §2, §3.0).
     #[state(default = 0)]
@@ -887,6 +1081,12 @@ pub struct PhysicalStoreQueueCL<
     pending_ld_wb: PendingBatch<(usize, u64), 4>,
     #[pending]
     pending_drain_ack: PendingBatch<usize, 4>,
+    #[pending]
+    pending_vsq_hints: Pending<PsqVsqWalkHints<NT>>,
+    #[pending]
+    pending_presearch_s0: Pending<PsqPresearchS0Req>,
+    #[pending]
+    pending_presearch_rescan: Pending<PsqPresearchS0Req>,
 
     #[caller]
     pub out_drain_pa: Caller<PsqDrainPaReq, ()>,
@@ -911,8 +1111,21 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 {
     pub fn construct(vsq_id_w: u32) -> Self {
         assert!(VSQ_SZ % NT == 0, "PSQ: VSQ_SZ must divide evenly by NT");
+        assert!(
+            PSQ_SZ % PSQ_BANKS == 0 && PSQ_SZ / PSQ_BANKS <= PSQ_BANK_MAX_CAP,
+            "PSQ: PSQ_SZ must divide evenly by PSQ_BANKS and fit bank cap"
+        );
+        assert!(
+            (1usize << 4) > P0_SLOTS + 4,
+            "PSQ: 4-bit alloc_gen modulus must exceed P0Slots + 4 (LSQ-73)"
+        );
         let mut s = Self::cl_new(vsq_id_w);
-        s.free_list = FreeListState::initialized();
+        let bd = PSQ_SZ / PSQ_BANKS;
+        let mut b = 0;
+        while b < PSQ_BANKS {
+            lq_support::pure::fl_ensure_init_depth(&mut s.bank_free_lists[b], bd);
+            b += 1;
+        }
         s.free_credits = PSQ_SZ + ORB_SZ;
         s.eorn = ORB_SZ;
         s.boot = false;
@@ -926,6 +1139,108 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 {
     fn vsq_pt(&self) -> usize {
         VSQ_SZ / NT
+    }
+
+    fn bank_depth(&self) -> usize {
+        PSQ_SZ / PSQ_BANKS
+    }
+
+    fn slot_bank(&self, ps_idx: usize) -> usize {
+        ps_idx & (PSQ_BANKS - 1)
+    }
+
+    fn make_global_slot(&self, bank: usize, local: usize) -> usize {
+        local * PSQ_BANKS + bank
+    }
+
+    fn is_window_cancelled(&self, tid: usize, vsq_pos: u64) -> bool {
+        let pt = self.vsq_pt();
+        let bit = (vsq_pos as usize) % pt;
+        lq_support::pure::mask_get(self.state_window_cancel[tid].mask, bit)
+    }
+
+    fn total_free_slots(&self) -> usize {
+        let bd = self.bank_depth();
+        let mut sum = 0usize;
+        let mut b = 0;
+        while b < PSQ_BANKS {
+            sum = sum.wrapping_add(lq_support::pure::fl_free_count_depth(
+                &self.bank_free_lists[b],
+                bd,
+            ));
+            b += 1;
+        }
+        sum
+    }
+
+    /// Count pending allocations and bank writes already reserved in this cycle per bank.
+    fn pending_bank_usage(&self) -> ([usize; PSQ_BANKS], [usize; PSQ_BANKS]) {
+        let mut alloc_used = [0usize; PSQ_BANKS];
+        let mut write_used = [0usize; PSQ_BANKS];
+        for (_, slot) in self.pending_waddr.iter() {
+            if *slot < PSQ_SZ {
+                let b = self.slot_bank(*slot);
+                alloc_used[b] = alloc_used[b].wrapping_add(1);
+                write_used[b] = write_used[b].wrapping_add(1);
+            }
+        }
+        for (wd, slot) in self.pending_wdata.iter() {
+            if *slot < PSQ_SZ {
+                let b = self.slot_bank(*slot);
+                alloc_used[b] = alloc_used[b].wrapping_add(1);
+                write_used[b] = write_used[b].wrapping_add(1);
+            } else if (wd.form == WD_FORM_CFLOW || wd.form == WD_FORM_RESOLVE)
+                && wd.entry_or_vsq < PSQ_SZ
+            {
+                let b = self.slot_bank(wd.entry_or_vsq);
+                write_used[b] = write_used[b].wrapping_add(1);
+            }
+        }
+        (alloc_used, write_used)
+    }
+
+    /// Pick a bank for fresh allocation (bank rotation + fallback to other bank, checking write budget).
+    /// Returns `(slot_or_PSQ_SZ, bank_stalled)`.
+    fn preview_bank_alloc(&self) -> (usize, bool) {
+        let bd = self.bank_depth();
+        let (alloc_used, write_used) = self.pending_bank_usage();
+        let total_alloc: usize = {
+            let mut s = 0usize;
+            let mut b = 0;
+            while b < PSQ_BANKS {
+                s = s.wrapping_add(alloc_used[b]);
+                b += 1;
+            }
+            s
+        };
+        let start_b = (self.alloc_bank_rr + total_alloc) & (PSQ_BANKS - 1);
+        let mut any_free = false;
+        let mut step = 0usize;
+        while step < PSQ_BANKS {
+            let b = (start_b + step) & (PSQ_BANKS - 1);
+            let can_fl = lq_support::pure::fl_can_allocate_depth(
+                &self.bank_free_lists[b],
+                bd,
+                0,
+                alloc_used[b],
+                false,
+                MAX_FLOW_NUM,
+            );
+            if can_fl {
+                any_free = true;
+                if write_used[b] < PSQ_BANK_WRITE_BUDGET {
+                    let local = lq_support::pure::fl_allocate_slot_depth(
+                        &self.bank_free_lists[b],
+                        bd,
+                        0,
+                        alloc_used[b],
+                    );
+                    return (self.make_global_slot(b, local), false);
+                }
+            }
+            step += 1;
+        }
+        (PSQ_SZ, any_free)
     }
 
     fn meta_idx(&self, tid: usize, vsq_pos: u64) -> usize {
@@ -1056,6 +1371,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         if !self.uop_meta[mi].live
             || self.uop_meta[mi].vsq_pos != req.vsq_pos
             || self.uop_meta[mi].replay_freed
+            || self.uop_meta[mi].cancelled
+            || self.is_window_cancelled(req.tid, req.vsq_pos)
         {
             return PsqWriteAddrResp {
                 ok: false,
@@ -1064,37 +1381,22 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 alloc_gen: 0,
                 park_reused: false,
                 reuse_elem_set: [0; MAX_FLOW_NUM],
+                bank_stalled: false,
             };
         }
-        // Reserve-on-preview (PSQ section 3.1 preview/confirm,
-        // DEV2 (2)): park reservations count beside write_addr
-        // previews, the returned ps_idx is the slot commit
-        // allocates, and a dropped reservation frees its slot
-        // at commit instead of shifting later allocations.
-        let prior = {
-            let mut n = self.pending_waddr.len();
-            for (_, slot) in self.pending_wdata.iter() {
-                if *slot < PSQ_SZ {
-                    n += 1;
-                }
-            }
-            n
-        };
-        if !lq_support::pure::fl_can_allocate(&self.free_list, 0, prior, false, MAX_FLOW_NUM) {
+        let (slot, bank_stalled) = self.preview_bank_alloc();
+        if slot >= PSQ_SZ {
             return PsqWriteAddrResp {
                 ok: false,
                 ps_idx: PSQ_IDX_NONE,
-                free_list_empty: true,
+                free_list_empty: !bank_stalled,
                 alloc_gen: 0,
                 park_reused: false,
                 reuse_elem_set: [0; MAX_FLOW_NUM],
+                bank_stalled,
             };
         }
-        let slot = lq_support::pure::fl_allocate_slot(&self.free_list, 0, prior);
-        let alloc_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & 0x7;
-        // Park-reuse preview (StoreUnit section 3.1a): the
-        // first cflow of a uop with a resident data-only
-        // park consumes it in place.
+        let alloc_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & PSQ_ALLOC_GEN_MASK;
         let mut park_reused = false;
         if self.uop_meta[mi].addr_arrived_cnt == 0 {
             let mut pi = 0usize;
@@ -1119,6 +1421,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             } else {
                 [0; MAX_FLOW_NUM]
             },
+            bank_stalled: false,
         }
     }
 
@@ -1154,80 +1457,145 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             if m.live
                 && m.vsq_pos == req.entry_or_vsq as u64
                 && !m.replay_freed
+                && !m.cancelled
+                && !self.is_window_cancelled(req.tid, req.entry_or_vsq as u64)
                 && !chain_complete
                 && !park_resident
             {
-                let prior = {
-            let mut n = self.pending_waddr.len();
-            for (_, slot) in self.pending_wdata.iter() {
-                if *slot < PSQ_SZ {
-                    n += 1;
-                }
-            }
-            n
-        };
-                if !lq_support::pure::fl_can_allocate(
-                    &self.free_list,
-                    0,
-                    prior,
-                    false,
-                    MAX_FLOW_NUM,
-                ) {
+                let (slot, _bank_stalled) = self.preview_bank_alloc();
+                if slot >= PSQ_SZ {
                     return true; // Nacked early park (PSQ section 3.2)
                 }
-                reserved = lq_support::pure::fl_allocate_slot(&self.free_list, 0, prior);
+                reserved = slot;
             }
         }
         self.pending_wdata.push((req, reserved));
         false
     }
 
-    /// Combinational single-cycle victim selection (PSQ §3.1) + stages replay-free in commit.
+    /// STA s0 victim presearch: latches window mask `(W, psq_resv_ptr]` without mutating state (PSQ §3.1, LSQ-29).
+    #[callee]
+    pub fn replay_presearch_s0(&mut self, req: PsqPresearchS0Req) {
+        assert!(req.tid < NT, "PSQ::replay_presearch_s0 tid out of range");
+        self.pending_presearch_s0.set(req);
+    }
+
+    /// Optional VSQ walk hints (dealloc_ptr clamp & O(1) marked_range jump, PSQ §3.8).
+    #[callee]
+    pub fn update_vsq_walk_hints(&mut self, hints: PsqVsqWalkHints<NT>) {
+        self.pending_vsq_hints.set(hints);
+    }
+
+    /// Derived response-complete certificate `resp_sealed && beats_accepted == beats_responded` (LSQ-66/79).
+    #[callee]
+    pub fn is_resp_complete(&self, key: (usize, u64)) -> bool {
+        let (tid, vsq_pos) = key;
+        if tid >= NT {
+            return true;
+        }
+        let pt = self.vsq_pt();
+        let mi = tid * pt + ((vsq_pos as usize) % pt);
+        self.resp_sealed[mi] && self.beats_accepted[mi] == self.beats_responded[mi]
+    }
+
+    /// Aggregate free physical PSQ slots across all banks.
+    #[callee]
+    pub fn free_slot_count(&self) -> usize {
+        self.total_free_slots()
+    }
+
+    /// Combinational victim selection (PSQ §3.1) with detached-cursor interlock & s0->s1 recheck + stages commit.
     #[callee]
     pub fn replay_search(&mut self, req: PsqReplaySearchReq) -> PsqReplaySearchResp {
         assert!(req.tid < NT, "PSQ::replay_search tid out of range");
+        if self.detached_free_cursor.valid {
+            return PsqReplaySearchResp {
+                found: false,
+                victim_vsq_id: 0,
+                victim_vsq_pos: 0,
+                interlocked: true,
+                rescan_needed: false,
+            };
+        }
         let pt = self.vsq_pt();
+        let use_presearch = !req.from_park
+            && self.state_presearch.valid
+            && self.state_presearch.tid == req.tid
+            && self.state_presearch.w_pos == req.waiting_vsq_pos;
+
         let mut best_found = false;
         let mut best_pos = 0u64;
         let mut best_id = 0u32;
 
-        // Scan youngest-first in (waiting_vsq_pos,
-        // psq_resv_ptr[tid]] (PSQ §3.1): W itself is not a
-        // victim; the empty arm self-replays W. A data-only
-        // park is eligible by its own entry, with no chain
-        // to test; the canWB term is vacuous for a park.
         let mut p = self.psq_resv_ptr[req.tid];
         while p > req.waiting_vsq_pos + 1 {
             let cand_pos = p - 1;
-            let mi = req.tid * pt + ((cand_pos as usize) % pt);
-            let m = self.uop_meta[mi];
-            let mut has_park = false;
-            let mut pi = 0usize;
-            while pi < PSQ_SZ {
-                let pe = self.entries[pi];
-                if pe.allocated && pe.data_only && pe.tid == req.tid && pe.vsq_pos == cand_pos {
-                    has_park = true;
+            let bit = (cand_pos as usize) % pt;
+            let in_mask = !use_presearch || lq_support::pure::mask_get(self.state_presearch.mask, bit);
+            if in_mask && !self.is_window_cancelled(req.tid, cand_pos) {
+                let mi = req.tid * pt + bit;
+                let m = self.uop_meta[mi];
+                let mut has_park = false;
+                let mut pi = 0usize;
+                while pi < PSQ_SZ {
+                    let pe = self.entries[pi];
+                    if pe.allocated && pe.data_only && pe.tid == req.tid && pe.vsq_pos == cand_pos {
+                        has_park = true;
+                        break;
+                    }
+                    pi += 1;
+                }
+                if m.live
+                    && m.vsq_pos == cand_pos
+                    && !m.can_wb
+                    && !m.cancelled
+                    && (m.link_head != PSQ_IDX_NONE || has_park)
+                {
+                    best_found = true;
+                    best_pos = cand_pos;
+                    best_id = m.vsq_id;
                     break;
                 }
-                pi += 1;
-            }
-            if m.live
-                && m.vsq_pos == cand_pos
-                && !m.can_wb
-                && (m.link_head != PSQ_IDX_NONE || has_park)
-            {
-                best_found = true;
-                best_pos = cand_pos;
-                best_id = m.vsq_id;
-                break;
             }
             p -= 1;
         }
+
+        // If s0 presearch mask came up empty on first attempt, check whether a live victim actually exists
+        // (false-empty mask -> 1 rescan allowed before self-replay arm, LSQ-29).
+        if use_presearch && !best_found && !self.state_presearch.rescanned {
+            let mut p2 = self.psq_resv_ptr[req.tid];
+            while p2 > req.waiting_vsq_pos + 1 {
+                let cand_pos = p2 - 1;
+                let bit = (cand_pos as usize) % pt;
+                if !self.is_window_cancelled(req.tid, cand_pos) {
+                    let mi = req.tid * pt + bit;
+                    let m = self.uop_meta[mi];
+                    if m.live && m.vsq_pos == cand_pos && !m.can_wb && !m.cancelled && m.link_head != PSQ_IDX_NONE {
+                        self.pending_presearch_rescan.set(PsqPresearchS0Req {
+                            tid: req.tid,
+                            waiting_vsq_pos: req.waiting_vsq_pos,
+                            remaining_cflows: 1,
+                        });
+                        return PsqReplaySearchResp {
+                            found: false,
+                            victim_vsq_id: 0,
+                            victim_vsq_pos: 0,
+                            interlocked: false,
+                            rescan_needed: true,
+                        };
+                    }
+                }
+                p2 -= 1;
+            }
+        }
+
         self.pending_replay_search.set(req);
         PsqReplaySearchResp {
             found: best_found,
             victim_vsq_id: best_id,
             victim_vsq_pos: best_pos,
+            interlocked: false,
+            rescan_needed: false,
         }
     }
 
@@ -1523,11 +1891,10 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         self.stores_in_flight
     }
 
-    /// Compute live per-thread PSQ frontiers (PSQ §3.8):
-    /// prefix folds over live metas in VSQ order. Each
-    /// fold's value is its oldest holding entry (min),
-    /// published min-1; settled (drained / zero-participation),
-    /// placeholder, and cancel-marked entries hold no fold.
+    /// Compute per-thread exclusive first-unproven `F` PSQ frontiers (PSQ §3.8, LSQ-49/66/67):
+    /// reads per-VSQ-key decoded ready flags (`addr_rdy`, `data_rdy`, `raw_rdy`), dual monotonic
+    /// beat planes (`beats_accepted == beats_responded` + `resp_sealed`), and `window_cancel` mask
+    /// with ZERO linked-list pointer chasing.
     #[callee]
     pub fn frontiers_read(&self, key: (usize, u64)) -> PsqFrontiers {
         let (tid, tip_pos) = key;
@@ -1548,64 +1915,40 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         let mut hold_vis = u64::MAX;
         let mut hold_retire = u64::MAX;
         let mut hold_cmt = u64::MAX;
+        let mut hold_resp = u64::MAX;
         let mut stores_to_wb = 0usize;
         let mut k = 0usize;
         while k < pt {
-            let m = self.uop_meta[tid * pt + k];
+            let mi = tid * pt + k;
+            let m = self.uop_meta[mi];
             if m.live {
+                let win_c = lq_support::pure::mask_get(self.state_window_cancel[tid].mask, k);
                 let drained_form = m.sta_done && m.link_head == PSQ_IDX_NONE;
-                let settled = drained_form || (m.zero_part && m.link_head == PSQ_IDX_NONE);
+                let settled = !win_c && (drained_form || (m.zero_part && m.link_head == PSQ_IDX_NONE));
                 let placeholder = m.barrier && m.ns_ls_elem_resv == 0;
                 if !settled && !placeholder {
-                    // Cancel-marked stays an sq_empty
-                    // candidate until physical free.
                     any_live = true;
                 }
-                if m.can_wb && m.link_head != PSQ_IDX_NONE && !m.cancelled {
+                if m.can_wb && m.link_head != PSQ_IDX_NONE && !m.cancelled && !win_c {
                     stores_to_wb += 1;
                 }
                 if !m.cancelled {
-                    let mut has_unaddr = !settled && !m.sta_done;
-                    let mut has_undata = !settled && !m.sta_done;
-                    let has_undrain = !settled && (m.link_head != PSQ_IDX_NONE || !m.sta_done);
-                    let mut has_unvis = !settled && !m.sta_done;
-                    let mut resident = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
-                    let mut raw_complete = resident;
-                    let mut cur = m.link_head;
-                    let mut hops = 0usize;
-                    while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
-                        let e = self.entries[cur as usize];
-                        if !e.allocated || e.cancel_marked || e.no_valid_translation {
-                            resident = false;
-                        }
-                        if !e.allocated || e.cancel_marked {
-                            raw_complete = false;
-                        } else if !e.has_exception && !e.raw_check_settled {
-                            raw_complete = false;
-                        }
-                        if e.allocated && !e.cancel_marked && !e.has_exception {
-                            if !e.addr_valid {
-                                has_unaddr = true;
-                            }
-                            if !e.data_valid {
-                                has_undata = true;
-                            }
-                            if !e.raw_check_settled {
-                                has_unvis = true;
-                            }
-                        }
-                        cur = e.link_next;
-                        hops += 1;
+                    let resp_ok = !win_c
+                        && self.resp_sealed[mi]
+                        && self.beats_accepted[mi] == self.beats_responded[mi];
+                    if !resp_ok && m.vsq_pos < hold_resp {
+                        hold_resp = m.vsq_pos;
                     }
-                    if hops != m.ps_ls_elem_latched as usize {
-                        resident = false;
-                        raw_complete = false;
-                    }
+                    let has_unaddr = win_c || (!settled && !m.addr_rdy && !m.has_exception);
+                    let has_undata = win_c || (!settled && !m.data_rdy);
+                    let has_undrain = win_c || (!settled && (m.link_head != PSQ_IDX_NONE || !m.sta_done));
+                    let has_unvis = win_c || (!settled && !m.raw_rdy);
+                    let resident_and_raw = !win_c && (m.addr_rdy || m.has_exception) && m.raw_rdy;
                     if !placeholder && !settled {
-                        if !m.can_wb && !(resident && raw_complete) && m.vsq_pos < hold_retire {
+                        if !m.can_wb && !resident_and_raw && m.vsq_pos < hold_retire {
                             hold_retire = m.vsq_pos;
                         }
-                        if !(resident && raw_complete) && m.vsq_pos < hold_cmt {
+                        if !resident_and_raw && m.vsq_pos < hold_cmt {
                             hold_cmt = m.vsq_pos;
                         }
                     }
@@ -1625,9 +1968,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
             k += 1;
         }
-        // Outstanding beats are drained (accept-completion):
-        // they hold no drain/visibility fold; resp_frontier
-        // (VSQ) tracks their responses for fence/CBO gates.
         let mut oi = 0usize;
         while oi < PSQ_SZ {
             let ob = self.outstanding_beats[oi];
@@ -1636,39 +1976,29 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
             oi = oi.wrapping_add(1);
         }
+        let p_addr = if hold_addr == u64::MAX { tip } else { hold_addr };
+        let p_data = if hold_data == u64::MAX { tip } else { hold_data };
+        let p_drain = if hold_drain == u64::MAX { tip } else { hold_drain };
+        let p_vis = if hold_vis == u64::MAX { tip } else { hold_vis };
+        let p_resp = if hold_resp == u64::MAX { tip } else { hold_resp };
+        let p_retire = if hold_retire == u64::MAX { tip } else { hold_retire };
+        let p_cmt = if hold_cmt == u64::MAX { tip } else { hold_cmt };
+        // Exclusive first-unproven `F` age keys (no min-1 subtraction, PSQ §3.8 / LSQ-49).
         PsqFrontiers {
-            st_addr_ready: if hold_addr == u64::MAX {
-                types::pure::age_key(tip, w)
-            } else {
-                types::pure::age_key(hold_addr.wrapping_sub(1), w)
-            },
-            data_ready: if hold_data == u64::MAX {
-                types::pure::age_key(tip, w)
-            } else {
-                types::pure::age_key(hold_data.wrapping_sub(1), w)
-            },
-            drain: if hold_drain == u64::MAX {
-                types::pure::age_key(tip, w)
-            } else {
-                types::pure::age_key(hold_drain.wrapping_sub(1), w)
-            },
-            visibility: if hold_vis == u64::MAX {
-                types::pure::age_key(tip, w)
-            } else {
-                types::pure::age_key(hold_vis.wrapping_sub(1), w)
-            },
-            st_addr_ready_pos: if hold_addr == u64::MAX { tip } else { hold_addr },
-            data_ready_pos: if hold_data == u64::MAX { tip } else { hold_data },
-            drain_pos: if hold_drain == u64::MAX { tip } else { hold_drain },
-            visibility_pos: if hold_vis == u64::MAX { tip } else { hold_vis },
+            st_addr_ready: types::pure::age_key(p_addr, w),
+            data_ready: types::pure::age_key(p_data, w),
+            drain: types::pure::age_key(p_drain, w),
+            visibility: types::pure::age_key(p_vis, w),
+            resp_frontier: types::pure::age_key(p_resp, w),
+            st_addr_ready_pos: p_addr,
+            data_ready_pos: p_data,
+            drain_pos: p_drain,
+            visibility_pos: p_vis,
+            resp_frontier_pos: p_resp,
             tip_pos: tip,
             sq_empty: !any_live,
-            retire_ready_pos: if hold_retire == u64::MAX {
-                tip
-            } else {
-                hold_retire
-            },
-            psq_cmt_ptr: if hold_cmt == u64::MAX { tip } else { hold_cmt },
+            retire_ready_pos: p_retire,
+            psq_cmt_ptr: p_cmt,
             stores_to_wb,
         }
     }
@@ -1870,7 +2200,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
     #[commit]
     pub fn commit_state(&mut self) {
-        lq_support::pure::fl_ensure_init(&mut self.free_list);
+        let bd = self.bank_depth();
+        let mut b_i = 0;
+        while b_i < PSQ_BANKS {
+            lq_support::pure::fl_ensure_init_depth(&mut self.bank_free_lists[b_i], bd);
+            b_i += 1;
+        }
         if self.boot {
             self.free_credits = PSQ_SZ + ORB_SZ;
             self.eorn = ORB_SZ;
@@ -1878,8 +2213,56 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         }
 
         let pt = self.vsq_pt();
-        let mut free_mask = ENTRY_MASK_EMPTY;
-        let mut alloc_confirmed = 0usize;
+        let mut bank_free_masks = [ENTRY_MASK_EMPTY; PSQ_BANKS];
+        let mut bank_alloc_cnt = [0usize; PSQ_BANKS];
+        // Shared recovery node-free budget across detached_free_cursor, redirect_clean, and window_cancel (LSQ-35/37/84).
+        let mut clean_budget: usize = PSQ_CLEAN_NODES_PER_CYCLE;
+
+        // Consume optional VSQ walk hints (dealloc_ptr clamp & O(1) marked-range jump, PSQ §3.8).
+        if let Some(vh) = self.pending_vsq_hints.try_consume() {
+            let mut t = 0;
+            while t < NT {
+                if vh.dealloc_ptr[t] > self.state_dealloc_ptr[t] {
+                    self.state_dealloc_ptr[t] = vh.dealloc_ptr[t];
+                }
+                if vh.enq_ptr[t] > self.state_enq_ptr[t] {
+                    self.state_enq_ptr[t] = vh.enq_ptr[t];
+                }
+                self.state_marked_valid[t] = vh.marked_valid[t];
+                self.state_marked_lo[t] = vh.marked_lo[t];
+                self.state_marked_hi[t] = vh.marked_hi[t];
+                t += 1;
+            }
+        }
+
+        // Consume s0 victim presearch (or s1 false-empty rescan) request (LSQ-29).
+        let ps0_opt = match self.pending_presearch_rescan.try_consume() {
+            Some(r) => {
+                let _ = self.pending_presearch_s0.try_consume();
+                Some(r)
+            }
+            None => self.pending_presearch_s0.try_consume(),
+        };
+        if let Some(ps0) = ps0_opt {
+            let mut mask = ENTRY_MASK_EMPTY;
+            let mut p = self.psq_resv_ptr[ps0.tid];
+            while p > ps0.waiting_vsq_pos + 1 {
+                let cand_pos = p - 1;
+                let bit = (cand_pos as usize) % pt;
+                mask = lq_support::pure::mask_set(mask, bit);
+                p -= 1;
+            }
+            let was_same = self.state_presearch.valid
+                && self.state_presearch.tid == ps0.tid
+                && self.state_presearch.w_pos == ps0.waiting_vsq_pos;
+            self.state_presearch = PsqPresearchState {
+                valid: true,
+                tid: ps0.tid,
+                w_pos: ps0.waiting_vsq_pos,
+                mask,
+                rescanned: was_same,
+            };
+        }
 
         // Clear previous cycle's forward response buffer.
         let mut f_s = 0;
@@ -1888,7 +2271,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             f_s += 1;
         }
 
-        // 0. Clock the 3-stage settle_record delay lines and apply RAW settle pulses (§2).
+        // 0. Clock the 3-stage settle_record delay lines and apply RAW settle pulses (§2)
+        //    BEFORE new allocations tick 4-bit alloc_gen.
         let settle_in = self.pending_settle.try_consume().unwrap_or(PsqSettlePulsesIn {
             sta_pulse: false,
             deferred_pulse: false,
@@ -1897,7 +2281,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         self.settle_sta_pipe[2] = self.settle_sta_pipe[1];
         self.settle_sta_pipe[1] = self.settle_sta_pipe[0];
         self.settle_sta_pipe[0] = [SETTLE_PAIR_EMPTY; PSQ_STA_PORTS];
-
 
         if settle_in.sta_pulse {
             let mut k = 0;
@@ -1908,14 +2291,24 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     && self.entries[sp.slot].allocated
                     && !self.entries[sp.slot].cancel_marked
                     && self.entries[sp.slot].alloc_gen == sp.alloc_gen
+                    && !self.entries[sp.slot].raw_check_settled
                 {
                     self.entries[sp.slot].raw_check_settled = true;
+                    let e = self.entries[sp.slot];
+                    let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                    if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == e.vsq_pos {
+                        self.uop_meta[mi].raw_settled_cnt =
+                            self.uop_meta[mi].raw_settled_cnt.wrapping_add(1);
+                        let m = self.uop_meta[mi];
+                        let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                        self.uop_meta[mi].raw_rdy =
+                            full_arr && (m.has_exception || m.raw_settled_cnt >= m.ps_ls_elem_latched);
+                    }
                 }
                 k += 1;
             }
         }
         if settle_in.deferred_pulse && self.settle_def_q_len > 0 {
-            // Oldest held pair settles (DEV2-S3 FIFO form).
             let sp = self.settle_def_q[0];
             let mut qi = 1usize;
             while qi < self.settle_def_q_len {
@@ -1928,24 +2321,69 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 && self.entries[sp.slot].allocated
                 && !self.entries[sp.slot].cancel_marked
                 && self.entries[sp.slot].alloc_gen == sp.alloc_gen
+                && !self.entries[sp.slot].raw_check_settled
             {
                 self.entries[sp.slot].raw_check_settled = true;
+                let e = self.entries[sp.slot];
+                let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == e.vsq_pos {
+                    self.uop_meta[mi].raw_settled_cnt =
+                        self.uop_meta[mi].raw_settled_cnt.wrapping_add(1);
+                    let m = self.uop_meta[mi];
+                    let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                    self.uop_meta[mi].raw_rdy =
+                        full_arr && (m.has_exception || m.raw_settled_cnt >= m.ps_ls_elem_latched);
+                }
+            }
+        }
+
+        // 0b. Interlocked detached_free_cursor progress (LSQ-84/90):
+        //     frees up to `clean_budget` detached tail nodes, returning 1 credit per physical free.
+        if self.detached_free_cursor.valid {
+            while clean_budget > 0 && self.detached_free_cursor.node != PSQ_IDX_NONE {
+                let idx = self.detached_free_cursor.node as usize;
+                let nxt = if idx < PSQ_SZ {
+                    self.entries[idx].link_next
+                } else {
+                    PSQ_IDX_NONE
+                };
+                if idx < PSQ_SZ && self.entries[idx].allocated {
+                    self.entries[idx].allocated = false;
+                    self.entries[idx].addr_valid = false;
+                    self.entries[idx].data_valid = false;
+                    self.entries[idx].in_flight = false;
+                    self.entries[idx].cancel_marked = true;
+                    let bk = idx & (PSQ_BANKS - 1);
+                    let loc = idx / PSQ_BANKS;
+                    bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                    if self.detached_debt > 0 {
+                        self.free_credits += 1;
+                        self.detached_debt -= 1;
+                    }
+                    clean_budget -= 1;
+                }
+                self.detached_free_cursor.node = nxt;
+                if self.detached_free_cursor.remaining_nodes > 0 {
+                    self.detached_free_cursor.remaining_nodes -= 1;
+                }
+            }
+            if self.detached_free_cursor.node == PSQ_IDX_NONE {
+                self.detached_free_cursor = PSQ_DETACHED_CURSOR_EMPTY;
             }
         }
 
         // 1. W1a allocation clear listener (born-clean before promotion, PSQ §1.1).
         for wk in self.pending_w1a_clear.drain() {
             let mi = wk.tid * pt + ((wk.vsq_pos as usize) % pt);
-            // Incarnation check: a clear for a dead occupant of
-            // this meta slot never clears the live meta.
             if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == wk.vsq_pos {
                 self.uop_meta[mi] = PSQ_UOP_META_EMPTY;
+                self.beats_accepted[mi] = 0;
+                self.beats_responded[mi] = 0;
+                self.resp_sealed[mi] = false;
             }
         }
 
-        // 2. redirect_clean mark & frontier re-base (PSQ §3.7).
-        // Batched: every redirect presented this cycle applies;
-        // the list also gates step-12 write_addr drops.
+        // 2. redirect_clean range latch + I19 frontier re-base + chunked clean walk (PSQ §3.7, LSQ-35).
         let mut redirs = [PSQ_REDIRECT_CLEAN_EMPTY; 4];
         let mut redir_len = 0usize;
         for rc in self.pending_redirect.drain() {
@@ -1956,81 +2394,211 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         while redir_i < redir_len {
             let rc = redirs[redir_i];
             redir_i += 1;
-            // Re-base reservation pointer by I19 min-rule.
+            let hi = if self.state_enq_ptr[rc.tid] > self.psq_resv_ptr[rc.tid] {
+                self.state_enq_ptr[rc.tid]
+            } else {
+                self.psq_resv_ptr[rc.tid]
+            };
+            // I19 min-rule re-base on resv_ptr and the 6 stored frontiers (never psq_cmt_ptr).
             if rc.vsq_snap_pos < self.psq_resv_ptr[rc.tid] {
                 self.psq_resv_ptr[rc.tid] = rc.vsq_snap_pos;
             }
-            let mut i = 0;
-            while i < PSQ_SZ {
-                let e = self.entries[i];
-                if e.allocated && e.tid == rc.tid && e.vsq_pos >= rc.vsq_snap_pos {
-                    let mi = rc.tid * pt + ((e.vsq_pos as usize) % pt);
-                    if e.in_flight {
-                        // Beat already issued downstream
-                        // (section 3.5 pop-on-accept): the
-                        // accept pops it; cancel must not
-                        // free or double-pay its credit.
-                        i += 1;
-                        continue;
-                    }
-                    assert!(
-                        !self.uop_meta[mi].can_wb,
-                        "PSQ::redirect_clean attempted to cancel a canWB entry"
-                    );
-                    self.entries[i].allocated = false;
-                    self.entries[i].addr_valid = false;
-                    self.entries[i].data_valid = false;
-                    self.entries[i].has_exception = false;
-                    self.entries[i].no_valid_translation = false;
-                    self.entries[i].in_flight = false;
-                    self.entries[i].cancel_marked = true;
-                    free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, i);
-                    // Per-entry cancel free pays 1 credit (except data-only park, §3.0, §3.7).
-                    if !e.data_only && self.uop_meta[mi].ns_ls_elem_resv > 0 {
-                        self.uop_meta[mi].ns_ls_elem_resv -= 1;
-                        self.free_credits += 1;
-                        self.outstanding_credits[rc.tid] -= 1;
-                    }
-                    // Void settle_record pairs for this slot.
-                    let mut stg = 0;
-                    while stg < 3 {
-                        let mut p = 0;
-                        while p < PSQ_STA_PORTS {
-                            if self.settle_sta_pipe[stg][p].valid
-                                && self.settle_sta_pipe[stg][p].slot == i
-                            {
-                                self.settle_sta_pipe[stg][p] = SETTLE_PAIR_EMPTY;
-                            }
-                            p += 1;
-                        }
-                        stg += 1;
-                    }
-                    // Held deferred settle pairs for this
-                    // slot stay in the FIFO: the RAW pulse
-                    // still arrives and the apply arm drops
-                    // it on cancel_marked/alloc_gen, keeping
-                    // pulse-to-pair order exact.
-                    self.entries[i].deferred_pending = false;
-
-                }
-                i += 1;
+            if rc.vsq_snap_pos < self.state_frontier_st_addr[rc.tid] {
+                self.state_frontier_st_addr[rc.tid] = rc.vsq_snap_pos;
             }
-            // Clear sta_done & link_head and mark replay_freed on canceled meta records
-            // so in-flight STA cflows from StoreUnit.sta_s1 arriving before cancel_return
-            // cannot allocate orphaned PSQ entries.
+            if rc.vsq_snap_pos < self.state_frontier_data[rc.tid] {
+                self.state_frontier_data[rc.tid] = rc.vsq_snap_pos;
+            }
+            if rc.vsq_snap_pos < self.state_frontier_drain[rc.tid] {
+                self.state_frontier_drain[rc.tid] = rc.vsq_snap_pos;
+            }
+            if rc.vsq_snap_pos < self.state_frontier_vis[rc.tid] {
+                self.state_frontier_vis[rc.tid] = rc.vsq_snap_pos;
+            }
+            if rc.vsq_snap_pos < self.state_frontier_retire[rc.tid] {
+                self.state_frontier_retire[rc.tid] = rc.vsq_snap_pos;
+            }
+            if rc.vsq_snap_pos < self.state_frontier_resp[rc.tid] {
+                self.state_frontier_resp[rc.tid] = rc.vsq_snap_pos;
+            }
+            // Immediate logical death on meta records + clear overlapping window_cancel bits.
             let mut m_i = 0;
             while m_i < pt {
                 let mi = rc.tid * pt + m_i;
                 if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos >= rc.vsq_snap_pos {
                     self.uop_meta[mi].cancelled = true;
-                    self.uop_meta[mi].sta_done = false;
-                    self.uop_meta[mi].addr_arrived_cnt = 0;
                     self.uop_meta[mi].replay_freed = true;
-                    self.uop_meta[mi].link_head = PSQ_IDX_NONE;
-                    self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
+                    self.state_window_cancel[rc.tid].mask =
+                        lq_support::pure::mask_clear(self.state_window_cancel[rc.tid].mask, m_i);
                 }
                 m_i += 1;
             }
+            // Merge into overlapping/touching queued range or append to state_redirect_clean[tid].
+            if rc.vsq_snap_pos < hi {
+                let mut merged = false;
+                let mut q_i = 0usize;
+                while q_i < PSQ_REDIR_Q_DEPTH {
+                    let qr = self.state_redirect_clean[rc.tid][q_i];
+                    if qr.valid && rc.vsq_snap_pos <= qr.hi && hi >= qr.lo {
+                        if rc.vsq_snap_pos < qr.lo {
+                            self.state_redirect_clean[rc.tid][q_i].lo = rc.vsq_snap_pos;
+                            if rc.vsq_snap_pos < qr.cursor {
+                                self.state_redirect_clean[rc.tid][q_i].cursor = rc.vsq_snap_pos;
+                            }
+                        }
+                        if hi > qr.hi {
+                            self.state_redirect_clean[rc.tid][q_i].hi = hi;
+                        }
+                        merged = true;
+                        break;
+                    }
+                    q_i += 1;
+                }
+                if !merged {
+                    let mut q_j = 0usize;
+                    while q_j < PSQ_REDIR_Q_DEPTH {
+                        if !self.state_redirect_clean[rc.tid][q_j].valid {
+                            self.state_redirect_clean[rc.tid][q_j] = PsqRedirectRange {
+                                valid: true,
+                                lo: rc.vsq_snap_pos,
+                                cursor: rc.vsq_snap_pos,
+                                hi,
+                            };
+                            break;
+                        }
+                        q_j += 1;
+                    }
+                }
+            }
+        }
+
+        // Chunked redirect_clean walk: up to PSQ_WALK_CHUNK positions & clean_budget nodes/cycle.
+        let mut rc_t = 0usize;
+        while rc_t < NT && clean_budget > 0 {
+            if self.state_redirect_clean[rc_t][0].valid {
+                let mut pos_done = 0usize;
+                while pos_done < PSQ_WALK_CHUNK
+                    && clean_budget > 0
+                    && self.state_redirect_clean[rc_t][0].cursor
+                        < self.state_redirect_clean[rc_t][0].hi
+                {
+                    let cur_pos = self.state_redirect_clean[rc_t][0].cursor;
+                    let mi = rc_t * pt + ((cur_pos as usize) % pt);
+                    let mut chain_finished = true;
+                    if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == cur_pos {
+                        let mut node = if self.clean_node_cursor[rc_t] != PSQ_IDX_NONE {
+                            self.clean_node_cursor[rc_t]
+                        } else {
+                            self.uop_meta[mi].link_head
+                        };
+                        while node != PSQ_IDX_NONE && clean_budget > 0 {
+                            let idx = node as usize;
+                            let nxt = if idx < PSQ_SZ {
+                                self.entries[idx].link_next
+                            } else {
+                                PSQ_IDX_NONE
+                            };
+                            if idx < PSQ_SZ && self.entries[idx].allocated {
+                                let e = self.entries[idx];
+                                if !e.in_flight {
+                                    assert!(
+                                        !self.uop_meta[mi].can_wb,
+                                        "PSQ::redirect_clean attempted to cancel a canWB entry"
+                                    );
+                                    self.entries[idx].allocated = false;
+                                    self.entries[idx].addr_valid = false;
+                                    self.entries[idx].data_valid = false;
+                                    self.entries[idx].has_exception = false;
+                                    self.entries[idx].no_valid_translation = false;
+                                    self.entries[idx].in_flight = false;
+                                    self.entries[idx].cancel_marked = true;
+                                    self.entries[idx].deferred_pending = false;
+                                    let bk = idx & (PSQ_BANKS - 1);
+                                    let loc = idx / PSQ_BANKS;
+                                    bank_free_masks[bk] =
+                                        lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                                    if !e.data_only && self.uop_meta[mi].ns_ls_elem_resv > 0 {
+                                        self.uop_meta[mi].ns_ls_elem_resv -= 1;
+                                        self.free_credits += 1;
+                                        self.outstanding_credits[rc_t] -= 1;
+                                    }
+                                    // Void STA settle_record pairs for this slot.
+                                    let mut stg = 0;
+                                    while stg < 3 {
+                                        let mut sp_i = 0;
+                                        while sp_i < PSQ_STA_PORTS {
+                                            if self.settle_sta_pipe[stg][sp_i].valid
+                                                && self.settle_sta_pipe[stg][sp_i].slot == idx
+                                            {
+                                                self.settle_sta_pipe[stg][sp_i] = SETTLE_PAIR_EMPTY;
+                                            }
+                                            sp_i += 1;
+                                        }
+                                        stg += 1;
+                                    }
+                                    clean_budget -= 1;
+                                }
+                            }
+                            node = nxt;
+                        }
+                        if node != PSQ_IDX_NONE {
+                            self.clean_node_cursor[rc_t] = node;
+                            chain_finished = false;
+                        } else {
+                            self.clean_node_cursor[rc_t] = PSQ_IDX_NONE;
+                            // Also free any pre-STA data_only park for this position.
+                            let mut pi = 0usize;
+                            while pi < PSQ_SZ {
+                                let pe = self.entries[pi];
+                                if pe.allocated
+                                    && pe.data_only
+                                    && pe.tid == rc_t
+                                    && pe.vsq_pos == cur_pos
+                                {
+                                    self.entries[pi] = PSQ_ENTRY_EMPTY;
+                                    let bk = pi & (PSQ_BANKS - 1);
+                                    let loc = pi / PSQ_BANKS;
+                                    bank_free_masks[bk] =
+                                        lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                                }
+                                pi += 1;
+                            }
+                            // Final node freed -> clear sta_done, links, and summary counters.
+                            self.uop_meta[mi].sta_done = false;
+                            self.uop_meta[mi].addr_arrived_cnt = 0;
+                            self.uop_meta[mi].valid_addr_cnt = 0;
+                            self.uop_meta[mi].data_valid_cnt = 0;
+                            self.uop_meta[mi].raw_settled_cnt = 0;
+                            self.uop_meta[mi].has_exception = false;
+                            self.uop_meta[mi].addr_rdy = false;
+                            self.uop_meta[mi].data_rdy = false;
+                            self.uop_meta[mi].raw_rdy = false;
+                            self.uop_meta[mi].link_head = PSQ_IDX_NONE;
+                            self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
+                        }
+                    }
+                    if chain_finished {
+                        self.state_redirect_clean[rc_t][0].cursor += 1;
+                        pos_done += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Pop completed head range.
+                if self.state_redirect_clean[rc_t][0].cursor
+                    >= self.state_redirect_clean[rc_t][0].hi
+                {
+                    let mut sh = 1usize;
+                    while sh < PSQ_REDIR_Q_DEPTH {
+                        self.state_redirect_clean[rc_t][sh - 1] =
+                            self.state_redirect_clean[rc_t][sh];
+                        sh += 1;
+                    }
+                    self.state_redirect_clean[rc_t][PSQ_REDIR_Q_DEPTH - 1] =
+                        PSQ_REDIRECT_RANGE_EMPTY;
+                }
+            }
+            rc_t += 1;
         }
 
         // 3. Forward query evaluation against committed state (PSQ §3.3).
@@ -2045,15 +2613,27 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
 
                     let mut best_found = false;
                     let mut best_idx = 0usize;
-                    let mut best_class = 0u8; // 1=blocker, 2=supplier, 3=type_blocked
+                    let mut best_class = 0u8;
                     let mut best_full_cover_cnt = 0usize;
 
                     let mut i = 0;
                     while i < PSQ_SZ {
                         let e = self.entries[i];
+                        let win_c = e.allocated
+                            && lq_support::pure::mask_get(
+                                self.state_window_cancel[e.tid].mask,
+                                (e.vsq_pos as usize) % pt,
+                            );
+                        let e_mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                        let meta_dead = e.allocated
+                            && self.uop_meta[e_mi].live
+                            && self.uop_meta[e_mi].vsq_pos == e.vsq_pos
+                            && (self.uop_meta[e_mi].cancelled || self.uop_meta[e_mi].replay_freed);
                         let in_win = e.allocated
                             && !e.data_only
                             && !e.cancel_marked
+                            && !meta_dead
+                            && !win_c
                             && !e.has_exception
                             && !(e.is_sc && e.sc_state == SC_STATE_FAILED)
                             && !e.no_valid_translation
@@ -2061,20 +2641,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             && e.tid == q.tid
                             && types::pure::is_before(e.vsq_id, q.sq_snap, self.vsq_id_w)
                             && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == e.vsq_id);
-                        if in_win && (e.line_paddr & !0x3F) == q_line && (e.byte_present & q.byte_set) != 0
+                        if in_win
+                            && (e.line_paddr & !0x3F) == q_line
+                            && (e.byte_present & q.byte_set) != 0
                         {
-                            // Type gate classifies first: a
-                            // non-cacheable pair is type-blocked
-                            // whatever the CBO class; the blocker
-                            // arm is cacheable maintenance only.
-                            // A failed SC is in no class and
-                            // falls through to older entries.
-                            let cls = if !(q_cacheable && types::pure::is_cacheable(e.memory_type)) {
-                                3u8 // type-blocked
+                            let cls = if !(q_cacheable && types::pure::is_cacheable(e.memory_type))
+                            {
+                                3u8
                             } else if e.cbo_class != CBO_NONE && e.cbo_class != CBO_ZERO {
-                                1u8 // non-zero CBO blocker
+                                1u8
                             } else {
-                                2u8 // supplier
+                                2u8
                             };
 
                             if !best_found
@@ -2087,7 +2664,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 best_found = true;
                                 best_idx = i;
                                 best_class = cls;
-                                best_full_cover_cnt = if cls == 2 && (e.byte_present & q.byte_set) == q.byte_set {
+                                best_full_cover_cnt = if cls == 2
+                                    && (e.byte_present & q.byte_set) == q.byte_set
+                                {
                                     1
                                 } else {
                                     0
@@ -2125,17 +2704,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         }
                     }
 
-                    // Rule 1 exception guard (PSQ §3.3): a
-                    // drained store in (visibility, sq_snap)
-                    // whose beat is no longer outstanding.
-                    // Its RAW fire already passed, so no
-                    // future fire protects this load, and
-                    // its beat may not be visible to the PA
-                    // read yet. A merely pre-STA older store
-                    // does not guard: the load completes
-                    // speculatively and RAW registration
-                    // (visibility before sq_snap) catches
-                    // its future STA fire.
                     let mut drained_in_window = false;
                     if !best_found
                         && !ob_found
@@ -2149,7 +2717,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 && !m.zero_part
                                 && !m.cancelled
                                 && m.link_head == PSQ_IDX_NONE
-                                && types::pure::is_after(m.vsq_id, q.visibility, self.vsq_id_w)
+                                && types::pure::is_not_before(m.vsq_id, q.visibility, self.vsq_id_w)
                                 && types::pure::is_before(m.vsq_id, q.sq_snap, self.vsq_id_w)
                                 && !(q.pair_vsq_ref_valid && q.pair_vsq_ref == m.vsq_id)
                             {
@@ -2169,33 +2737,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             block_ref: ob_block_ref,
                         }
                     } else if !best_found && drained_in_window {
-                        // Rule 1 exception (PSQ §3.3): no
-                        // candidate, no outstanding beat, a
-                        // drained store in the window, and
-                        // the visibility frontier still lags
-                        // sq_snap. The drained store left the
-                        // PSQ before its beat is visible to
-                        // the PA read (committed fast drain
-                        // breaks the RAW N-1 residence
-                        // assumption); a miss would read
-                        // stale. Incomplete (LRQ C_SMF) with
-                        // block_ref = the frontier holder key
-                        // (published frontier is min-1 form,
-                        // holder = visibility + 1 in ring
-                        // space): the load replays after the
-                        // frontier passes the holder and
-                        // re-queries. Frontier compare plus
-                        // meta scan, off the candidate/hit
-                        // path.
                         PsqForwardResp {
                             valid: true,
                             outcome: FWD_OUT_INCOMPLETE,
                             data: [0; VLENB],
                             mask: 0,
-                            block_ref: q.visibility.wrapping_add(1)
-                                & 1u32
-                                    .wrapping_shl(self.vsq_id_w)
-                                    .wrapping_sub(1),
+                            block_ref: q.visibility,
                         }
                     } else if !best_found {
                         PsqForwardResp {
@@ -2228,7 +2775,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                                 block_ref: win.vsq_id,
                             }
                         } else {
-                            // Supplier arm
                             let full_cover = (win.byte_present & q.byte_set) == q.byte_set
                                 && best_full_cover_cnt == 1;
                             let sc_pending = win.is_sc && win.sc_state == SC_STATE_PENDING;
@@ -2281,11 +2827,13 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 4. Consume D-Cache store responses (PSQ §3.5).
+        // 4. Consume D-Cache store responses -> increment monotonic beats_responded plane (LSQ-66/79).
         for dr in self.pending_dcache_resp.drain() {
             if dr.tag_idx < PSQ_SZ && self.outstanding_beats[dr.tag_idx].valid {
                 let ob = self.outstanding_beats[dr.tag_idx];
                 self.outstanding_beats[dr.tag_idx] = OUTSTANDING_BEAT_EMPTY;
+                let mi = ob.tid * pt + ((ob.vsq_pos as usize) % pt);
+                self.beats_responded[mi] = self.beats_responded[mi].wrapping_add(1);
                 if dr.fault != 0 {
                     assert!(
                         self.staged_async_fault.len < PSQ_STAGED_Q_DEPTH,
@@ -2315,51 +2863,55 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     };
                     self.staged_nc_sc_verdict.len += 1;
                 }
-                // W37: clear resp_pending at the entry's
-                // last outstanding response.
-                let mut still_out = false;
-                let mut oi = 0usize;
-                while oi < PSQ_SZ {
-                    let o = self.outstanding_beats[oi];
-                    if o.valid && o.tid == ob.tid && o.vsq_pos == ob.vsq_pos {
-                        still_out = true;
-                        break;
-                    }
-                    oi += 1;
-                }
-                if !still_out {
+                if self.beats_accepted[mi] == self.beats_responded[mi] {
                     self.push_resp_pending(ob.tid, ob.vsq_pos, false);
                 }
             }
         }
 
-        // 5. Consume TLB responses (match-and-drop tlb_txn slot, §3.9 deferred RAW fire).
+        // 5. Consume TLB responses (match-and-drop tlb_txn slot, §3.9 fresh result + summary counters).
         for tr in self.pending_tlb_resp.drain() {
             let h = tr.tlb_hint as usize;
             if h < TLB_TXN_SLOTS && self.tlb_txn[h].pending {
                 let txn = self.tlb_txn[h];
-                // Every answer match-and-drops its slot. A
-                // Nack answer leaves the entry marked and
-                // retryable: the re-issue below takes a fresh
-                // slot (PSQ section 3.9, DEV2-S5).
                 self.tlb_txn[h] = TLB_TXN_SLOT_EMPTY;
                 if txn.entry_driven && txn.ps_idx < PSQ_SZ {
                     let e = self.entries[txn.ps_idx];
-                    if e.allocated && !e.cancel_marked && e.no_valid_translation && !tr.nack {
+                    let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                    let owner_dead = self.uop_meta[mi].cancelled
+                        || lq_support::pure::mask_get(
+                            self.state_window_cancel[e.tid].mask,
+                            (e.vsq_pos as usize) % pt,
+                        );
+                    if e.allocated && !e.cancel_marked && !owner_dead && e.no_valid_translation && !tr.nack
+                    {
                         self.entries[txn.ps_idx].no_valid_translation = false;
                         if tr.fault {
                             self.entries[txn.ps_idx].has_exception = true;
+                            if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == e.vsq_pos {
+                                self.uop_meta[mi].has_exception = true;
+                                let m = self.uop_meta[mi];
+                                let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                                self.uop_meta[mi].data_rdy = full_arr;
+                                self.uop_meta[mi].raw_rdy = full_arr;
+                            }
                         } else {
                             self.entries[txn.ps_idx].line_paddr = tr.line_paddr;
                             self.entries[txn.ps_idx].memory_type = tr.memory_type;
-                            self.entries[txn.ps_idx].addr_valid = true;
+                            if !self.entries[txn.ps_idx].addr_valid {
+                                self.entries[txn.ps_idx].addr_valid = true;
+                                if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == e.vsq_pos
+                                {
+                                    self.uop_meta[mi].valid_addr_cnt =
+                                        self.uop_meta[mi].valid_addr_cnt.wrapping_add(1);
+                                    let m = self.uop_meta[mi];
+                                    let full_arr =
+                                        m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                                    self.uop_meta[mi].addr_rdy =
+                                        full_arr && m.valid_addr_cnt >= m.ps_ls_elem_latched;
+                                }
+                            }
                             if !e.deferred_fired {
-                                // Pending-fire membership
-                                // (PSQ §3.9): arbitration below
-                                // fires at most
-                                // DeferredFirePorts per cycle;
-                                // a burst drains multi-cycle,
-                                // never collapses.
                                 self.entries[txn.ps_idx].deferred_pending = true;
                             }
                         }
@@ -2368,120 +2920,158 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 5b. Deferred RAW fire arbitration (PSQ §3.9):
-        // oldest pending fire (VSQ position age) fires at
-        // most DeferredFirePorts per cycle into the staged
-        // skid; a full skid holds the fire pending.
-        {
-            let mut fired = 0usize;
-            while fired < DEFERRED_FIRE_PORTS
-                && self.staged_deferred_raw.len < PSQ_STAGED_Q_DEPTH
-                && self.settle_def_q_len < 8
-            {
+        // 5b. §3.9 Deferred RAW fire: 2-cycle preselection (fire recheck -> preselect next, LSQ-36).
+        let mut def_fired_ps = [PSQ_SZ; DEFERRED_FIRE_PORTS];
+        let mut dp = 0usize;
+        while dp < DEFERRED_FIRE_PORTS {
+            let cand = self.state_deferred_candidate[dp];
+            if cand.valid {
+                let idx = cand.ps_idx;
+                let ok = idx < PSQ_SZ && {
+                    let e = self.entries[idx];
+                    let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                    let win_c = lq_support::pure::mask_get(
+                        self.state_window_cancel[e.tid].mask,
+                        (e.vsq_pos as usize) % pt,
+                    );
+                    e.allocated
+                        && !e.cancel_marked
+                        && !self.uop_meta[mi].cancelled
+                        && !win_c
+                        && e.tid == cand.tid
+                        && e.vsq_id == cand.vsq_id
+                        && e.alloc_gen == cand.alloc_gen
+                        && e.deferred_pending
+                        && !e.deferred_fired
+                };
+                if !ok {
+                    // Stale drop: clear candidate, idle port, no RR advance.
+                    self.state_deferred_candidate[dp] = PSQ_PRESELECT_CANDIDATE_EMPTY;
+                } else if self.staged_deferred_raw.len < PSQ_STAGED_Q_DEPTH
+                    && self.settle_def_q_len < 8
+                {
+                    let e = self.entries[idx];
+                    self.entries[idx].deferred_pending = false;
+                    self.entries[idx].deferred_fired = true;
+                    let qi = self.staged_deferred_raw.len;
+                    self.staged_deferred_raw.items[qi] = PsqDeferredRawOut {
+                        valid: true,
+                        tid: e.tid,
+                        vsq_id: e.vsq_id,
+                        line_paddr: e.line_paddr,
+                        byte_present: e.byte_present,
+                    };
+                    self.staged_deferred_raw.len += 1;
+                    self.settle_def_q[self.settle_def_q_len] = SettlePair {
+                        valid: true,
+                        slot: idx,
+                        alloc_gen: e.alloc_gen,
+                    };
+                    self.settle_def_q_len += 1;
+                    def_fired_ps[dp] = idx;
+                    self.deferred_rr_tid = (e.tid + 1) % NT;
+                    self.state_deferred_candidate[dp] = PSQ_PRESELECT_CANDIDATE_EMPTY;
+                }
+                // Else skid full: hold candidate registered without advancing RR.
+            }
+            dp += 1;
+        }
+        // Preselect next deferred-fire candidates for free ports (excluding firing ps_idx).
+        let mut dp2 = 0usize;
+        while dp2 < DEFERRED_FIRE_PORTS {
+            if !self.state_deferred_candidate[dp2].valid {
                 let mut best = PSQ_SZ;
-                let mut best_pos = u64::MAX;
+                let mut best_rank = (usize::MAX, u64::MAX);
                 let mut i = 0usize;
                 while i < PSQ_SZ {
-                    let e = self.entries[i];
-                    if e.allocated
-                        && !e.cancel_marked
-                        && e.deferred_pending
-                        && e.vsq_pos < best_pos
-                    {
-                        best = i;
-                        best_pos = e.vsq_pos;
+                    let mut excl = false;
+                    let mut k = 0;
+                    while k < DEFERRED_FIRE_PORTS {
+                        if def_fired_ps[k] == i
+                            || (self.state_deferred_candidate[k].valid
+                                && self.state_deferred_candidate[k].ps_idx == i)
+                        {
+                            excl = true;
+                        }
+                        k += 1;
+                    }
+                    if !excl {
+                        let e = self.entries[i];
+                        let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                        let win_c = e.allocated
+                            && lq_support::pure::mask_get(
+                                self.state_window_cancel[e.tid].mask,
+                                (e.vsq_pos as usize) % pt,
+                            );
+                        if e.allocated
+                            && !e.cancel_marked
+                            && !self.uop_meta[mi].cancelled
+                            && !win_c
+                            && e.deferred_pending
+                            && !e.deferred_fired
+                        {
+                            let tr = (e.tid + NT - (self.deferred_rr_tid % NT)) % NT;
+                            let rk = (tr, e.vsq_pos);
+                            if rk < best_rank {
+                                best_rank = rk;
+                                best = i;
+                            }
+                        }
                     }
                     i += 1;
                 }
-                if best >= PSQ_SZ {
-                    break;
+                if best < PSQ_SZ {
+                    let e = self.entries[best];
+                    self.state_deferred_candidate[dp2] = PsqPreselectCandidate {
+                        valid: true,
+                        ps_idx: best,
+                        tid: e.tid,
+                        vsq_id: e.vsq_id,
+                        alloc_gen: e.alloc_gen,
+                    };
                 }
-                let e = self.entries[best];
-                self.entries[best].deferred_pending = false;
-                self.entries[best].deferred_fired = true;
-                let qi = self.staged_deferred_raw.len;
-                self.staged_deferred_raw.items[qi] = PsqDeferredRawOut {
-                    valid: true,
-                    tid: e.tid,
-                    vsq_id: e.vsq_id,
-                    line_paddr: e.line_paddr,
-                    byte_present: e.byte_present,
-                };
-                self.staged_deferred_raw.len += 1;
-                self.settle_def_q[self.settle_def_q_len] = SettlePair {
-                    valid: true,
-                    slot: best,
-                    alloc_gen: e.alloc_gen,
-                };
-                self.settle_def_q_len += 1;
-                fired += 1;
             }
+            dp2 += 1;
         }
 
-        // 6. Entry-driven re-translation issue (PSQ sections
-        // 2/3.9, DEV2-S5): oldest entry first — per thread in
-        // VSQ order, a thread's cflows in link-list order,
-        // across threads round-robin. One re-issue per cycle
-        // on the dedicated retry lane. Allocation skips slots
-        // reserved by same-cycle fresh alloc_tlb_txn calls;
-        // fresh allocation in turn reserves for this class.
-        {
-            let mut best = PSQ_SZ;
-            let mut best_rank = (usize::MAX, u64::MAX, usize::MAX);
-            let mut e_i = 0;
-            while e_i < PSQ_SZ {
-                let e = self.entries[e_i];
-                if e.allocated && !e.cancel_marked && e.no_valid_translation {
-                    let mut already_pend = false;
-                    let mut t_i = 0;
-                    while t_i < TLB_TXN_SLOTS {
-                        if self.tlb_txn[t_i].pending
-                            && self.tlb_txn[t_i].entry_driven
-                            && self.tlb_txn[t_i].ps_idx == e_i
-                        {
-                            already_pend = true;
-                            break;
-                        }
-                        t_i += 1;
-                    }
-                    if !already_pend {
-                        // Link-list order inside the uop.
-                        let pt = self.vsq_pt();
-                        let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
-                        let mut link_idx = 0usize;
-                        if mi < self.uop_meta.len() {
-                            let mut cur = self.uop_meta[mi].link_head;
-                            let mut hops = 0usize;
-                            while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
-                                if cur as usize == e_i {
-                                    link_idx = hops;
-                                    break;
-                                }
-                                if (cur as usize) < PSQ_SZ {
-                                    cur = self.entries[cur as usize].link_next;
-                                } else {
-                                    break;
-                                }
-                                hops += 1;
-                            }
-                        }
-                        let tid_rank = if NT > 0 {
-                            (e.tid + NT - (self.reissue_rr_tid % NT)) % NT
-                        } else {
-                            0
-                        };
-                        let rank = (tid_rank, e.vsq_pos, link_idx);
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best = e_i;
-                        }
-                    }
+        // 6. §3.9 Entry-driven re-translation: 2-cycle preselection (fire recheck -> preselect next, LSQ-36).
+        let mut reissue_fired_ps = PSQ_SZ;
+        if self.state_reissue_candidate.valid {
+            let cand = self.state_reissue_candidate;
+            let idx = cand.ps_idx;
+            let mut already_pend = false;
+            let mut t_i = 0;
+            while t_i < TLB_TXN_SLOTS {
+                if self.tlb_txn[t_i].pending
+                    && self.tlb_txn[t_i].entry_driven
+                    && self.tlb_txn[t_i].ps_idx == idx
+                {
+                    already_pend = true;
+                    break;
                 }
-                e_i += 1;
+                t_i += 1;
             }
-            if best < PSQ_SZ && self.staged_reissue_tlb.len < PSQ_STAGED_Q_DEPTH {
-                // First free slot not reserved by a pending
-                // fresh allocation this cycle.
+            let ok = idx < PSQ_SZ && !already_pend && {
+                let e = self.entries[idx];
+                let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                let win_c = lq_support::pure::mask_get(
+                    self.state_window_cancel[e.tid].mask,
+                    (e.vsq_pos as usize) % pt,
+                );
+                e.allocated
+                    && !e.cancel_marked
+                    && !self.uop_meta[mi].cancelled
+                    && !win_c
+                    && e.tid == cand.tid
+                    && e.vsq_id == cand.vsq_id
+                    && e.alloc_gen == cand.alloc_gen
+                    && e.no_valid_translation
+                    && !e.has_exception
+            };
+            if !ok {
+                // Stale drop: clear candidate, idle lane, no RR advance.
+                self.state_reissue_candidate = PSQ_PRESELECT_CANDIDATE_EMPTY;
+            } else if self.staged_reissue_tlb.len < PSQ_STAGED_Q_DEPTH {
                 let mut slot_found = TLB_TXN_SLOTS;
                 let mut s_n = 0;
                 while s_n < TLB_TXN_SLOTS {
@@ -2501,13 +3091,13 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     s_n += 1;
                 }
                 if slot_found < TLB_TXN_SLOTS {
-                    let e = self.entries[best];
+                    let e = self.entries[idx];
                     self.tlb_txn[slot_found] = TlbTxnSlot {
                         pending: true,
                         entry_driven: true,
                         tid: e.tid,
                         vsq_id: e.vsq_id,
-                        ps_idx: best,
+                        ps_idx: idx,
                     };
                     let qi = self.staged_reissue_tlb.len;
                     self.staged_reissue_tlb.items[qi] = PsqReissueTlbOut {
@@ -2527,10 +3117,82 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     };
                     self.staged_reissue_tlb.len += 1;
                     self.tlb_txn_cursor = (slot_found + 1) % TLB_TXN_SLOTS;
-                    if NT > 0 {
-                        self.reissue_rr_tid = (e.tid + 1) % NT;
+                    self.reissue_rr_tid = (e.tid + 1) % NT;
+                    reissue_fired_ps = idx;
+                    self.state_reissue_candidate = PSQ_PRESELECT_CANDIDATE_EMPTY;
+                }
+                // Else tlb_txn full: hold candidate registered without advancing RR.
+            }
+        }
+        // Preselect next re-issue candidate if register is free (excluding firing ps_idx).
+        if !self.state_reissue_candidate.valid {
+            let mut best = PSQ_SZ;
+            let mut best_rank = (usize::MAX, u64::MAX, usize::MAX);
+            let mut e_i = 0;
+            while e_i < PSQ_SZ {
+                if e_i != reissue_fired_ps {
+                    let e = self.entries[e_i];
+                    let mi = e.tid * pt + ((e.vsq_pos as usize) % pt);
+                    let win_c = e.allocated
+                        && lq_support::pure::mask_get(
+                            self.state_window_cancel[e.tid].mask,
+                            (e.vsq_pos as usize) % pt,
+                        );
+                    if e.allocated
+                        && !e.cancel_marked
+                        && !self.uop_meta[mi].cancelled
+                        && !win_c
+                        && e.no_valid_translation
+                        && !e.has_exception
+                    {
+                        let mut already_pend = false;
+                        let mut t_i = 0;
+                        while t_i < TLB_TXN_SLOTS {
+                            if self.tlb_txn[t_i].pending
+                                && self.tlb_txn[t_i].entry_driven
+                                && self.tlb_txn[t_i].ps_idx == e_i
+                            {
+                                already_pend = true;
+                                break;
+                            }
+                            t_i += 1;
+                        }
+                        if !already_pend {
+                            let mut link_idx = 0usize;
+                            let mut cur = self.uop_meta[mi].link_head;
+                            let mut hops = 0usize;
+                            while cur != PSQ_IDX_NONE && hops < PSQ_SZ {
+                                if cur as usize == e_i {
+                                    link_idx = hops;
+                                    break;
+                                }
+                                if (cur as usize) < PSQ_SZ {
+                                    cur = self.entries[cur as usize].link_next;
+                                } else {
+                                    break;
+                                }
+                                hops += 1;
+                            }
+                            let tid_rank = (e.tid + NT - (self.reissue_rr_tid % NT)) % NT;
+                            let rank = (tid_rank, e.vsq_pos, link_idx);
+                            if rank < best_rank {
+                                best_rank = rank;
+                                best = e_i;
+                            }
+                        }
                     }
                 }
+                e_i += 1;
+            }
+            if best < PSQ_SZ {
+                let e = self.entries[best];
+                self.state_reissue_candidate = PsqPreselectCandidate {
+                    valid: true,
+                    ps_idx: best,
+                    tid: e.tid,
+                    vsq_id: e.vsq_id,
+                    alloc_gen: e.alloc_gen,
+                };
             }
         }
 
@@ -2548,8 +3210,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 7. set_can_wb ingress (PSQ §3.4). Batched: a second
-        // batch in the same cycle never overwrites the first.
+        // 7. set_can_wb ingress (PSQ §3.4).
         for cw in self.pending_can_wb.drain() {
             let mut k = 0;
             while k < cw.len {
@@ -2561,9 +3222,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 7b. Rl frontier register + drain accepts (section
-        // 3.5): accept pops the entry, returns its credit
-        // and sets resp_pending; issue alone moves nothing.
+        // 7b. Rl frontier register + drain accepts (PSQ §3.5, beats_accepted plane & resp_sealed).
         for (tid, pos) in self.pending_ld_wb.drain() {
             if tid < NT && pos > self.ld_wb_pos[tid] {
                 self.ld_wb_pos[tid] = pos;
@@ -2582,8 +3241,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         && e.tid == ob.tid
                     {
                         let mi = ob.tid * pt + ((ob.vsq_pos as usize) % pt);
-                        // Unlink (unordered drain may pop a
-                        // non-head node first).
                         if self.uop_meta[mi].link_head as usize == eid {
                             self.uop_meta[mi].link_head = e.link_next;
                             if e.link_next == PSQ_IDX_NONE {
@@ -2612,7 +3269,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         self.entries[eid].addr_valid = false;
                         self.entries[eid].data_valid = false;
                         self.entries[eid].in_flight = false;
-                        free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, eid);
+                        let bk = eid & (PSQ_BANKS - 1);
+                        let loc = eid / PSQ_BANKS;
+                        bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
                         if self.uop_meta[mi].ns_ls_elem_resv > 0 {
                             self.uop_meta[mi].ns_ls_elem_resv -= 1;
                             self.free_credits += 1;
@@ -2621,11 +3280,14 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         if self.eorn < ORB_SZ {
                             self.eorn += 1;
                         }
+                        // Increment monotonic beats_accepted plane (LSQ-66/79).
+                        self.beats_accepted[mi] = self.beats_accepted[mi].wrapping_add(1);
                         self.push_resp_pending(ob.tid, ob.vsq_pos, true);
                         let all_arrived = self.uop_meta[mi].sta_done
                             && self.uop_meta[mi].addr_arrived_cnt
                                 >= self.uop_meta[mi].ps_ls_elem_latched;
                         if self.uop_meta[mi].link_head == PSQ_IDX_NONE && all_arrived {
+                            self.resp_sealed[mi] = true;
                             assert!(
                                 self.staged_uop_drained.len < 4,
                                 "PSQ uop_drained skid overflow: drained edge would be lost"
@@ -2647,13 +3309,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 8. Drain engine (PSQ section 3.5: at most
-        // DcacheWritePorts beats/cycle, work-conserving RR;
-        // cursor defers Nacked/limbo nodes and considers
-        // the next uop, a data-not-arrived head stalls its
-        // thread, ordered uops drain in link order, an
-        // rl entry parks until ld_wb reaches lq_snap and
-        // younger stores keep program order behind it).
+        // 8. Drain engine (PSQ §3.5).
         let _ = DCACHE_WRITE_PORTS;
         let mut uop_drained_out = PsqUopDrainedOut {
             len: 0,
@@ -2663,7 +3319,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         let mut step = 1;
         while step <= NT && !drained_this_cycle {
             let t = (self.drain_rr_last + step) % NT;
-            // Candidate canWB uops in VSQ program order.
             let mut last_pos: Option<u64> = None;
             let mut cand_guard = 0usize;
             while !drained_this_cycle && cand_guard <= pt {
@@ -2676,6 +3331,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     let m = self.uop_meta[mi];
                     if m.live
                         && m.can_wb
+                        && !m.cancelled
+                        && !lq_support::pure::mask_get(self.state_window_cancel[t].mask, m_i)
                         && m.link_head != PSQ_IDX_NONE
                         && m.vsq_pos < best_pos
                         && (last_pos.is_none() || m.vsq_pos > last_pos.unwrap())
@@ -2690,12 +3347,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
                 last_pos = Some(best_pos);
                 let meta = self.uop_meta[best_mi];
-                // Rl gate: parks in PSQ, thread order held.
                 if meta.is_release && self.ld_wb_pos[t] < meta.lq_snap_pos {
                     break;
                 }
-                // Node selection: ordered head only; unordered
-                // first eligible node in link order.
                 let mut node_idx = PSQ_SZ;
                 let mut head_idx = PSQ_SZ;
                 let mut cur = meta.link_head;
@@ -2732,9 +3386,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     hops += 1;
                 }
                 if node_idx >= PSQ_SZ {
-                    // No eligible node: Nacked/limbo head
-                    // defers to the next uop; a data-not-
-                    // arrived head stalls the thread.
                     let head = self.entries[head_idx];
                     let data_stall = head.allocated
                         && head.addr_valid
@@ -2748,15 +3399,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
                 let e = self.entries[node_idx];
                 let sc_failed = e.is_sc && e.sc_state == SC_STATE_FAILED;
-                let nc_sc_ready = e.is_sc
-                    && !types::pure::is_cacheable(e.memory_type)
-                    && e.addr_valid
-                    && e.data_arrived
-                    && e.sc_state == SC_STATE_PENDING;
-                // Any NC SC beat is exclusive (section 3.5),
-                // also when data_valid already released it.
-                let nc_sc_excl = e.is_sc
-                    && !types::pure::is_cacheable(e.memory_type);
+                let nc_sc_excl = e.is_sc && !types::pure::is_cacheable(e.memory_type);
                 let is_noop_pop = e.has_exception || sc_failed;
                 let can_issue = self.staged_drain_pa.len < PSQ_STAGED_Q_DEPTH
                     && self.staged_uop_drained.len < 4
@@ -2765,7 +3408,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     break;
                 }
                 if is_noop_pop {
-                    // No beat: pop at once, credit returns.
                     let next_link = e.link_next;
                     if meta.link_head as usize == node_idx {
                         self.uop_meta[best_mi].link_head = next_link;
@@ -2795,7 +3437,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     self.entries[node_idx].addr_valid = false;
                     self.entries[node_idx].data_valid = false;
                     self.entries[node_idx].in_flight = false;
-                    free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, node_idx);
+                    let bk = node_idx & (PSQ_BANKS - 1);
+                    let loc = node_idx / PSQ_BANKS;
+                    bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
                     if self.uop_meta[best_mi].ns_ls_elem_resv > 0 {
                         self.uop_meta[best_mi].ns_ls_elem_resv -= 1;
                         self.free_credits += 1;
@@ -2811,6 +3455,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         && all_arrived
                         && uop_drained_out.len < NT
                     {
+                        self.resp_sealed[best_mi] = true;
                         uop_drained_out.items[uop_drained_out.len] = PsqUopKey {
                             tid: t,
                             vsq_pos: meta.vsq_pos,
@@ -2818,8 +3463,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         uop_drained_out.len += 1;
                     }
                 } else {
-                    // Issue: entry stays resident in_flight
-                    // until the downstream accept pops it.
                     let tag = self.find_free_beat_tag().expect("beat tag");
                     self.outstanding_beats[tag] = OutstandingBeat {
                         valid: true,
@@ -2882,11 +3525,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         for zp in self.pending_zero_part.drain() {
             let mi = zp.tid * pt + ((zp.vsq_pos as usize) % pt);
             if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == zp.vsq_pos {
-                // The release sets neither sta_done nor
-                // link_head (§3.0): the uop has no arrival to
-                // complete and no chain to head. The zero_part
-                // latch records the declaration for the §3.8
-                // settled test.
                 assert!(
                     !self.uop_meta[mi].sta_done
                         && self.uop_meta[mi].link_head == PSQ_IDX_NONE,
@@ -2896,18 +3534,18 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 self.uop_meta[mi].ns_ls_elem_resv = 0;
                 self.uop_meta[mi].ps_ls_elem_latched = 0;
                 self.uop_meta[mi].zero_part = true;
+                self.resp_sealed[mi] = true;
                 self.free_credits += rem;
                 self.outstanding_credits[zp.tid] -= rem;
-                // A data-only park resident from an STD that
-                // preceded coalesce has no cflow to scatter
-                // to: it frees on the declaration edge.
                 let mut pi = 0usize;
                 while pi < PSQ_SZ {
                     let pe = self.entries[pi];
                     if pe.allocated && pe.data_only && pe.tid == zp.tid && pe.vsq_pos == zp.vsq_pos
                     {
                         self.entries[pi] = PSQ_ENTRY_EMPTY;
-                        free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, pi);
+                        let bk = pi & (PSQ_BANKS - 1);
+                        let loc = pi / PSQ_BANKS;
+                        bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
                     }
                     pi = pi.wrapping_add(1);
                 }
@@ -2928,19 +3566,28 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             self.entries[idx].data_valid = false;
                             self.entries[idx].in_flight = false;
                             self.entries[idx].cancel_marked = true;
-                            free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, idx);
+                            let bk = idx & (PSQ_BANKS - 1);
+                            let loc = idx / PSQ_BANKS;
+                            bank_free_masks[bk] =
+                                lq_support::pure::mask_set(bank_free_masks[bk], loc);
                         }
                         hops = hops.wrapping_add(1);
                     }
                     self.uop_meta[mi].link_head = PSQ_IDX_NONE;
                     self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
-                    // Also free any pre-STA data_only park entry for this cancelled uop.
                     let mut pi = 0usize;
                     while pi < PSQ_SZ {
                         let pe = self.entries[pi];
-                        if pe.allocated && pe.data_only && pe.tid == cr.tid && pe.vsq_pos == cr.vsq_pos {
+                        if pe.allocated
+                            && pe.data_only
+                            && pe.tid == cr.tid
+                            && pe.vsq_pos == cr.vsq_pos
+                        {
                             self.entries[pi] = PSQ_ENTRY_EMPTY;
-                            free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, pi);
+                            let bk = pi & (PSQ_BANKS - 1);
+                            let loc = pi / PSQ_BANKS;
+                            bank_free_masks[bk] =
+                                lq_support::pure::mask_set(bank_free_masks[bk], loc);
                         }
                         pi = pi.wrapping_add(1);
                     }
@@ -2953,31 +3600,164 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 10. Replay search execution (victim replay-free or self-replay + eorn debit, §3.0, §3.1).
+        // 10a. Chunked window_cancel walk (PSQ §3.1, LSQ-37/67):
+        //      examines up to PSQ_WALK_CHUNK positions, frees up to clean_budget nodes/cycle.
+        let mut wc_t = 0usize;
+        while wc_t < NT && clean_budget > 0 {
+            if self.state_window_cancel[wc_t].valid {
+                let mut pos_done = 0usize;
+                let mut chunk_debit = 0usize;
+                while pos_done < PSQ_WALK_CHUNK
+                    && clean_budget > 0
+                    && self.state_window_cancel[wc_t].cursor < self.state_window_cancel[wc_t].hi
+                {
+                    let cur_pos = self.state_window_cancel[wc_t].cursor;
+                    let bit = (cur_pos as usize) % pt;
+                    let mut pos_finished = true;
+                    if lq_support::pure::mask_get(self.state_window_cancel[wc_t].mask, bit) {
+                        let mi = wc_t * pt + bit;
+                        let m = self.uop_meta[mi];
+                        // Skip arms: cancel-marked, canWB, or before dealloc_ptr.
+                        let skip = !m.live
+                            || m.vsq_pos != cur_pos
+                            || m.cancelled
+                            || m.can_wb
+                            || cur_pos < self.state_dealloc_ptr[wc_t];
+                        if skip {
+                            self.state_window_cancel[wc_t].mask = lq_support::pure::mask_clear(
+                                self.state_window_cancel[wc_t].mask,
+                                bit,
+                            );
+                        } else {
+                            let mut node = if self.state_window_cancel[wc_t].node_cursor
+                                != PSQ_IDX_NONE
+                            {
+                                self.state_window_cancel[wc_t].node_cursor
+                            } else {
+                                m.link_head
+                            };
+                            while node != PSQ_IDX_NONE && clean_budget > 0 {
+                                let idx = node as usize;
+                                let nxt = if idx < PSQ_SZ {
+                                    self.entries[idx].link_next
+                                } else {
+                                    PSQ_IDX_NONE
+                                };
+                                if idx < PSQ_SZ && self.entries[idx].allocated {
+                                    self.entries[idx].allocated = false;
+                                    self.entries[idx].addr_valid = false;
+                                    self.entries[idx].data_valid = false;
+                                    self.entries[idx].in_flight = false;
+                                    self.entries[idx].cancel_marked = true;
+                                    let bk = idx & (PSQ_BANKS - 1);
+                                    let loc = idx / PSQ_BANKS;
+                                    bank_free_masks[bk] =
+                                        lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                                    clean_budget -= 1;
+                                }
+                                node = nxt;
+                            }
+                            if node != PSQ_IDX_NONE {
+                                self.state_window_cancel[wc_t].node_cursor = node;
+                                pos_finished = false;
+                            } else {
+                                self.state_window_cancel[wc_t].node_cursor = PSQ_IDX_NONE;
+                                // Free any data_only park for cur_pos.
+                                let mut pi = 0usize;
+                                while pi < PSQ_SZ {
+                                    let pe = self.entries[pi];
+                                    if pe.allocated
+                                        && pe.data_only
+                                        && pe.tid == wc_t
+                                        && pe.vsq_pos == cur_pos
+                                    {
+                                        self.entries[pi].allocated = false;
+                                        let bk = pi & (PSQ_BANKS - 1);
+                                        let loc = pi / PSQ_BANKS;
+                                        bank_free_masks[bk] =
+                                            lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                                    }
+                                    pi += 1;
+                                }
+                                // Final node freed -> pay remainder, debit eorn, fire W34, clear mask bit.
+                                let rem = self.uop_meta[mi].ns_ls_elem_resv as usize;
+                                chunk_debit += rem;
+                                self.free_credits += rem;
+                                self.outstanding_credits[wc_t] -= rem;
+                                self.uop_meta[mi].ns_ls_elem_resv = 0;
+                                self.uop_meta[mi].link_head = PSQ_IDX_NONE;
+                                self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
+                                self.uop_meta[mi].sta_done = false;
+                                self.uop_meta[mi].addr_arrived_cnt = 0;
+                                self.uop_meta[mi].valid_addr_cnt = 0;
+                                self.uop_meta[mi].data_valid_cnt = 0;
+                                self.uop_meta[mi].raw_settled_cnt = 0;
+                                self.uop_meta[mi].has_exception = false;
+                                self.uop_meta[mi].addr_rdy = false;
+                                self.uop_meta[mi].data_rdy = false;
+                                self.uop_meta[mi].raw_rdy = false;
+                                self.uop_meta[mi].replay_freed = true;
+                                self.replay_free_fires = self.replay_free_fires.wrapping_add(1);
+                                self.state_window_cancel[wc_t].mask = lq_support::pure::mask_clear(
+                                    self.state_window_cancel[wc_t].mask,
+                                    bit,
+                                );
+                            }
+                        }
+                    }
+                    if pos_finished {
+                        self.state_window_cancel[wc_t].cursor += 1;
+                        pos_done += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if chunk_debit > 0 {
+                    self.eorn = self.eorn.saturating_sub(chunk_debit);
+                }
+                if self.state_window_cancel[wc_t].cursor >= self.state_window_cancel[wc_t].hi {
+                    if lq_support::pure::mask_is_empty(self.state_window_cancel[wc_t].mask) {
+                        self.state_window_cancel[wc_t] = PSQ_WINDOW_CANCEL_EMPTY;
+                    } else {
+                        self.state_window_cancel[wc_t].cursor = self.state_window_cancel[wc_t].lo;
+                    }
+                }
+            }
+            wc_t += 1;
+        }
+
+        // 10b. Replay search execution (victim replay-free or self-replay + detached_free_cursor
+        //      + window_cancel range-broadcast, §3.0, §3.1, LSQ-84/90).
         if let Some(rs) = self.pending_replay_search.try_consume() {
+            self.state_presearch = PSQ_PRESEARCH_STATE_EMPTY;
             let mut victim_mi = VSQ_SZ;
             let mut p = self.psq_resv_ptr[rs.tid];
             while p > rs.waiting_vsq_pos + 1 {
                 let cand_pos = p - 1;
-                let mi = rs.tid * pt + ((cand_pos as usize) % pt);
-                let m = self.uop_meta[mi];
-                let mut has_park = false;
-                let mut pi = 0usize;
-                while pi < PSQ_SZ {
-                    let pe = self.entries[pi];
-                    if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == cand_pos {
-                        has_park = true;
+                let bit = (cand_pos as usize) % pt;
+                if !lq_support::pure::mask_get(self.state_window_cancel[rs.tid].mask, bit) {
+                    let mi = rs.tid * pt + bit;
+                    let m = self.uop_meta[mi];
+                    let mut has_park = false;
+                    let mut pi = 0usize;
+                    while pi < PSQ_SZ {
+                        let pe = self.entries[pi];
+                        if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == cand_pos
+                        {
+                            has_park = true;
+                            break;
+                        }
+                        pi += 1;
+                    }
+                    if m.live
+                        && m.vsq_pos == cand_pos
+                        && !m.can_wb
+                        && !m.cancelled
+                        && (m.link_head != PSQ_IDX_NONE || has_park)
+                    {
+                        victim_mi = mi;
                         break;
                     }
-                    pi += 1;
-                }
-                if m.live
-                    && m.vsq_pos == cand_pos
-                    && !m.can_wb
-                    && (m.link_head != PSQ_IDX_NONE || has_park)
-                {
-                    victim_mi = mi;
-                    break;
                 }
                 p -= 1;
             }
@@ -2986,11 +3766,6 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             } else {
                 rs.waiting_vsq_pos
             };
-            // Retreat floor (PSQ §3.1): retreat stops at
-            // psq_cmt_ptr; a draining entry (canWB with an
-            // outstanding beat) sits below the floor and is
-            // excluded by construction. Floor form here:
-            // one past the youngest draining position.
             let mut floor_pos = 0u64;
             let mut oi = 0usize;
             while oi < PSQ_SZ {
@@ -3007,57 +3782,166 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             if target_pos < floor_pos {
                 target_pos = floor_pos;
             }
-            // Retreat psq_resv_ptr & debit eorn for canceled uops in [target_pos, old_resv_ptr).
+
             let old_resv = self.psq_resv_ptr[rs.tid];
-            let mut debit = 0usize;
-            let mut cur_p = target_pos;
-            while cur_p < old_resv {
-                let mi = rs.tid * pt + ((cur_p as usize) % pt);
-                let m = self.uop_meta[mi];
-                // Window cancel (PSQ §3.1): every
-                // non-draining granted entry in the retreat
-                // range cancels, canWB included; draining
-                // entries are below the floor above.
-                if m.live && m.vsq_pos == cur_p {
-                    let rem = m.ns_ls_elem_resv as usize;
-                    debit += rem;
-                    // Free all PSQ entries in chain.
-                    let mut node = m.link_head;
-                    let mut hops = 0usize;
-                    while node != PSQ_IDX_NONE && hops < PSQ_SZ {
-                        let nxt = self.entries[node as usize].link_next;
-                        if self.entries[node as usize].allocated {
-                            self.entries[node as usize].allocated = false;
-                            free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, node as usize);
-                        }
-                        node = nxt;
-                        hops += 1;
+            // 1) Immediate victim/self-replay free of target_pos (up to PSQ_CLEAN_NODES_PER_CYCLE
+            //    nodes freed now; tail > 4 nodes detaches onto detached_free_cursor with exact
+            //    physical-free credit conservation: outstanding + detached_debt + free_credits == PSQCredits).
+            let t_mi = rs.tid * pt + ((target_pos as usize) % pt);
+            if target_pos < old_resv
+                && self.uop_meta[t_mi].live
+                && self.uop_meta[t_mi].vsq_pos == target_pos
+                && !self.uop_meta[t_mi].can_wb
+            {
+                assert!(
+                    self.beats_accepted[t_mi] == 0 && self.beats_responded[t_mi] == 0,
+                    "PSQ::replay_free requires zero beats_accepted and beats_responded (LSQ-66)"
+                );
+                let rem = self.uop_meta[t_mi].ns_ls_elem_resv as usize;
+                // Count total resident chain nodes first.
+                let mut total_nodes = 0usize;
+                let mut cnt_cur = self.uop_meta[t_mi].link_head;
+                while cnt_cur != PSQ_IDX_NONE && total_nodes < PSQ_SZ {
+                    let ci = cnt_cur as usize;
+                    if ci < PSQ_SZ && self.entries[ci].allocated {
+                        total_nodes += 1;
+                        cnt_cur = self.entries[ci].link_next;
+                    } else {
+                        break;
                     }
-                    // Data-only park in range frees its slot
-                    // only; no credit moves for the park.
-                    let mut pi = 0usize;
-                    while pi < PSQ_SZ {
-                        let pe = self.entries[pi];
-                        if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == cur_p {
-                            self.entries[pi].allocated = false;
-                            free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, pi);
-                        }
-                        pi += 1;
-                    }
-                    self.free_credits += rem;
-                    self.outstanding_credits[rs.tid] -= rem;
-                    self.uop_meta[mi].ns_ls_elem_resv = 0;
-                    self.uop_meta[mi].link_head = PSQ_IDX_NONE;
-                    self.uop_meta[mi].link_tail = PSQ_IDX_NONE;
-                    self.uop_meta[mi].sta_done = false;
-                    self.uop_meta[mi].can_wb = false;
-                    self.uop_meta[mi].addr_arrived_cnt = 0;
-                    self.uop_meta[mi].replay_freed = true;
                 }
-                cur_p += 1;
+                // Free up to PSQ_CLEAN_NODES_PER_CYCLE nodes immediately.
+                let mut freed_now = 0usize;
+                let mut node = self.uop_meta[t_mi].link_head;
+                while node != PSQ_IDX_NONE && freed_now < PSQ_CLEAN_NODES_PER_CYCLE {
+                    let idx = node as usize;
+                    let nxt = if idx < PSQ_SZ {
+                        self.entries[idx].link_next
+                    } else {
+                        PSQ_IDX_NONE
+                    };
+                    if idx < PSQ_SZ && self.entries[idx].allocated {
+                        self.entries[idx].allocated = false;
+                        self.entries[idx].addr_valid = false;
+                        self.entries[idx].data_valid = false;
+                        self.entries[idx].in_flight = false;
+                        self.entries[idx].cancel_marked = true;
+                        let bk = idx & (PSQ_BANKS - 1);
+                        let loc = idx / PSQ_BANKS;
+                        bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                        freed_now += 1;
+                    }
+                    node = nxt;
+                }
+                // Free any data-only park for target_pos (moves no credit).
+                let mut pi = 0usize;
+                while pi < PSQ_SZ {
+                    let pe = self.entries[pi];
+                    if pe.allocated && pe.data_only && pe.tid == rs.tid && pe.vsq_pos == target_pos
+                    {
+                        self.entries[pi].allocated = false;
+                        let bk = pi & (PSQ_BANKS - 1);
+                        let loc = pi / PSQ_BANKS;
+                        bank_free_masks[bk] = lq_support::pure::mask_set(bank_free_masks[bk], loc);
+                    }
+                    pi += 1;
+                }
+                // Detach remaining tail (> 4 nodes) onto detached_free_cursor (LSQ-84/90).
+                let tail_nodes = if total_nodes > freed_now {
+                    total_nodes - freed_now
+                } else {
+                    0
+                };
+                if tail_nodes > 0 && node != PSQ_IDX_NONE {
+                    // Mark remaining detached nodes cancel_marked so forwarding/retry ignore them immediately.
+                    let mut mk = node;
+                    let mut mhops = 0usize;
+                    while mk != PSQ_IDX_NONE && mhops < PSQ_SZ {
+                        let mi_n = mk as usize;
+                        if mi_n >= PSQ_SZ {
+                            break;
+                        }
+                        self.entries[mi_n].cancel_marked = true;
+                        mk = self.entries[mi_n].link_next;
+                        mhops += 1;
+                    }
+                    self.detached_free_cursor = PsqDetachedCursor {
+                        valid: true,
+                        tid: rs.tid,
+                        vsq_pos: target_pos,
+                        node,
+                        remaining_nodes: tail_nodes,
+                    };
+                }
+                // Exact physical-free credit conservation:
+                // return (unallocated over-reserve = rem - total_nodes) + freed_now immediately;
+                // hold tail_nodes (capped by rem - freed_now) in detached_debt until physical free!
+                let debt_now = if tail_nodes <= rem.saturating_sub(freed_now) {
+                    tail_nodes
+                } else {
+                    rem.saturating_sub(freed_now)
+                };
+                let immediate_ret = rem.saturating_sub(debt_now);
+                self.free_credits += immediate_ret;
+                self.detached_debt += debt_now;
+                self.outstanding_credits[rs.tid] -= rem;
+                self.eorn = self.eorn.saturating_sub(rem);
+
+                self.uop_meta[t_mi].ns_ls_elem_resv = 0;
+                self.uop_meta[t_mi].link_head = PSQ_IDX_NONE;
+                self.uop_meta[t_mi].link_tail = PSQ_IDX_NONE;
+                self.uop_meta[t_mi].sta_done = false;
+                self.uop_meta[t_mi].addr_arrived_cnt = 0;
+                self.uop_meta[t_mi].valid_addr_cnt = 0;
+                self.uop_meta[t_mi].data_valid_cnt = 0;
+                self.uop_meta[t_mi].raw_settled_cnt = 0;
+                self.uop_meta[t_mi].has_exception = false;
+                self.uop_meta[t_mi].addr_rdy = false;
+                self.uop_meta[t_mi].data_rdy = false;
+                self.uop_meta[t_mi].raw_rdy = false;
+                self.uop_meta[t_mi].replay_freed = true;
+                if !(victim_mi >= VSQ_SZ && rs.from_park) {
+                    self.replay_free_fires = self.replay_free_fires.wrapping_add(1);
+                }
+            }
+
+            // 2) Range-broadcast younger window (target_pos + 1 .. old_resv) into state_window_cancel[tid].
+            let win_lo = target_pos + 1;
+            if win_lo < old_resv {
+                let mut cur_p = win_lo;
+                while cur_p < old_resv {
+                    let bit = (cur_p as usize) % pt;
+                    let mi = rs.tid * pt + bit;
+                    if self.uop_meta[mi].live
+                        && self.uop_meta[mi].vsq_pos == cur_p
+                        && !self.uop_meta[mi].can_wb
+                        && !self.uop_meta[mi].cancelled
+                    {
+                        self.state_window_cancel[rs.tid].mask =
+                            lq_support::pure::mask_set(self.state_window_cancel[rs.tid].mask, bit);
+                    }
+                    cur_p += 1;
+                }
+                if !lq_support::pure::mask_is_empty(self.state_window_cancel[rs.tid].mask) {
+                    if !self.state_window_cancel[rs.tid].valid {
+                        self.state_window_cancel[rs.tid].valid = true;
+                        self.state_window_cancel[rs.tid].lo = win_lo;
+                        self.state_window_cancel[rs.tid].cursor = win_lo;
+                        self.state_window_cancel[rs.tid].hi = old_resv;
+                    } else {
+                        if win_lo < self.state_window_cancel[rs.tid].lo {
+                            self.state_window_cancel[rs.tid].lo = win_lo;
+                        }
+                        if win_lo < self.state_window_cancel[rs.tid].cursor {
+                            self.state_window_cancel[rs.tid].cursor = win_lo;
+                        }
+                        if old_resv > self.state_window_cancel[rs.tid].hi {
+                            self.state_window_cancel[rs.tid].hi = old_resv;
+                        }
+                    }
+                }
             }
             self.psq_resv_ptr[rs.tid] = target_pos;
-            self.eorn = self.eorn.saturating_sub(debit);
         }
 
         // 11. reserve_credits (dispatch admission & NSQ promotion, §3.0).
@@ -3077,6 +3961,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     !self.uop_meta[mi].live || self.uop_meta[mi].vsq_pos == it.vsq_pos,
                     "PSQ::reserve_credits meta slot live for a different incarnation"
                 );
+                let is_placeholder = it.barrier && it.ns_ls_elem == 0;
                 self.uop_meta[mi] = PsqUopMeta {
                     live: true,
                     vsq_id: it.vsq_id,
@@ -3095,22 +3980,33 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     lq_snap_pos: it.lq_snap_pos,
                     link_head: PSQ_IDX_NONE,
                     link_tail: PSQ_IDX_NONE,
+                    valid_addr_cnt: 0,
+                    data_valid_cnt: 0,
+                    raw_settled_cnt: 0,
+                    has_exception: false,
+                    addr_rdy: false,
+                    data_rdy: false,
+                    raw_rdy: false,
                 };
+                self.beats_accepted[mi] = 0;
+                self.beats_responded[mi] = 0;
+                self.resp_sealed[mi] = is_placeholder;
                 if it.vsq_pos + 1 > self.psq_resv_ptr[rc.tid] {
                     self.psq_resv_ptr[rc.tid] = it.vsq_pos + 1;
+                }
+                if it.vsq_pos + 1 > self.state_enq_ptr[rc.tid] {
+                    self.state_enq_ptr[rc.tid] = it.vsq_pos + 1;
                 }
                 k += 1;
             }
         }
 
-        // 12. write_addr STA allocation + STA credit release + settle_record push (§3.1).
+        // 12. write_addr STA allocation + STA credit release + summary counters + 4-bit alloc_gen (§3.1).
         let mut sta_pipe_idx = 0usize;
         for (wa, slot) in self.pending_waddr.drain() {
-            // Confirm counts every preview reservation; a
-            // dropped write frees its reserved slot through
-            // free_mask (rare case, one-cycle return) instead
-            // of shifting the slots preview already returned.
-            alloc_confirmed += 1;
+            let slot_bk = slot & (PSQ_BANKS - 1);
+            let slot_loc = slot / PSQ_BANKS;
+            bank_alloc_cnt[slot_bk] = bank_alloc_cnt[slot_bk].wrapping_add(1);
             let mut redirected = false;
             let mut r_i = 0usize;
             while r_i < redir_len {
@@ -3120,20 +4016,23 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
                 r_i += 1;
             }
-            if redirected {
-                free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, slot);
-                continue; // Drop write_addr for same-cycle redirected uop
-            }
             let mi = wa.tid * pt + ((wa.vsq_pos as usize) % pt);
-            if !self.uop_meta[mi].live
+            let win_c = lq_support::pure::mask_get(
+                self.state_window_cancel[wa.tid].mask,
+                (wa.vsq_pos as usize) % pt,
+            );
+            if redirected
+                || !self.uop_meta[mi].live
                 || self.uop_meta[mi].vsq_pos != wa.vsq_pos
                 || self.uop_meta[mi].replay_freed
+                || self.uop_meta[mi].cancelled
                 || self.uop_meta[mi].zero_part
+                || win_c
             {
-                free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, slot);
-                continue; // Drop write_addr for canceled/replay_freed/zero-part uop (§3.1)
+                bank_free_masks[slot_bk] =
+                    lq_support::pure::mask_set(bank_free_masks[slot_bk], slot_loc);
+                continue;
             }
-            // Check for a pre-STA WD_FORM_PARK entry for this uop (StoreUnit §3.3 #1, B-7).
             let mut park_idx = PSQ_SZ;
             let mut pi = 0usize;
             while pi < PSQ_SZ {
@@ -3165,20 +4064,17 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     init_data_valid = true;
                 }
             } else if wa.cbo_class != CBO_NONE {
-                // CBO ops carry a marker write with no STD operand (Block §6.2, §6.5).
                 init_data_arrived = true;
                 init_data_valid = true;
             }
 
-            let new_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & 0x7;
-            // All-ones byte_present is clean/flush/inval
-            // only; cbo.zero carries its footprint
-            // (StoreUnit section 3.2 #1b).
+            let new_gen = (self.entries[slot].alloc_gen.wrapping_add(1)) & PSQ_ALLOC_GEN_MASK;
             let bp = if wa.cbo_class != CBO_NONE && wa.cbo_class != CBO_ZERO {
                 u64::MAX
             } else {
                 types::pure::expand_bank_map_to_line_mask(&wa.bank_map)
             };
+            let is_addr_valid = !wa.nack && !wa.has_exception;
 
             self.entries[slot] = PsqEntry {
                 allocated: true,
@@ -3194,9 +4090,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 byte_present: bp,
                 size: wa.size,
                 data: init_data,
-                elem_set: if park_idx < PSQ_SZ
-                    && self.uop_meta[mi].addr_arrived_cnt == 0
-                {
+                elem_set: if park_idx < PSQ_SZ && self.uop_meta[mi].addr_arrived_cnt == 0 {
                     [0; MAX_FLOW_NUM]
                 } else {
                     wa.elem_set
@@ -3205,8 +4099,8 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 fault_priv: wa.priv_mode,
                 cbo_class: wa.cbo_class,
                 deferred_fired: false,
-    deferred_pending: false,
-                addr_valid: !wa.nack && !wa.has_exception,
+                deferred_pending: false,
+                addr_valid: is_addr_valid,
                 no_valid_translation: wa.nack,
                 data_valid: init_data_valid,
                 has_exception: wa.has_exception,
@@ -3229,7 +4123,19 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 self.entries[old_tail].link_next = slot as u32;
                 self.uop_meta[mi].link_tail = slot as u32;
             }
-            self.uop_meta[mi].addr_arrived_cnt += 1;
+            self.uop_meta[mi].addr_arrived_cnt =
+                self.uop_meta[mi].addr_arrived_cnt.wrapping_add(1);
+            if is_addr_valid {
+                self.uop_meta[mi].valid_addr_cnt =
+                    self.uop_meta[mi].valid_addr_cnt.wrapping_add(1);
+            }
+            if init_data_valid {
+                self.uop_meta[mi].data_valid_cnt =
+                    self.uop_meta[mi].data_valid_cnt.wrapping_add(1);
+            }
+            if wa.has_exception {
+                self.uop_meta[mi].has_exception = true;
+            }
 
             if wa.is_release_call {
                 assert!(
@@ -3254,19 +4160,27 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 }
             }
 
+            // Refresh 3 decoded ready flags (LSQ-66/67).
+            {
+                let m = self.uop_meta[mi];
+                let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                self.uop_meta[mi].addr_rdy = full_arr && m.valid_addr_cnt >= m.ps_ls_elem_latched;
+                self.uop_meta[mi].data_rdy =
+                    full_arr && (m.has_exception || m.data_valid_cnt >= m.ps_ls_elem_latched);
+                self.uop_meta[mi].raw_rdy =
+                    full_arr && (m.has_exception || m.raw_settled_cnt >= m.ps_ls_elem_latched);
+            }
+
             if park_idx < PSQ_SZ
                 && self.uop_meta[mi].sta_done
                 && self.uop_meta[mi].addr_arrived_cnt >= self.uop_meta[mi].ps_ls_elem_latched
             {
                 self.entries[park_idx] = PSQ_ENTRY_EMPTY;
-                free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, park_idx);
+                let pbk = park_idx & (PSQ_BANKS - 1);
+                let ploc = park_idx / PSQ_BANKS;
+                bank_free_masks[pbk] = lq_support::pure::mask_set(bank_free_masks[pbk], ploc);
             }
 
-            // The presenting write_addr pushes its STA settle
-            // pair on every arm, nack and fault included
-            // (PSQ sections 2/3.1, DEV2-S5 Q8 remainder): the
-            // RAW check presented nothing for a Nack, and the
-            // pair settles the elapsed term only.
             if sta_pipe_idx < PSQ_STA_PORTS {
                 self.settle_sta_pipe[0][sta_pipe_idx] = SettlePair {
                     valid: true,
@@ -3277,29 +4191,33 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             }
         }
 
-        // 13. write_data (cflow / resolve / park forms, PSQ §3.2).
+        // 13. write_data (cflow / resolve / park forms, PSQ §3.2 + data_valid_cnt / data_rdy update).
         for (wd, reserved) in self.pending_wdata.drain() {
             if reserved < PSQ_SZ {
-                alloc_confirmed += 1;
+                let rbk = reserved & (PSQ_BANKS - 1);
+                bank_alloc_cnt[rbk] = bank_alloc_cnt[rbk].wrapping_add(1);
             }
             if wd.form == WD_FORM_PARK {
                 let mi = wd.tid.wrapping_mul(pt).wrapping_add(wd.entry_or_vsq.wrapping_rem(pt));
                 let vsq_pos_u64 = wd.entry_or_vsq as u64;
+                let win_c = lq_support::pure::mask_get(
+                    self.state_window_cancel[wd.tid].mask,
+                    wd.entry_or_vsq.wrapping_rem(pt),
+                );
                 if !self.uop_meta[mi].live
                     || self.uop_meta[mi].vsq_pos != vsq_pos_u64
                     || self.uop_meta[mi].replay_freed
+                    || self.uop_meta[mi].cancelled
+                    || win_c
                 {
                     if reserved < PSQ_SZ {
-                        free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, reserved);
+                        let rbk = reserved & (PSQ_BANKS - 1);
+                        let rloc = reserved / PSQ_BANKS;
+                        bank_free_masks[rbk] =
+                            lq_support::pure::mask_set(bank_free_masks[rbk], rloc);
                     }
                     continue;
                 }
-                // Park-first (StoreUnit §3.3 #1 / §3.5 #2, PSQ §3.2):
-                // a null or partial chain parks the whole value. The
-                // arrived prefix also scatters now; the retained park
-                // entry supplies each later `write_addr` (step 12
-                // frees it once the chain completes). Scattering
-                // without retaining loses the unarrived cflows' data.
                 let chain_complete = (self.uop_meta[mi].sta_done || self.uop_meta[mi].zero_part)
                     && self.uop_meta[mi].addr_arrived_cnt
                         >= self.uop_meta[mi].ps_ls_elem_latched;
@@ -3314,10 +4232,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             && self.entries[eid].tid == wd.tid
                             && self.entries[eid].vsq_pos == vsq_pos_u64
                         {
+                            let was_dv = self.entries[eid].data_valid;
                             let mut b = 0usize;
                             while b < VLENB {
                                 if self.entries[eid].bank_map[b].present {
-                                    let rb = (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
+                                    let rb =
+                                        (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
                                     self.entries[eid].data[b] =
                                         if wd.cbo_zero { 0 } else { wd.data[rb] };
                                 }
@@ -3329,26 +4249,43 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             } else if self.entries[eid].is_sc
                                 && self.entries[eid].sc_state == SC_STATE_PENDING
                             {
-                                // Hold data_valid off until SC verdict resolves (§3.2).
                             } else {
                                 self.entries[eid].data_valid = true;
                             }
+                            if !was_dv && self.entries[eid].data_valid {
+                                self.uop_meta[mi].data_valid_cnt =
+                                    self.uop_meta[mi].data_valid_cnt.wrapping_add(1);
+                            }
                         }
-                        cur = if eid < PSQ_SZ { self.entries[eid].link_next } else { PSQ_IDX_NONE };
+                        cur = if eid < PSQ_SZ {
+                            self.entries[eid].link_next
+                        } else {
+                            PSQ_IDX_NONE
+                        };
                         hops = hops.wrapping_add(1);
                     }
+                    let m = self.uop_meta[mi];
+                    let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                    self.uop_meta[mi].data_rdy =
+                        full_arr && (m.has_exception || m.data_valid_cnt >= m.ps_ls_elem_latched);
                 }
                 if chain_complete {
                     if reserved < PSQ_SZ {
-                        free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, reserved);
+                        let rbk = reserved & (PSQ_BANKS - 1);
+                        let rloc = reserved / PSQ_BANKS;
+                        bank_free_masks[rbk] =
+                            lq_support::pure::mask_set(bank_free_masks[rbk], rloc);
                     }
                 } else {
-                    // Null/partial chain: update existing park slot or allocate if free.
                     let mut existing = PSQ_SZ;
                     let mut pi = 0usize;
                     while pi < PSQ_SZ {
                         let pe = self.entries[pi];
-                        if pe.allocated && pe.data_only && pe.tid == wd.tid && pe.vsq_pos == vsq_pos_u64 {
+                        if pe.allocated
+                            && pe.data_only
+                            && pe.tid == wd.tid
+                            && pe.vsq_pos == vsq_pos_u64
+                        {
                             existing = pi;
                             break;
                         }
@@ -3359,17 +4296,16 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             if wd.cbo_zero { [0u8; VLENB] } else { wd.data };
                         self.entries[existing].data_arrived = true;
                         if wd.amo_is_capture {
-                            // Capture park: rs2 held,
-                            // data_valid stays off (PSQ 3.2).
                             self.entries[existing].amo_state = AMO_STATE_PENDING;
                             self.entries[existing].data_valid = false;
                         }
                         if reserved < PSQ_SZ {
-                            free_mask = crate::cl::lsq_v2::lq_support::pure::mask_set(free_mask, reserved);
+                            let rbk = reserved & (PSQ_BANKS - 1);
+                            let rloc = reserved / PSQ_BANKS;
+                            bank_free_masks[rbk] =
+                                lq_support::pure::mask_set(bank_free_masks[rbk], rloc);
                         }
                     } else {
-                        // The slot was reserved at preview; an
-                        // accepted park is never dropped here.
                         assert!(
                             reserved < PSQ_SZ,
                             "PSQ::write_data park accepted without a reserved slot"
@@ -3397,6 +4333,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                 if self.uop_meta[mi].live
                     && self.uop_meta[mi].vsq_pos == wd.entry_or_vsq as u64
                     && !self.uop_meta[mi].replay_freed
+                    && !self.uop_meta[mi].cancelled
                 {
                     let mut cur = self.uop_meta[mi].link_head;
                     let mut hops = 0usize;
@@ -3408,10 +4345,12 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             && self.entries[eid].tid == wd.tid
                             && self.entries[eid].vsq_pos == wd.entry_or_vsq as u64
                         {
+                            let was_dv = self.entries[eid].data_valid;
                             let mut b = 0usize;
                             while b < VLENB {
                                 if self.entries[eid].bank_map[b].present {
-                                    let rb = (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
+                                    let rb =
+                                        (self.entries[eid].bank_to_reg[b] as usize) & (VLENB - 1);
                                     self.entries[eid].data[b] =
                                         if wd.cbo_zero { 0 } else { wd.data[rb] };
                                 }
@@ -3423,14 +4362,25 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             } else if self.entries[eid].is_sc
                                 && self.entries[eid].sc_state == SC_STATE_PENDING
                             {
-                                // Hold data_valid off until SC verdict resolves (§3.2).
                             } else {
                                 self.entries[eid].data_valid = true;
                             }
+                            if !was_dv && self.entries[eid].data_valid {
+                                self.uop_meta[mi].data_valid_cnt =
+                                    self.uop_meta[mi].data_valid_cnt.wrapping_add(1);
+                            }
                         }
-                        cur = if eid < PSQ_SZ { self.entries[eid].link_next } else { PSQ_IDX_NONE };
+                        cur = if eid < PSQ_SZ {
+                            self.entries[eid].link_next
+                        } else {
+                            PSQ_IDX_NONE
+                        };
                         hops = hops.wrapping_add(1);
                     }
+                    let m = self.uop_meta[mi];
+                    let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                    self.uop_meta[mi].data_rdy =
+                        full_arr && (m.has_exception || m.data_valid_cnt >= m.ps_ls_elem_latched);
                 }
             } else if wd.form == WD_FORM_RESOLVE {
                 let eid = wd.entry_or_vsq;
@@ -3441,11 +4391,23 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     || self.entries[eid].vsq_pos != wd.vsq_pos
                     || self.entries[eid].alloc_gen != wd.alloc_gen
                 {
-                    continue; // Stale incarnation drops, never resolves a recycled slot.
+                    continue;
                 }
                 if !self.entries[eid].cancel_marked {
+                    let was_dv = self.entries[eid].data_valid;
                     self.entries[eid].sc_state = wd.sc_outcome;
                     self.entries[eid].data_valid = true;
+                    if !was_dv {
+                        let mi = wd.tid * pt + ((wd.vsq_pos as usize) % pt);
+                        if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == wd.vsq_pos {
+                            self.uop_meta[mi].data_valid_cnt =
+                                self.uop_meta[mi].data_valid_cnt.wrapping_add(1);
+                            let m = self.uop_meta[mi];
+                            let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                            self.uop_meta[mi].data_rdy = full_arr
+                                && (m.has_exception || m.data_valid_cnt >= m.ps_ls_elem_latched);
+                        }
+                    }
                 }
             } else {
                 // WD_FORM_CFLOW
@@ -3457,9 +4419,15 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                     || self.entries[eid].vsq_pos != wd.vsq_pos
                     || self.entries[eid].alloc_gen != wd.alloc_gen
                 {
-                    continue; // Stale incarnation drops, never overwrites a recycled slot.
+                    continue;
                 }
-                if !self.entries[eid].cancel_marked {
+                let mi = wd.tid * pt + ((wd.vsq_pos as usize) % pt);
+                let win_c = lq_support::pure::mask_get(
+                    self.state_window_cancel[wd.tid].mask,
+                    (wd.vsq_pos as usize) % pt,
+                );
+                if !self.entries[eid].cancel_marked && !self.uop_meta[mi].cancelled && !win_c {
+                    let was_dv = self.entries[eid].data_valid;
                     if wd.cbo_zero {
                         self.entries[eid].data = [0u8; VLENB];
                         self.entries[eid].data_arrived = true;
@@ -3475,11 +4443,9 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                         self.entries[eid].data_arrived = true;
                         if wd.amo_is_capture {
                             self.entries[eid].amo_state = AMO_STATE_PENDING;
-                            // dataValid held off until RMW resolution write (§3.2).
                         } else if self.entries[eid].is_sc
                             && self.entries[eid].sc_state == SC_STATE_PENDING
                         {
-                            // SC operand write holds off dataValid until resolve write (§3.2).
                         } else {
                             if self.entries[eid].amo_state == AMO_STATE_PENDING {
                                 self.entries[eid].amo_state = AMO_STATE_RESOLVED;
@@ -3487,8 +4453,98 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
                             self.entries[eid].data_valid = true;
                         }
                     }
+                    if !was_dv && self.entries[eid].data_valid {
+                        if self.uop_meta[mi].live && self.uop_meta[mi].vsq_pos == wd.vsq_pos {
+                            self.uop_meta[mi].data_valid_cnt =
+                                self.uop_meta[mi].data_valid_cnt.wrapping_add(1);
+                            let m = self.uop_meta[mi];
+                            let full_arr = m.sta_done && m.addr_arrived_cnt == m.ps_ls_elem_latched;
+                            self.uop_meta[mi].data_rdy = full_arr
+                                && (m.has_exception || m.data_valid_cnt >= m.ps_ls_elem_latched);
+                        }
+                    }
                 }
             }
+        }
+
+        // 14. Stored chunked frontier walks (PSQ §3.8, PsqWalkChunk = 16, marked-range O(1) jump, dealloc clamp).
+        let mut wt = 0usize;
+        while wt < NT {
+            let enq = if self.state_enq_ptr[wt] > self.psq_resv_ptr[wt] {
+                self.state_enq_ptr[wt]
+            } else {
+                self.psq_resv_ptr[wt]
+            };
+            let dealloc = self.state_dealloc_ptr[wt];
+            let m_v = self.state_marked_valid[wt];
+            let m_lo = self.state_marked_lo[wt];
+            let m_hi = self.state_marked_hi[wt];
+
+            // 7 stored walk pointers: 0=st_addr, 1=data, 2=drain, 3=vis, 4=retire, 5=resp, 6=cmt
+            let mut ptrs = [
+                self.state_frontier_st_addr[wt],
+                self.state_frontier_data[wt],
+                self.state_frontier_drain[wt],
+                self.state_frontier_vis[wt],
+                self.state_frontier_retire[wt],
+                self.state_frontier_resp[wt],
+                self.state_psq_cmt_ptr[wt],
+            ];
+            let mut wi = 0usize;
+            while wi < 7 {
+                let mut ptr = ptrs[wi];
+                // Marked-range O(1) jump (examines no entry, consumes no chunk).
+                if m_v && ptr >= m_lo && ptr < m_hi {
+                    ptr = m_hi;
+                }
+                let mut steps = 0usize;
+                while steps < PSQ_WALK_CHUNK && ptr < enq {
+                    let bit = (ptr as usize) % pt;
+                    let mi = wt * pt + bit;
+                    let m = self.uop_meta[mi];
+                    let win_c = lq_support::pure::mask_get(self.state_window_cancel[wt].mask, bit);
+                    let pass = if !m.live || m.vsq_pos != ptr || m.cancelled {
+                        true
+                    } else if win_c {
+                        false
+                    } else {
+                        let drained_form = m.sta_done && m.link_head == PSQ_IDX_NONE;
+                        let settled = drained_form || (m.zero_part && m.link_head == PSQ_IDX_NONE);
+                        let placeholder = m.barrier && m.ns_ls_elem_resv == 0;
+                        match wi {
+                            0 => settled || m.addr_rdy || m.has_exception,
+                            1 => settled || m.data_rdy,
+                            2 => settled || placeholder,
+                            3 => settled || m.raw_rdy,
+                            4 => placeholder || settled || m.can_wb || ((m.addr_rdy || m.has_exception) && m.raw_rdy),
+                            5 => self.resp_sealed[mi] && self.beats_accepted[mi] == self.beats_responded[mi],
+                            _ => placeholder || settled || ((m.addr_rdy || m.has_exception) && m.raw_rdy),
+                        }
+                    };
+                    if pass {
+                        ptr += 1;
+                        steps += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if ptr < dealloc {
+                    ptr = dealloc;
+                }
+                if ptr > enq {
+                    ptr = enq;
+                }
+                ptrs[wi] = ptr;
+                wi += 1;
+            }
+            self.state_frontier_st_addr[wt] = ptrs[0];
+            self.state_frontier_data[wt] = ptrs[1];
+            self.state_frontier_drain[wt] = ptrs[2];
+            self.state_frontier_vis[wt] = ptrs[3];
+            self.state_frontier_retire[wt] = ptrs[4];
+            self.state_frontier_resp[wt] = ptrs[5];
+            self.state_psq_cmt_ptr[wt] = ptrs[6];
+            wt += 1;
         }
 
         // Empty-queue eorn reset (PSQ §3.0).
@@ -3498,7 +4554,7 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
             total_out += self.outstanding_credits[t_o];
             t_o += 1;
         }
-        if total_out == 0 {
+        if total_out == 0 && self.detached_debt == 0 {
             self.eorn = ORB_SZ;
         }
 
@@ -3513,12 +4569,20 @@ impl<const PSQ_SZ: usize, const ORB_SZ: usize, const VSQ_SZ: usize, const NT: us
         }
         self.stores_in_flight = live_cnt;
 
-        // Commit FreeList.
-        lq_support::pure::fl_commit_step(
-            &mut self.free_list,
-            alloc_confirmed,
-            free_mask,
-            MAX_FLOW_NUM,
-        );
+        // Commit banked FreeLists and rotate alloc_bank_rr.
+        let mut total_alloc = 0usize;
+        let mut b_c = 0;
+        while b_c < PSQ_BANKS {
+            total_alloc = total_alloc.wrapping_add(bank_alloc_cnt[b_c]);
+            let _ = lq_support::pure::fl_commit_step_depth(
+                &mut self.bank_free_lists[b_c],
+                bd,
+                bank_alloc_cnt[b_c],
+                bank_free_masks[b_c],
+                MAX_FLOW_NUM,
+            );
+            b_c += 1;
+        }
+        self.alloc_bank_rr = (self.alloc_bank_rr + total_alloc) & (PSQ_BANKS - 1);
     }
 }

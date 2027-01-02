@@ -8703,9 +8703,9 @@ mod dev2 {
         })]);
         sim.tick();
         let fr = env.psq.borrow().frontiers_read((0, 3));
-        assert_eq!(fr.visibility, 0, "visibility min-1 at pre-STA pos1");
-        assert_eq!(fr.st_addr_ready, 0, "st_addr_ready min-1");
-        assert_eq!(fr.drain, 0, "drain min-1");
+        assert_eq!(fr.visibility, 1, "visibility exclusive F at pre-STA pos1 (LSQ-49)");
+        assert_eq!(fr.st_addr_ready, 1, "st_addr_ready exclusive F (LSQ-49)");
+        assert_eq!(fr.drain, 1, "drain exclusive F (LSQ-49)");
         assert_eq!(fr.retire_ready_pos, 1, "retire_ready oldest holder");
         assert_eq!(fr.psq_cmt_ptr, 1, "cmt fold oldest holder");
         // Cancel pos1 too: no holder remains (zero-part +
@@ -13594,5 +13594,143 @@ mod dev2 {
         sim.tick();
         sim.tick();
         assert!(sink.borrow().cnt >= 1 && sink.borrow().log[0].items[0].valid && sink.borrow().log[0].items[0].lrq_idx == 0);
+    }
+
+
+    #[test]
+    fn dev3_s5_uvm_psq_preselect_stale_drop_and_s0_false_empty_rescan() {
+        use nova::cl::lsq_v2::config::{MAX_FLOW_NUM, STORE_INSERT_PORTS, VLENB};
+        use nova::cl::lsq_v2::psq::{
+            PhysicalStoreQueueCL, PsqAsyncFaultOut, PsqDeferredRawOut, PsqDrainPaReq,
+            PsqNcScVerdictOut, PsqPresearchS0Req, PsqRedirectCleanReq, PsqReissueTlbOut,
+            PsqReplaySearchReq, PsqReplaySearchResp, PsqReserveCreditsReq, PsqReserveItem,
+            PsqRespPendingOut, PsqUopDrainedOut, PsqWriteAddrReq, PsqWriteAddrResp,
+            PSQ_RESERVE_ITEM_EMPTY,
+        };
+        use nova::cl::lsq_v2::types::{BankByteEntry, BANK_BYTE_EMPTY};
+        use nova::cl::types::{CBO_NONE, MEM_TYPE_CACHEABLE};
+        use ratchet::{bind, cl_component, cl_impl, Caller, PendingBatch, Sim};
+
+        #[cl_component]
+        struct S5PsqSink {
+            #[state(default = 0)]
+            reissue_cnt: usize,
+            #[pending] p_dp: PendingBatch<PsqDrainPaReq, 4>,
+            #[pending] p_ud: PendingBatch<PsqUopDrainedOut<1>, 4>,
+            #[pending] p_rt: PendingBatch<PsqReissueTlbOut, 4>,
+            #[pending] p_dr: PendingBatch<PsqDeferredRawOut, 4>,
+            #[pending] p_af: PendingBatch<PsqAsyncFaultOut, 4>,
+            #[pending] p_ns: PendingBatch<PsqNcScVerdictOut, 4>,
+            #[pending] p_rp: PendingBatch<PsqRespPendingOut, 4>,
+        }
+        #[cl_impl]
+        impl S5PsqSink {
+            #[callee] pub fn dp(&mut self, v: PsqDrainPaReq) { self.p_dp.push(v); }
+            #[callee] pub fn ud(&mut self, v: PsqUopDrainedOut<1>) { self.p_ud.push(v); }
+            #[callee] pub fn rt(&mut self, v: PsqReissueTlbOut) { self.p_rt.push(v); }
+            #[callee] pub fn dr(&mut self, v: PsqDeferredRawOut) { self.p_dr.push(v); }
+            #[callee] pub fn af(&mut self, v: PsqAsyncFaultOut) { self.p_af.push(v); }
+            #[callee] pub fn ns(&mut self, v: PsqNcScVerdictOut) { self.p_ns.push(v); }
+            #[callee] pub fn rp(&mut self, v: PsqRespPendingOut) { self.p_rp.push(v); }
+            #[commit]
+            pub fn commit(&mut self) {
+                for _ in self.p_dp.drain() {}
+                for _ in self.p_ud.drain() {}
+                for _ in self.p_rt.drain() { self.reissue_cnt += 1; }
+                for _ in self.p_dr.drain() {}
+                for _ in self.p_af.drain() {}
+                for _ in self.p_ns.drain() {}
+                for _ in self.p_rp.drain() {}
+            }
+        }
+
+        let mut sim = Sim::new();
+        let psq = sim.add(PhysicalStoreQueueCL::<16, 8, 32, 1>::construct(7));
+        let sink = sim.add(S5PsqSink::cl_new());
+        {
+            let mut p = psq.borrow_mut();
+            bind(&mut p.out_drain_pa, &sink, S5PsqSink::dp_ref());
+            bind(&mut p.out_uop_drained, &sink, S5PsqSink::ud_ref());
+            bind(&mut p.out_reissue_tlb, &sink, S5PsqSink::rt_ref());
+            bind(&mut p.out_deferred_raw, &sink, S5PsqSink::dr_ref());
+            bind(&mut p.out_async_fault, &sink, S5PsqSink::af_ref());
+            bind(&mut p.out_nc_sc_verdict, &sink, S5PsqSink::ns_ref());
+            bind(&mut p.out_resp_pending, &sink, S5PsqSink::rp_ref());
+        }
+
+        let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+        let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+        let mut redir: Caller<PsqRedirectCleanReq, ()> = Caller::unbound();
+        let mut ps0: Caller<PsqPresearchS0Req, ()> = Caller::unbound();
+        let mut rsearch: Caller<PsqReplaySearchReq, PsqReplaySearchResp> = Caller::unbound();
+
+        bind(&mut resv, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::reserve_credits_ref());
+        bind(&mut waddr, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::write_addr_ref());
+        bind(&mut redir, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::redirect_clean_ref());
+        bind(&mut ps0, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::replay_presearch_s0_ref());
+        bind(&mut rsearch, &psq, PhysicalStoreQueueCL::<16, 8, 32, 1>::replay_search_ref());
+
+        let id_r = sim.declare_external(&resv);
+        let id_wa = sim.declare_external(&waddr);
+        let id_rc = sim.declare_external(&redir);
+        let id_ps0 = sim.declare_external(&ps0);
+        let id_rs = sim.declare_external(&rsearch);
+        sim.elaborate().expect("elaborate PSQ DEV3-S5 UVM");
+
+        // 1. §3.9 preselection stale drop (LSQ-36):
+        //    Reserve pos 0, write_addr with nack=true -> preselects in state_reissue_candidate,
+        //    then redirect_clean before fire -> MUST drop at fire recheck with 0 re-issues!
+        let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0] = PsqReserveItem { vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+        let mut bm = [BANK_BYTE_EMPTY; VLENB];
+        bm[0] = BankByteEntry { present: true, bankaddr: 0 };
+        sim.tick_parts(&mut [(id_wa, &mut || {
+            let r = waddr.call(PsqWriteAddrReq {
+                tid: 0, vsq_id: 0, vsq_pos: 0, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
+                vaddr: 0x8000_0000, line_paddr: 0, bank_map: bm, bank_to_reg: [0; VLENB],
+                elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                has_exception: false, nack: true, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
+                force_virt: false, priv_mode: 3,
+            });
+            assert!(r.ok);
+        })]);
+        sim.tick(); // commits nack write_addr
+        // Preselects pos 0 while simultaneously queuing redirect_clean(0) for fire-recheck cycle!
+        sim.tick_parts(&mut [(id_rc, &mut || redir.call(PsqRedirectCleanReq { tid: 0, vsq_snap_pos: 0 }))]);
+        assert!(psq.borrow().state_reissue_candidate.valid, "Nacked entry must preselect");
+        sim.tick(); // redirect_clean + fire recheck -> MUST drop candidate!
+        sim.tick();
+        assert!(!psq.borrow().state_reissue_candidate.valid);
+        assert_eq!(sink.borrow().reissue_cnt, 0, "stale preselected candidate must drop without firing");
+
+        // 2. s0 presearch false-empty rescan (LSQ-29):
+        //    Reserve pos 1 (W), run s0 presearch when no younger victim exists yet (empty mask),
+        //    then reserve+alloc younger pos 2 -> s1 replay_search MUST report rescan_needed=true!
+        items[0] = PsqReserveItem { vsq_id: 1, vsq_pos: 1, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+        sim.tick_parts(&mut [(id_ps0, &mut || ps0.call(PsqPresearchS0Req { tid: 0, waiting_vsq_pos: 1, remaining_cflows: 1 }))]);
+        items[0] = PsqReserveItem { vsq_id: 2, vsq_pos: 2, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+        sim.tick_parts(&mut [(id_wa, &mut || {
+            let r = waddr.call(PsqWriteAddrReq {
+                tid: 0, vsq_id: 2, vsq_pos: 2, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
+                vaddr: 0x8000_0040, line_paddr: 0x8000_0040, bank_map: bm, bank_to_reg: [0; VLENB],
+                elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
+                force_virt: false, priv_mode: 3,
+            });
+            assert!(r.ok);
+        })]);
+        let mut rsr = PsqReplaySearchResp::default();
+        sim.tick_parts(&mut [(id_rs, &mut || {
+            rsr = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 1, waiting_vsq_id: 1, from_park: false });
+        })]);
+        assert!(rsr.rescan_needed && !rsr.found, "false-empty s0 mask must request 1 rescan");
+        // Next cycle after rescan refreshes mask -> finds victim pos 2!
+        sim.tick_parts(&mut [(id_rs, &mut || {
+            rsr = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 1, waiting_vsq_id: 1, from_park: false });
+        })]);
+        assert!(rsr.found && rsr.victim_vsq_pos == 2 && !rsr.rescan_needed);
     }
 }

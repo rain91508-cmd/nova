@@ -906,6 +906,7 @@ fn psq_credits_forwarding_settle_drain_and_deferred_raw() {
     ]);
     sim.tick();
     sim.tick();
+    sim.tick();
     assert_eq!(sink.borrow().def_raw_cnt, 1);
     assert_eq!(sink.borrow().def_raw_log[0].line_paddr, 0x8000_2000);
 }
@@ -1068,7 +1069,7 @@ fn psq_redirect_clean_blocks_late_cflow_entry_leak() {
     sim.tick();
     assert_eq!(psq.borrow().stores_in_flight, 0);
     assert_eq!(psq.borrow().free_credits, 24);
-    assert_eq!(psq.borrow().free_list.count, 16);
+    assert_eq!(psq.borrow().free_slot_count(), 16);
 }
 
 #[test]
@@ -1121,4 +1122,278 @@ fn store_unit_squash_reclaims_vstd_and_decode_allows_gt8_indexed_seg_uops() {
     }
     sim.tick();
     assert_eq!(su.borrow().vstd.iter().filter(|r| r.valid).count(), 0);
+}
+
+
+// ============================================================================
+// DEV3-S5: PSQ Exclusive Frontiers, Dual Planes, Chunked Cleanup & Banking
+// ============================================================================
+
+#[test]
+fn dev3_s5_psq_exclusive_f_amo_trace_dual_planes_and_banked_write_budget() {
+    use nova::cl::lsq_v2::psq::{
+        PhysicalStoreQueueCL, PsqDcacheRespIn, PsqDrainPaReq, PsqReserveCreditsReq,
+        PsqReserveItem, PsqSetCanWbReq, PsqSettlePulsesIn, PsqUopKey, PsqVsqWalkHints,
+        PsqWriteAddrReq, PsqWriteAddrResp, PsqWriteDataReq, PSQ_RESERVE_ITEM_EMPTY,
+        WD_FORM_CFLOW,
+    };
+    use nova::cl::lsq_v2::types::pure::{age_key, is_after, is_not_before};
+
+    // Parity-banked PSQ<64, 16, 128, 1> (2 banks of 32 slots, 3W/bank budget, 4-bit alloc_gen).
+    let mut sim = Sim::new();
+    let psq = sim.add(PhysicalStoreQueueCL::<64, 16, 128, 1>::construct(9));
+    let sink = sim.add(PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
+    }
+    bind(
+        &mut sink.borrow_mut().ack_c,
+        &psq,
+        PhysicalStoreQueueCL::<64, 16, 128, 1>::drain_ack_ref(),
+    );
+
+    let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+    let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+    let mut wdata: Caller<PsqWriteDataReq, bool> = Caller::unbound();
+    let mut can_wb: Caller<PsqSetCanWbReq, ()> = Caller::unbound();
+    let mut dc_resp: Caller<PsqDcacheRespIn, ()> = Caller::unbound();
+    let mut settle: Caller<PsqSettlePulsesIn, ()> = Caller::unbound();
+    let mut hints: Caller<PsqVsqWalkHints<1>, ()> = Caller::unbound();
+    let mut zpart: Caller<PsqUopKey, ()> = Caller::unbound();
+
+    bind(&mut resv, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::reserve_credits_ref());
+    bind(&mut waddr, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::write_addr_ref());
+    bind(&mut wdata, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::write_data_ref());
+    bind(&mut can_wb, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::set_can_wb_ref());
+    bind(&mut dc_resp, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::dcache_store_resp_ref());
+    bind(&mut settle, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::settle_pulses_ref());
+    bind(&mut hints, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::update_vsq_walk_hints_ref());
+    bind(&mut zpart, &psq, PhysicalStoreQueueCL::<64, 16, 128, 1>::zero_participation_release_ref());
+
+    let id_r = sim.declare_external(&resv);
+    let id_wa = sim.declare_external(&waddr);
+    let id_wd = sim.declare_external(&wdata);
+    let id_cw = sim.declare_external(&can_wb);
+    let id_dr = sim.declare_external(&dc_resp);
+    let id_st = sim.declare_external(&settle);
+    let id_h = sim.declare_external(&hints);
+    let id_zp = sim.declare_external(&zpart);
+    sim.elaborate().expect("elaborate PSQ64 DEV3-S5");
+
+    // 1. Exclusive F AMO self-exclusion worked trace (PSQ §3.8 / LSQ-49):
+    //    Reserve positions 0..10 as zero-part (settled) and position 10 as AMO store half (holder).
+    for pos in 0..10u64 {
+        let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+        items[0] = PsqReserveItem { vsq_id: age_key(pos, 9), vsq_pos: pos, ns_ls_elem: 1, ..PSQ_RESERVE_ITEM_EMPTY };
+        sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items }))]);
+        sim.tick_parts(&mut [(id_zp, &mut || zpart.call(PsqUopKey { tid: 0, vsq_pos: pos }))]);
+    }
+    let mut items10 = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+    items10[0] = PsqReserveItem { vsq_id: age_key(10, 9), vsq_pos: 10, ns_ls_elem: 2, ..PSQ_RESERVE_ITEM_EMPTY };
+    sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 1, items: items10 }))]);
+    sim.tick();
+
+    let fr = psq.borrow().frontiers_read((0, 11));
+    assert_eq!(fr.drain_pos, 10);
+    assert_eq!(fr.drain, 10, "exclusive F publishes holder 10 directly (no min-1)");
+    // Snapshot form for AMO load half (sq_snap = 10): is_not_before(10, 10) = true (no self-wait!).
+    assert!(is_not_before(fr.drain, 10, 9));
+    // Named-store form for pos 10: is_after(10, 10) = false until pos 10 drains!
+    assert!(!is_after(fr.drain, 10, 9));
+
+    // Verify stored chunked walk pointer matches exclusive F = 10 (10 <= PsqWalkChunk=16).
+    assert_eq!(psq.borrow().state_frontier_drain[0], 10);
+
+    // 2. Write addr + data + settle for pos 10 -> summary counters & 3 decoded ready flags!
+    let mut bm = [BANK_BYTE_EMPTY; VLENB];
+    bm[0] = BankByteEntry { present: true, bankaddr: 0 };
+    let mut wa_r = PsqWriteAddrResp::default();
+    sim.tick_parts(&mut [(id_wa, &mut || {
+        wa_r = waddr.call(PsqWriteAddrReq {
+            tid: 0, vsq_id: 10, vsq_pos: 10, ns_ls_elem: 2, ps_ls_elem: 1, is_release_call: true,
+            vaddr: 0x8000_0000, line_paddr: 0x8000_0000, bank_map: bm, bank_to_reg: [0; VLENB],
+            elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+            has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
+            force_virt: false, priv_mode: 3,
+        });
+    })]);
+    assert!(wa_r.ok && !wa_r.bank_stalled);
+    sim.tick_parts(&mut [(id_wd, &mut || {
+        assert!(!wdata.call(PsqWriteDataReq {
+            tid: 0, form: WD_FORM_CFLOW, entry_or_vsq: wa_r.ps_idx as usize,
+            vsq_id: 10, vsq_pos: 10, alloc_gen: wa_r.alloc_gen, byte_lanes: 1,
+            data: [0xAB; VLENB], sc_outcome: 0, amo_is_capture: false, cbo_zero: false,
+        }));
+    })]);
+    sim.tick();
+    sim.tick_parts(&mut [(id_st, &mut || settle.call(PsqSettlePulsesIn { sta_pulse: true, deferred_pulse: false }))]);
+    sim.tick();
+    let m10 = psq.borrow().uop_meta[10];
+    assert!(m10.addr_rdy && m10.data_rdy && m10.raw_rdy, "all 3 decoded ready flags must be set");
+    assert_eq!((m10.valid_addr_cnt, m10.data_valid_cnt, m10.raw_settled_cnt), (1, 1, 1));
+
+    // 3. Drain pos 10 -> beats_accepted increments on accept, resp_sealed sets, beats_responded increments on resp!
+    let mut cw_pos = [0u64; 16];
+    cw_pos[0] = 10;
+    sim.tick_parts(&mut [(id_cw, &mut || can_wb.call(PsqSetCanWbReq { tid: 0, len: 1, positions: cw_pos }))]);
+    for _ in 0..4 { sim.tick(); }
+    assert_eq!(psq.borrow().beats_accepted[10], 1);
+    assert_eq!(psq.borrow().beats_responded[10], 0);
+    assert!(psq.borrow().resp_sealed[10]);
+    assert!(!psq.borrow().is_resp_complete((0, 10)));
+    assert_eq!(psq.borrow().frontiers_read((0, 11)).resp_frontier_pos, 10);
+
+    let tag = sink.borrow().drain_log[0].idx;
+    sim.tick_parts(&mut [(id_dr, &mut || dc_resp.call(PsqDcacheRespIn { tag_idx: tag, fault: 0, exok: false }))]);
+    sim.tick();
+    assert_eq!(psq.borrow().beats_responded[10], 1);
+    assert!(psq.borrow().is_resp_complete((0, 10)));
+    assert_eq!(psq.borrow().frontiers_read((0, 11)).resp_frontier_pos, 11);
+
+    // 4. O(1) marked-range jump + dealloc clamp via update_vsq_walk_hints!
+    sim.tick_parts(&mut [(id_h, &mut || hints.call(PsqVsqWalkHints {
+        dealloc_ptr: [11], enq_ptr: [11], marked_valid: [false], marked_lo: [0], marked_hi: [0],
+    }))]);
+    sim.tick();
+    assert_eq!(psq.borrow().state_frontier_resp[0], 11);
+    let _ = PsqDrainPaReq::default();
+}
+
+#[test]
+fn dev3_s5_psq_detached_cursor_16node_victim_self_replay_credit_conservation_and_window_cancel() {
+    use nova::cl::lsq_v2::psq::{
+        PhysicalStoreQueueCL, PsqPresearchS0Req, PsqReplaySearchReq, PsqReplaySearchResp,
+        PsqReserveCreditsReq, PsqReserveItem, PsqWriteAddrReq, PsqWriteAddrResp,
+        PSQ_RESERVE_ITEM_EMPTY,
+    };
+
+    // PSQ<32, 16, 64, 1>: 32 physical slots (2 banks x 16), 48 total credits.
+    let mut sim = Sim::new();
+    let psq = sim.add(PhysicalStoreQueueCL::<32, 16, 64, 1>::construct(8));
+    let sink = sim.add(PsqSinkCL::construct());
+    {
+        let mut p = psq.borrow_mut();
+        bind(&mut p.out_drain_pa, &sink, PsqSinkCL::recv_drain_ref());
+        bind(&mut p.out_uop_drained, &sink, PsqSinkCL::recv_drained_ref());
+        bind(&mut p.out_reissue_tlb, &sink, PsqSinkCL::recv_reissue_ref());
+        bind(&mut p.out_deferred_raw, &sink, PsqSinkCL::recv_def_raw_ref());
+        bind(&mut p.out_async_fault, &sink, PsqSinkCL::recv_afault_ref());
+        bind(&mut p.out_nc_sc_verdict, &sink, PsqSinkCL::recv_ncsc_ref());
+        bind(&mut p.out_resp_pending, &sink, PsqSinkCL::recv_resp_pending_ref());
+    }
+    bind(
+        &mut sink.borrow_mut().ack_c,
+        &psq,
+        PhysicalStoreQueueCL::<32, 16, 64, 1>::drain_ack_ref(),
+    );
+
+    let mut resv: Caller<PsqReserveCreditsReq, ()> = Caller::unbound();
+    let mut waddr: Caller<PsqWriteAddrReq, PsqWriteAddrResp> = Caller::unbound();
+    let mut ps0: Caller<PsqPresearchS0Req, ()> = Caller::unbound();
+    let mut rsearch: Caller<PsqReplaySearchReq, PsqReplaySearchResp> = Caller::unbound();
+
+    bind(&mut resv, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::reserve_credits_ref());
+    bind(&mut waddr, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::write_addr_ref());
+    bind(&mut ps0, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::replay_presearch_s0_ref());
+    bind(&mut rsearch, &psq, PhysicalStoreQueueCL::<32, 16, 64, 1>::replay_search_ref());
+
+    let id_r = sim.declare_external(&resv);
+    let id_wa = sim.declare_external(&waddr);
+    let id_ps0 = sim.declare_external(&ps0);
+    let id_rs = sim.declare_external(&rsearch);
+    sim.elaborate().expect("elaborate PSQ32 detached cursor");
+
+    let check_invariant = |p: &PhysicalStoreQueueCL<32, 16, 64, 1>| {
+        assert_eq!(
+            p.outstanding_credits[0] + p.detached_debt + p.free_credits,
+            48,
+            "credit conservation violated: out={} debt={} free={}",
+            p.outstanding_credits[0], p.detached_debt, p.free_credits
+        );
+    };
+
+    // Reserve W=pos 0 (16 credits), victim V=pos 1 (16 credits), younger Y=pos 2 (4 credits).
+    let mut items = [PSQ_RESERVE_ITEM_EMPTY; STORE_INSERT_PORTS];
+    items[0] = PsqReserveItem { vsq_id: 0, vsq_pos: 0, ns_ls_elem: 16, ..PSQ_RESERVE_ITEM_EMPTY };
+    items[1] = PsqReserveItem { vsq_id: 1, vsq_pos: 1, ns_ls_elem: 16, ..PSQ_RESERVE_ITEM_EMPTY };
+    items[2] = PsqReserveItem { vsq_id: 2, vsq_pos: 2, ns_ls_elem: 4, ..PSQ_RESERVE_ITEM_EMPTY };
+    sim.tick_parts(&mut [(id_r, &mut || resv.call(PsqReserveCreditsReq { tid: 0, len: 3, items }))]);
+    sim.tick();
+    check_invariant(&psq.borrow());
+
+    // Allocate 16 cflows for W (pos 0) and 16 cflows for V (pos 1) -> fills all 32 physical slots!
+    let mut bm = [BANK_BYTE_EMPTY; VLENB];
+    bm[0] = BankByteEntry { present: true, bankaddr: 0 };
+    for owner in 0..2u64 {
+        for c in 0..16u8 {
+            sim.tick_parts(&mut [(id_wa, &mut || {
+                let r = waddr.call(PsqWriteAddrReq {
+                    tid: 0, vsq_id: owner as u32, vsq_pos: owner, ns_ls_elem: 16, ps_ls_elem: 16,
+                    is_release_call: c == 0, vaddr: 0x8000_0000 + ((c as u64) << 6),
+                    line_paddr: 0x8000_0000 + ((c as u64) << 6), bank_map: bm, bank_to_reg: [0; VLENB],
+                    elem_set: [0; MAX_FLOW_NUM], size: 1, memory_type: MEM_TYPE_CACHEABLE,
+                    has_exception: false, nack: false, cbo_class: CBO_NONE, is_sc: false, is_atom_w: false,
+                    force_virt: false, priv_mode: 3,
+                });
+                assert!(r.ok, "alloc owner={owner} c={c} failed");
+            })]);
+        }
+    }
+    sim.tick();
+    assert_eq!(psq.borrow().free_slot_count(), 0);
+    check_invariant(&psq.borrow());
+
+    // Run s0 presearch + s1 replay_search for W=0 -> selects 16-node victim V=1!
+    // Immediate free frees 4 nodes (PsqCleanNodesPerCycle=4), detaches 12 nodes onto detached_free_cursor,
+    // and broadcasts pos 2 into state_window_cancel!
+    sim.tick_parts(&mut [(id_ps0, &mut || ps0.call(PsqPresearchS0Req { tid: 0, waiting_vsq_pos: 0, remaining_cflows: 1 }))]);
+    sim.tick();
+    let mut rs_resp = PsqReplaySearchResp::default();
+    sim.tick_parts(&mut [(id_rs, &mut || {
+        rs_resp = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 0, waiting_vsq_id: 0, from_park: false });
+    })]);
+    assert!(rs_resp.found && rs_resp.victim_vsq_pos == 1 && !rs_resp.interlocked);
+    sim.tick();
+    assert!(psq.borrow().detached_free_cursor.valid, "12-node tail must detach onto detached_free_cursor");
+    assert_eq!(psq.borrow().detached_debt, 12);
+    check_invariant(&psq.borrow());
+
+    // Second search while detached_free_cursor is active MUST interlock!
+    let mut il_resp = PsqReplaySearchResp::default();
+    sim.tick_parts(&mut [(id_rs, &mut || {
+        il_resp = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 0, waiting_vsq_id: 0, from_park: false });
+    })]);
+    assert!(il_resp.interlocked, "second replay search must interlock while detached_free_cursor is valid");
+
+    // Step 4 cycles -> detached_free_cursor drains 4 nodes/cycle (12 -> 8 -> 4 -> 0), then window_cancel drains pos 2!
+    for _ in 0..5 {
+        sim.tick();
+        check_invariant(&psq.borrow());
+    }
+    assert!(!psq.borrow().detached_free_cursor.valid);
+    assert_eq!(psq.borrow().detached_debt, 0);
+    assert!(!psq.borrow().state_window_cancel[0].valid, "window_cancel must complete for pos 2");
+
+    // Now run empty-search self-replay on 16-node W=0 -> frees 4 immediately, detaches 12 onto detached_free_cursor!
+    sim.tick_parts(&mut [(id_rs, &mut || {
+        rs_resp = rsearch.call(PsqReplaySearchReq { tid: 0, waiting_vsq_pos: 0, waiting_vsq_id: 0, from_park: false });
+    })]);
+    assert!(!rs_resp.found && !rs_resp.interlocked);
+    sim.tick();
+    assert!(psq.borrow().detached_free_cursor.valid && psq.borrow().detached_debt == 12);
+    check_invariant(&psq.borrow());
+    for _ in 0..4 {
+        sim.tick();
+        check_invariant(&psq.borrow());
+    }
+    assert!(!psq.borrow().detached_free_cursor.valid);
+    assert_eq!(psq.borrow().free_credits, 48, "all 48 credits restored with zero leak");
+    assert_eq!(psq.borrow().free_slot_count(), 32, "all 32 banked slots restored");
 }
